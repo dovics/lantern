@@ -1,0 +1,30 @@
+name: lantern
+
+services:
+  lantern:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: lantern:latest
+    container_name: lantern
+    # Host networking is required for real ARP table / mDNS / SSDP visibility
+    # and for reaching the router's UPnP IGD on the LAN.
+    network_mode: host
+    # Raw sockets for ARP / ICMP probing (no privileged mode needed).
+    cap_add:
+      - NET_RAW
+    environment:
+      # Listen port: change to e.g. ":8081" if 8080 is taken (or 80/443 conflict).
+      LANTERN_ADDR: ":8080"
+      LANTERN_DB: "/data/lantern.db"
+      LANTERN_DATA_DIR: "/data"
+      # Optional demo helpers for local evaluation:
+      # LANTERN_SEED_DEMO: "1"       # seed a demo topology when the DB is empty
+      # LANTERN_DEMO_EVENTS: "1"     # push a demo notification every 30s over SSE
+    volumes:
+      # SQLite database + settings.
+      - lantern-data:/data
+    restart: unless-stopped
+
+volumes:
+  lantern-data:

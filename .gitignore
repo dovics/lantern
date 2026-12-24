@@ -1,0 +1,24 @@
+# Binaries and build output
+/lantern
+/bin/
+*.exe
+*.test
+*.out
+
+# Local runtime data (SQLite DB etc.)
+/data/
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# Embedded frontend output is produced by `npm run build` (web/scripts/sync-embed.mjs).
+# Keep the placeholder file so go:embed stays valid in a fresh checkout.
+/internal/web/dist/*
+!/internal/web/dist/.gitkeep
+
+# IDE / OS
+.DS_Store
+.idea/
+.vscode/
+*.tsbuildinfo

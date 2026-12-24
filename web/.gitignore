@@ -1,0 +1,8 @@
+node_modules
+# dist is intentionally committed as a placeholder dir for go:embed; the real
+# build output is gitignored (and rebuilt by `npm run build` / Dockerfile).
+dist/*
+!dist/.gitkeep
+*.local
+.DS_Store
+*.tsbuildinfo

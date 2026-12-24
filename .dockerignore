@@ -1,0 +1,27 @@
+# VCS / IDE
+.git
+.gitignore
+.idea
+.vscode
+*.swp
+
+# Docs & dev tooling not needed in the image
+docs/
+*.md
+Makefile
+
+# Local data / binaries
+data/
+bin/
+lantern
+*.db
+*.db-shm
+*.db-wal
+
+# Frontend deps and previous build output (rebuilt inside the image)
+web/node_modules/
+web/dist/
+internal/web/dist/
+internal/web/dist/assets/
+*.log
+.DS_Store
