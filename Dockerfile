@@ -17,9 +17,10 @@ WORKDIR /src
 ENV CGO_ENABLED=0 \
     GOTOOLCHAIN=local
 
-# Module proxy is overridable for networks where proxy.golang.org is blocked,
-# e.g. `docker build --build-arg GOPROXY=https://goproxy.cn,direct .`
-ARG GOPROXY=https://proxy.golang.org,direct
+# Module proxy: defaults to goproxy.cn (the x99 host is in mainland China and
+# proxy.golang.org is unreachable there). Override with
+# `docker build --build-arg GOPROXY=https://proxy.golang.org,direct .`
+ARG GOPROXY=https://goproxy.cn,direct
 ENV GOPROXY=${GOPROXY}
 
 COPY go.mod go.sum ./

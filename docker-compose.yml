@@ -5,6 +5,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        # 国内网络用 goproxy.cn；海外可覆盖 GOPROXY=https://proxy.golang.org,direct
+        GOPROXY: ${GOPROXY:-https://goproxy.cn,direct}
     image: lantern:latest
     container_name: lantern
     # Host networking is required for real ARP table / mDNS / SSDP visibility
