@@ -353,6 +353,16 @@ function ArpSafetySection({
               <Clock size={11} />
               {status?.last_check_at ? `最后检查 ${relativeTime(status.last_check_at)}` : '尚未检查'}
             </span>
+            {status?.exposure && (
+              <span
+                className="rounded bg-white/[0.06] px-1.5 py-px text-[10px] text-slate-300"
+                title="公网暴露自检风险摘要（详见「公网暴露自检」标签）"
+                data-testid="security-banner-exposure"
+              >
+                公网暴露 {securityRiskMeta(status.exposure.risk).label}
+                {status.exposure.score != null ? ` · 评分 ${status.exposure.score}` : ''}
+              </span>
+            )}
           </div>
         </div>
         <div className="ml-auto flex items-center gap-2">

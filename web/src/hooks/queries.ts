@@ -12,6 +12,7 @@ import {
   fetchSecurityStatus,
   fetchServices,
   fetchSpeedMetrics,
+  fetchWebhookDeliveries,
   fetchWebhookEvents,
   fetchWebhooks,
   fetchDeviceIPs,
@@ -50,6 +51,7 @@ export const queryKeys = {
   exposure: ['security-exposure'] as const,
   webhooks: ['webhooks'] as const,
   webhookEvents: ['webhook-events'] as const,
+  webhookDeliveries: (id: number) => ['webhook-deliveries', id] as const,
 }
 
 /** True when a query failed because the backend could not be reached at all. */
@@ -274,6 +276,16 @@ export function useWebhookEventsQuery() {
     queryKey: queryKeys.webhookEvents,
     queryFn: fetchWebhookEvents,
     staleTime: 5 * 60_000,
+    retry: 0,
+  })
+}
+
+export function useWebhookDeliveriesQuery(id: number | null) {
+  return useQuery({
+    queryKey: queryKeys.webhookDeliveries(id ?? 0),
+    queryFn: () => fetchWebhookDeliveries(id as number, 10),
+    enabled: id != null,
+    staleTime: 5_000,
     retry: 0,
   })
 }

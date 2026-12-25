@@ -384,6 +384,7 @@ export async function runIpv6Check(): Promise<Ipv6MetricsResponse> {
 import type {
   ExposureReport,
   SecurityEventsResponse,
+  WebhookDeliveriesResponse,
   SecurityStatusResponse,
   Webhook,
   WebhookEventsResponse,
@@ -484,4 +485,11 @@ export async function deleteWebhook(id: number): Promise<void> {
 export async function testWebhook(id: number): Promise<WebhookTestResult> {
   const data = await p2Request<WebhookTestResult>(`/api/webhooks/${encodeURIComponent(String(id))}/test`, { method: 'POST' })
   return { ...data, ok: Boolean(data?.ok) }
+}
+
+export async function fetchWebhookDeliveries(id: number, limit = 10): Promise<WebhookDeliveriesResponse> {
+  const data = await p2Request<WebhookDeliveriesResponse>(
+    `/api/webhooks/${encodeURIComponent(String(id))}/deliveries?limit=${limit}`,
+  )
+  return { deliveries: Array.isArray(data?.deliveries) ? data.deliveries : [], count: data?.count ?? 0 }
 }

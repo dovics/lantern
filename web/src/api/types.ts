@@ -306,6 +306,8 @@ export interface SystemResponse {
   tailscale?: TailscaleSystemStatus
   /** Optional Phase 2 metrics summary (older backends omit it). */
   metrics?: MetricsSystemStatus
+  /** Optional Phase 3 security/webhook summary (older backends omit it). */
+  security?: SystemSecuritySummary
   device_count: number
   online_count: number
   subscribers: number
@@ -657,6 +659,17 @@ export interface Ipv6Neighbor {
   addr: string
 }
 
+/** Optional `/api/system.security` summary (Phase 3; present when security/webhook wired). */
+export interface SystemSecuritySummary {
+  risk?: string
+  events_24h?: number
+  unacked_high?: number
+  gateway_mac_matches?: boolean
+  exposure_risk?: string
+  exposure_score?: number
+  webhooks_enabled?: number
+}
+
 /** Optional `/api/system.metrics` summary (present when metrics.Service is wired). */
 export interface MetricsSystemStatus {
   health_targets?: number
@@ -723,7 +736,7 @@ export interface SecurityStatusResponse {
   unacked_high?: number
   counts_by_kind?: Record<string, number>
   /** Optional exposure summary embedded in status. */
-  exposure?: { risk?: string; score?: number; exposed_mappings?: number } | null
+  exposure?: { risk?: string; score?: number; checked_at?: number; exposed_mappings?: number } | null
 }
 
 export interface SecurityEvent {
@@ -843,6 +856,24 @@ export interface WebhookInput {
   enabled: boolean
 }
 
+export interface WebhookDelivery {
+  id: number
+  webhook_id?: number
+  delivery_id?: string
+  event?: string
+  attempt?: number
+  status?: number
+  ok?: boolean
+  duration_ms?: number
+  error?: string
+  created_at?: number
+}
+
+export interface WebhookDeliveriesResponse {
+  deliveries: WebhookDelivery[]
+  count: number
+}
+
 export interface WebhookTestResult {
   ok: boolean
   status?: number | null
@@ -850,15 +881,26 @@ export interface WebhookTestResult {
   error?: string
 }
 
-/** SSE `security` event payload (shape not strictly fixed; tolerate missing). */
+/**
+ * SSE `security` event payload:
+ * - ARP events: {id, kind, severity, ip, mac, title, detail, meta, ts, at}
+ * - exposure_risk_changed: {kind:"exposure_risk_changed", severity, title, detail,
+ *   prev_risk, risk, score, at, ts}
+ */
 export interface SecurityEventPayload {
+  id?: number
   kind?: string
   severity?: string
   risk?: string
+  prev_risk?: string
+  score?: number
+  title?: string
   ip?: string
   mac?: string
   detail?: string
+  meta?: Record<string, unknown>
   event?: SecurityEvent
+  ts?: number
   at?: number
 }
 

@@ -283,17 +283,26 @@ function AppInner({
         return
       }
       if (ev.type === 'security') {
+        // Backend payload: ARP events {id,kind,severity,ip,mac,title,detail,meta,ts,at};
+        // exposure_risk_changed {kind,severity,title,detail,prev_risk,risk,score,at,ts}.
         const p = (ev.payload ?? {}) as SecurityEventPayload
         void queryClient.invalidateQueries({ queryKey: queryKeys.securityStatus })
         void queryClient.invalidateQueries({ queryKey: ['security-events'] })
-        void queryClient.invalidateQueries({ queryKey: queryKeys.exposure })
+        const kind = String(p.kind || '')
+        const isExposure = kind === 'exposure_risk_changed' || p.risk != null || p.prev_risk != null
+        if (isExposure) {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.exposure })
+        }
+        void queryClient.invalidateQueries({ queryKey: queryKeys.system })
         const sev = String(p.severity || '').toLowerCase()
         const risk = String(p.risk || '').toLowerCase()
         const high = sev === 'high' || risk === 'high'
-        const label = p.detail || p.kind || p.event?.detail || '安全事件'
-        if (high) {
+        const label = p.title || p.detail || p.event?.detail || kind || '安全事件'
+        if (isExposure) {
+          toast.push(p.title ? label : `公网暴露风险变化：${p.prev_risk ?? '?'} → ${p.risk ?? '?'}`, high ? 'warn' : 'info')
+        } else if (high) {
           toast.push(`安全告警：${label}`, 'warn')
-        } else if (sev || p.kind) {
+        } else if (sev || kind) {
           toast.push(`安全事件：${label}`, 'info')
         }
         return
@@ -545,6 +554,7 @@ function AppInner({
         scanBusy={scanBusy}
         tailscale={demo ? undefined : systemQuery.data?.tailscale}
         tailscaleCap={demo ? undefined : capabilities?.tailscale}
+        security={demo ? undefined : systemQuery.data?.security}
         onRefreshScan={() => void handleRefreshScan()}
         actions={
           <NotificationBell

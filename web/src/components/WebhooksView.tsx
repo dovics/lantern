@@ -22,12 +22,13 @@ import {
 } from 'lucide-react'
 import { ApiError, createWebhook, deleteWebhook, testWebhook, updateWebhook } from '../api/client'
 import type { Webhook, WebhookInput, WebhookTestResult } from '../api/types'
-import { queryKeys, useWebhookEventsQuery, useWebhooksQuery } from '../hooks/queries'
+import { queryKeys, useWebhookDeliveriesQuery, useWebhookEventsQuery, useWebhooksQuery } from '../hooks/queries'
 import { formatDateTime, relativeTime } from '../lib/deviceMeta'
 import { p3ErrMsg, p3ErrorText, isP3NotReady, isP3Unavailable } from '../lib/p3Error'
 import {
   DEFAULT_WEBHOOK_EVENTS,
   WEBHOOK_EVENT_CATEGORIES,
+  webhookCategoryLabel,
   webhookEventCategory,
   webhookEventLabel,
   type WebhookEventDef,
@@ -391,15 +392,16 @@ export function WebhooksView() {
 // ---------------------------------------------------------------------------
 
 function statusMeta(w: Webhook): { label: string; color: string; ok: boolean } | null {
-  if (w.last_delivery_at == null && w.last_status == null && !w.last_error) return null
-  if (w.last_error && (w.last_status == null || w.last_status < 200 || w.last_status >= 300)) {
-    return { label: w.last_status ? `HTTP ${w.last_status}` : '投递失败', color: '#fb7185', ok: false }
+  // Backend uses 0/""/0 for "never delivered".
+  const status = w.last_status ?? 0
+  const deliveredAt = w.last_delivery_at ?? 0
+  const failCount = w.fail_count ?? 0
+  if (status === 0 && deliveredAt === 0 && !w.last_error && failCount === 0) return null
+  if (status === 0) {
+    return { label: w.last_error ? '连接失败' : '投递失败', color: '#fb7185', ok: false }
   }
-  if (w.last_status != null) {
-    const ok = w.last_status >= 200 && w.last_status < 300
-    return { label: `HTTP ${w.last_status}`, color: ok ? '#34d399' : '#fb7185', ok }
-  }
-  return { label: '已投递', color: '#34d399', ok: true }
+  const ok = status >= 200 && status < 300
+  return { label: `HTTP ${status}`, color: ok ? '#34d399' : '#fb7185', ok: !ok ? false : !w.last_error }
 }
 
 function WebhookCard({
@@ -424,9 +426,16 @@ function WebhookCard({
   onDelete: () => void
 }) {
   const toast = useToast()
+  const [showDeliveries, setShowDeliveries] = useState(false)
+  const deliveriesQuery = useWebhookDeliveriesQuery(showDeliveries ? w.id : null)
+  const deliveries = deliveriesQuery.data?.deliveries ?? []
+  const deliveriesUnsupported =
+    deliveriesQuery.isError &&
+    (isP3NotReady(deliveriesQuery.error) || isP3Unavailable(deliveriesQuery.error))
   const st = statusMeta(w)
   const events = w.events ?? []
-  const allEvents = events.includes('*')
+  // Backend treats [] and ["*"] both as "all events".
+  const allEvents = events.length === 0 || events.includes('*')
   const failCount = w.fail_count ?? 0
   const copyUrl = async () => {
     try {
@@ -556,7 +565,7 @@ function WebhookCard({
               {st.ok ? <CheckCircle2 size={12} /> : <XCircle size={12} />}
               <span className="font-mono">{st.label}</span>
             </span>
-            {w.last_delivery_at != null && (
+            {(w.last_delivery_at ?? 0) > 0 && (
               <span className="flex items-center gap-1 text-slate-500" title={formatDateTime(w.last_delivery_at)}>
                 <Clock size={10} /> {relativeTime(w.last_delivery_at)}
               </span>
@@ -592,12 +601,87 @@ function WebhookCard({
           <div className="flex flex-wrap items-center gap-x-2">
             {testResult.ok ? <CheckCircle2 size={12} /> : <XCircle size={12} />}
             <span className="font-medium">{testResult.ok ? '测试成功' : '测试失败'}</span>
-            {testResult.status != null && <span className="font-mono">HTTP {testResult.status}</span>}
+            {testResult.status != null && (
+              <span className="font-mono">{testResult.status > 0 ? `HTTP ${testResult.status}` : '连接失败'}</span>
+            )}
             {testResult.duration_ms != null && <span className="font-mono">{Math.round(testResult.duration_ms)} ms</span>}
             {testResult.error && <span className="min-w-0 flex-1 truncate" title={testResult.error}>{testResult.error}</span>}
           </div>
         </div>
       )}
+
+      {/* Recent deliveries (optional; GET /api/webhooks/{id}/deliveries) */}
+      <div>
+        <button
+          type="button"
+          onClick={() => setShowDeliveries((v) => !v)}
+          aria-expanded={showDeliveries}
+          data-testid="webhook-deliveries-toggle"
+          className="flex items-center gap-1.5 text-[10.5px] text-slate-500 hover:text-violet-200"
+        >
+          <ChevronDown size={11} className={showDeliveries ? '' : '-rotate-90 transition-transform'} />
+          最近投递明细
+          {deliveriesQuery.data && <span className="font-mono text-slate-600">{deliveriesQuery.data.count} 条</span>}
+        </button>
+        <AnimatePresence initial={false}>
+          {showDeliveries && (
+            <motion.div
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: 'auto', opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              className="overflow-hidden"
+            >
+              <div className="mt-1.5 rounded-xl border border-white/6 bg-white/[0.02] px-2.5 py-2" data-testid="webhook-deliveries">
+                {deliveriesQuery.isLoading ? (
+                  <div className="flex items-center gap-1.5 text-[10.5px] text-slate-500">
+                    <LoaderCircle size={11} className="animate-spin" /> 加载中…
+                  </div>
+                ) : deliveriesUnsupported ? (
+                  <div className="text-[10.5px] text-slate-500">后端未提供投递明细接口（已跳过）。</div>
+                ) : deliveriesQuery.isError ? (
+                  <div className="text-[10.5px] text-rose-300/85">读取投递明细失败：{p3ErrorText(deliveriesQuery.error)}</div>
+                ) : deliveries.length === 0 ? (
+                  <div className="text-[10.5px] text-slate-500">尚无投递记录</div>
+                ) : (
+                  <ul className="flex flex-col gap-1">
+                    {deliveries.map((d) => {
+                      const ok = d.ok === true || ((d.status ?? 0) >= 200 && (d.status ?? 0) < 300)
+                      return (
+                        <li
+                          key={d.id}
+                          className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] leading-relaxed"
+                          data-testid="webhook-delivery-row"
+                          data-ok={ok ? 'true' : 'false'}
+                        >
+                          <span className={ok ? 'text-emerald-300' : 'text-rose-300'}>
+                            {ok ? <CheckCircle2 size={10} className="inline" /> : <XCircle size={10} className="inline" />}
+                          </span>
+                          <span className="font-mono text-slate-300">{d.status ? `HTTP ${d.status}` : '失败'}</span>
+                          <span className="rounded bg-white/[0.05] px-1.5 py-px font-mono text-slate-400" title={d.event}>
+                            {d.event || '—'}
+                          </span>
+                          {d.attempt != null && d.attempt > 1 && (
+                            <span className="text-amber-300/85">第 {d.attempt} 次</span>
+                          )}
+                          {d.duration_ms != null && <span className="font-mono text-slate-500">{Math.round(d.duration_ms)} ms</span>}
+                          <span className="text-slate-600" title={formatDateTime(d.created_at)}>
+                            {d.created_at ? relativeTime(d.created_at) : '—'}
+                          </span>
+                          {d.error && (
+                            <span className="min-w-0 flex-1 truncate text-rose-300/80" title={d.error}>
+                              {d.error}
+                            </span>
+                          )}
+                        </li>
+                      )
+                    })}
+                  </ul>
+                )}
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
 
       {/* Actions */}
       <div className="mt-auto flex flex-wrap items-center gap-2 pt-0.5">
@@ -909,7 +993,7 @@ function WebhookFormModal({
               >
                 {grouped.map(({ category, items }) => (
                   <div key={category}>
-                    <div className="mb-1 text-[10px] font-semibold tracking-wide text-slate-500 uppercase">{category}</div>
+                    <div className="mb-1 text-[10px] font-semibold tracking-wide text-slate-500 uppercase">{webhookCategoryLabel(category)}</div>
                     <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
                       {items.map((d) => {
                         const on = wildcard || events.has(d.event)

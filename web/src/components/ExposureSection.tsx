@@ -183,6 +183,16 @@ function ExposureBody({
         </button>
       </div>
 
+      {report.upnp_available === false && report.reason && (
+        <div
+          className="flex items-start gap-2 rounded-2xl border border-amber-300/30 bg-amber-400/[0.07] px-3.5 py-2.5 text-[11.5px] leading-relaxed text-amber-100"
+          data-testid="exposure-upnp-note"
+        >
+          <AlertTriangle size={14} className="mt-0.5 shrink-0 text-amber-300" />
+          <span>UPnP 不可用：{report.reason}（仍展示本机监听端口与台账中的自有映射）</span>
+        </div>
+      )}
+
       {/* Risk score card */}
       <div
         className={`glass flex flex-wrap items-center gap-4 rounded-2xl border px-4 py-3.5 ${risk.border}`}

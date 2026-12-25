@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import { Command, Globe, Monitor, RefreshCw, Radar, Waypoints } from 'lucide-react'
-import type { ScanStatus, TailscaleCapability, TailscaleSystemStatus } from '../api/types'
+import { Command, Globe, Monitor, RefreshCw, Radar, ShieldAlert, ShieldCheck, Waypoints } from 'lucide-react'
+import type { ScanStatus, SystemSecuritySummary, TailscaleCapability, TailscaleSystemStatus } from '../api/types'
+import { SECURITY_RISK_META, securityRiskMeta } from '../lib/p3Meta'
 import {
   formatDuration,
   parseServerTime,
@@ -29,6 +30,8 @@ export interface TopBarProps {
   tailscale?: TailscaleSystemStatus
   /** capabilities.tailscale fallback when /api/system.tailscale is absent. */
   tailscaleCap?: TailscaleCapability
+  /** /api/system.security summary (Phase 3; omitted on older backends). */
+  security?: SystemSecuritySummary
 }
 
 const SCAN_PHASES = SCAN_PHASE_ORDER
@@ -50,6 +53,7 @@ export function TopBar({
   onRefreshScan,
   tailscale,
   tailscaleCap,
+  security,
 }: TopBarProps) {
   const [now, setNow] = useState(() => new Date())
 
@@ -108,6 +112,9 @@ export function TopBar({
 
       {/* Tailscale summary (optional enhancement; not a degraded warning) */}
       <TailscaleSummary tailscale={tailscale} cap={tailscaleCap} />
+
+      {/* Security summary badge (Phase 3; optional) */}
+      {security && <SecurityBadge security={security} />}
 
       {/* Degraded badge */}
       {degraded && (
@@ -288,6 +295,51 @@ function TailscaleSummary({
         </span>
       ) : (
         <span className="max-w-[180px] truncate whitespace-nowrap">Tailscale 不可用</span>
+      )}
+    </div>
+  )
+}
+
+/** Compact top-bar security badge: risk chip + unacked high count. */
+function SecurityBadge({ security }: { security: SystemSecuritySummary }) {
+  const riskKey = security.risk ?? 'none'
+  const meta = securityRiskMeta(riskKey)
+  const Icon = riskKey === 'none' ? ShieldCheck : ShieldAlert
+  const high = riskKey === 'high'
+  const unacked = security.unacked_high ?? 0
+  const events = security.events_24h ?? 0
+  void SECURITY_RISK_META
+  return (
+    <div
+      className={[
+        'hidden items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] md:flex',
+        high
+          ? 'border-rose-300/45 bg-rose-500/15 text-rose-100 shadow-[0_0_22px_-8px_rgba(251,113,133,0.7)]'
+          : riskKey === 'medium'
+            ? 'border-amber-300/35 bg-amber-400/12 text-amber-100'
+            : riskKey === 'low'
+              ? 'border-blue-300/30 bg-blue-400/10 text-blue-100'
+              : 'border-emerald-300/25 bg-emerald-400/[0.07] text-emerald-100',
+      ].join(' ')}
+      data-testid="topbar-security"
+      data-risk={riskKey}
+      title={[
+        `安全中心：${meta.label}（${riskKey}）`,
+        `24h 事件：${events}`,
+        `未确认高危：${unacked}`,
+        `网关 MAC：${security.gateway_mac_matches === false ? '已变化' : '与基线一致'}`,
+        `公网暴露：${security.exposure_risk ?? 'none'}${security.exposure_score != null ? `（评分 ${security.exposure_score}）` : ''}`,
+        `启用中的 Webhook：${security.webhooks_enabled ?? 0}`,
+      ].join('\n')}
+    >
+      <Icon size={13} className={high ? 'animate-pulse text-rose-300' : ''} />
+      <span className="whitespace-nowrap">
+        <span className="font-semibold">安全</span> {meta.label}
+      </span>
+      {unacked > 0 && (
+        <span className="rounded-full bg-rose-400/25 px-1.5 py-px font-mono text-[10px] text-rose-100">
+          {unacked} 高危
+        </span>
       )}
     </div>
   )

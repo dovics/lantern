@@ -114,27 +114,36 @@ export const DEFAULT_WEBHOOK_EVENTS: WebhookEventDef[] = [
   { event: '*', description: '全部事件', category: '系统' },
   { event: 'device.online', description: '设备上线', category: '设备' },
   { event: 'device.offline', description: '设备离线', category: '设备' },
-  { event: 'device.seen_new', description: '发现新设备', category: '设备' },
-  { event: 'device.ip_change', description: '设备 IP 变化', category: '设备' },
+  { event: 'device.seen_new', description: '发现新设备（首次出现的 MAC）', category: '设备' },
+  { event: 'device.ip_change', description: '设备 IP 变更', category: '设备' },
+  { event: 'device.updated', description: '设备信息被修改（改名/备注/类型等）', category: '设备' },
   { event: 'public_ip.changed', description: '公网 IP 变化', category: '公网/IP' },
-  { event: 'upnp.created', description: 'UPnP 映射创建', category: 'UPnP' },
-  { event: 'upnp.deleted', description: 'UPnP 映射删除', category: 'UPnP' },
-  { event: 'upnp.rebuilt', description: 'UPnP 映射重建', category: 'UPnP' },
-  { event: 'security.ip_conflict', description: 'ARP IP 冲突', category: '安全' },
-  { event: 'security.gateway_mac_changed', description: '网关 MAC 变化', category: '安全' },
-  { event: 'security.rogue_router', description: '疑似 Rogue 路由器', category: '安全' },
-  { event: 'security.arp_anomaly', description: 'ARP 异常', category: '安全' },
-  { event: 'exposure.risk_changed', description: '公网暴露风险变化', category: '安全' },
-  { event: 'health.gateway_down', description: '网关不可达', category: '健康' },
-  { event: 'health.gateway_recovered', description: '网关恢复', category: '健康' },
-  { event: 'scan.completed', description: '扫描完成', category: '系统' },
-  { event: 'test', description: '测试事件（仅手动测试触发）', category: '系统' },
+  { event: 'upnp.created', description: 'UPnP 映射已创建', category: 'UPnP' },
+  { event: 'upnp.updated', description: 'UPnP 映射已更新', category: 'UPnP' },
+  { event: 'upnp.deleted', description: 'UPnP 映射已删除', category: 'UPnP' },
+  { event: 'upnp.rebuilt', description: 'UPnP 自有映射自动重建', category: 'UPnP' },
+  { event: 'upnp.degraded', description: 'UPnP 降级（映射表满/写入失败）', category: 'UPnP' },
+  { event: 'security.ip_conflict', description: 'ARP 安全：疑似 IP 冲突（同一 IP 多个 MAC）', category: '安全' },
+  { event: 'security.gateway_mac_changed', description: 'ARP 安全：网关 MAC 变化', category: '安全' },
+  { event: 'security.rogue_router', description: 'ARP 安全：发现非网关设备声称路由器', category: '安全' },
+  { event: 'security.arp_anomaly', description: 'ARP 安全：ARP 表异常（同一 MAC 大量 IP）', category: '安全' },
+  { event: 'security.multi_ip', description: 'ARP 安全：同一 MAC 对应多个 IP（观察记录）', category: '安全' },
+  { event: 'exposure.risk_changed', description: '公网暴露自检风险级别变化', category: '安全' },
+  { event: 'health.gateway_down', description: '网络健康：网关连续不可达', category: '健康' },
+  { event: 'health.gateway_recovered', description: '网络健康：网关恢复', category: '健康' },
+  { event: 'scan.completed', description: '发现扫描完成', category: '系统' },
+  { event: 'test', description: '测试投递（POST /api/webhooks/{id}/test）', category: '系统' },
 ]
 
 export function webhookEventLabel(ev: string, defs: WebhookEventDef[] = DEFAULT_WEBHOOK_EVENTS): string {
   if (ev === '*') return '全部事件'
   const d = defs.find((x) => x.event === ev)
   return d?.description || ev
+}
+
+/** Display-friendly category label (UPnP stays uppercase). */
+export function webhookCategoryLabel(cat: string): string {
+  return cat.toUpperCase() === 'UPNP' ? 'UPnP' : cat
 }
 
 /** Categorize an event name when backend doesn't supply a category. */
