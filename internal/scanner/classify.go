@@ -9,11 +9,11 @@ import (
 // HTTPHint is a lightweight HTTP fingerprint captured from a device (one GET /
 // request, headers + <title> only; no redirects, no credentials).
 type HTTPHint struct {
-	Port   int
-	Status int
-	Server string
-	Realm  string
-	Title  string
+	Port   int    `json:"port"`
+	Status int    `json:"status"`
+	Server string `json:"server,omitempty"`
+	Realm  string `json:"realm,omitempty"`
+	Title  string `json:"title,omitempty"`
 }
 
 // ClassifyInput carries every signal LANtern has about a device when inferring

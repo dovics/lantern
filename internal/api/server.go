@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/dovics/lantern/internal/metrics"
 	"github.com/dovics/lantern/internal/monitor"
 	"github.com/dovics/lantern/internal/notify"
 	"github.com/dovics/lantern/internal/store"
@@ -22,6 +23,7 @@ type Server struct {
 	center  *notify.Center
 	monitor *monitor.Service
 	upnp    *upnp.Service
+	metrics *metrics.Service
 	log     *slog.Logger
 	mux     *http.ServeMux
 	start   time.Time
@@ -38,8 +40,12 @@ type Options struct {
 	Monitor *monitor.Service
 	// UPnP is the port-mapping/public-IP service; nil degrades the
 	// port-mappings endpoints to the local ledger fallback.
-	UPnP   *upnp.Service
-	Logger *slog.Logger
+	UPnP *upnp.Service
+	// Metrics is the Phase 2 observability service (health, DNS, speed, IPv6);
+	// nil degrades the /api/metrics/* endpoints to 503. The service catalog
+	// (/api/services) is derived from the store and works without it.
+	Metrics *metrics.Service
+	Logger  *slog.Logger
 	// StaticFS, when non-nil, serves embedded frontend assets (already rooted
 	// at the dist directory) with SPA fallback to index.html.
 	StaticFS staticFS
@@ -67,6 +73,7 @@ func New(opts Options) (*Server, error) {
 		center:  opts.Center,
 		monitor: opts.Monitor,
 		upnp:    opts.UPnP,
+		metrics: opts.Metrics,
 		log:     opts.Logger,
 		mux:     http.NewServeMux(),
 		start:   time.Now(),
@@ -115,6 +122,21 @@ func (s *Server) routes(staticFS staticFS) {
 
 	s.mux.HandleFunc("GET /api/settings", s.handleListSettings)
 	s.mux.HandleFunc("PUT /api/settings/{key}", s.handleSetSetting)
+
+	s.mux.HandleFunc("GET /api/services", s.handleListServices)
+
+	// Phase 2 metrics: health (B), DNS (C1), speed (C2), IPv6 (D).
+	s.mux.HandleFunc("GET /api/metrics/health/targets", s.handleHealthTargets)
+	s.mux.HandleFunc("PUT /api/metrics/health/targets", s.handleSetHealthTargets)
+	s.mux.HandleFunc("POST /api/metrics/health/check", s.handleHealthCheck)
+	s.mux.HandleFunc("GET /api/metrics/health/series", s.handleHealthSeries)
+	s.mux.HandleFunc("GET /api/metrics/health/summary", s.handleHealthSummary)
+	s.mux.HandleFunc("POST /api/metrics/dns/test", s.handleDNSTest)
+	s.mux.HandleFunc("GET /api/metrics/dns", s.handleDNS)
+	s.mux.HandleFunc("POST /api/metrics/speed/test", s.handleSpeedTest)
+	s.mux.HandleFunc("GET /api/metrics/speed", s.handleSpeed)
+	s.mux.HandleFunc("GET /api/metrics/ipv6", s.handleIPv6)
+	s.mux.HandleFunc("POST /api/metrics/ipv6/check", s.handleIPv6Check)
 
 	s.mux.HandleFunc("GET /api/events", s.handleSSE)
 
@@ -282,6 +304,21 @@ type systemResponse struct {
 	OnlineCount  int                      `json:"online_count"`
 	Subscribers  int                      `json:"subscribers"`
 	PublicIP     string                   `json:"public_ip,omitempty"`
+	Metrics      *metricsSummary          `json:"metrics,omitempty"`
+}
+
+// metricsSummary is an optional compact view of the Phase 2 metrics state in
+// /api/system (not required by the frontend; informational).
+type metricsSummary struct {
+	HealthTargets  int    `json:"health_targets"`
+	HealthInterval int64  `json:"health_interval_sec"`
+	DNSInterval    int64  `json:"dns_interval_sec"`
+	DNSResolver    string `json:"dns_resolver"`
+	SpeedInterval  int64  `json:"speed_interval_sec"`
+	SpeedRunning   bool   `json:"speed_running"`
+	IPv6Interval   int64  `json:"ipv6_interval_sec"`
+	IPv6Available  bool   `json:"ipv6_available"`
+	IPv6Risk       string `json:"ipv6_exposed_risk,omitempty"`
 }
 
 func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
@@ -329,7 +366,39 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 		ts := s.monitor.TailscaleStatus()
 		resp.Tailscale = &ts
 	}
+	resp.Metrics = s.metricsSummary()
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// metricsSummary builds the compact metrics state for /api/system.
+func (s *Server) metricsSummary() *metricsSummary {
+	if s.metrics == nil {
+		return nil
+	}
+	ms := &metricsSummary{
+		SpeedRunning: s.metrics.Speed().Running(),
+		DNSResolver:  s.metrics.DNS().ResolverLabel(),
+	}
+	if t, err := s.metrics.Health().Targets(context.Background()); err == nil {
+		ms.HealthTargets = len(t.Targets)
+		ms.HealthInterval = t.IntervalSec
+	}
+	ms.DNSInterval = s.metrics.DNS().IntervalSec()
+	ms.SpeedInterval = s.metrics.Speed().IntervalSec()
+	ms.IPv6Interval = s.metrics.IPv6().IntervalSec()
+	if ts, doc, ok, err := s.store.LatestIPv6Snapshot(context.Background()); err == nil && ok && ts > 0 {
+		var v6 struct {
+			Available bool `json:"available"`
+			Summary   struct {
+				ExposedRisk string `json:"exposed_risk"`
+			} `json:"summary"`
+		}
+		if json.Unmarshal([]byte(doc), &v6) == nil {
+			ms.IPv6Available = v6.Available
+			ms.IPv6Risk = v6.Summary.ExposedRisk
+		}
+	}
+	return ms
 }
 
 // handleSSE streams notification-center events to the browser.

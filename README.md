@@ -2,7 +2,7 @@
 
 家庭局域网感知与网络健康工具：轻量、单容器、自用。Go 单二进制后端 + 内嵌 React 拓扑图前端 + SQLite，跑在 x99 上持续观测局域网。
 
-> 产品与路线图见 [`docs/product.md`](docs/product.md)、[`docs/tech-stack.md`](docs/tech-stack.md)、[`docs/roadmap.md`](docs/roadmap.md)；Phase 0 实测结论见 [`docs/phase0-findings.md`](docs/phase0-findings.md)；Phase 1 后端实现要点见 [`docs/phase1-core-notes.md`](docs/phase1-core-notes.md)、[`docs/phase1-upnp-notes.md`](docs/phase1-upnp-notes.md) 与 [`docs/phase1-tailnet-notes.md`](docs/phase1-tailnet-notes.md)（Tailscale tailnet 节点发现）。
+> 产品与路线图见 [`docs/product.md`](docs/product.md)、[`docs/tech-stack.md`](docs/tech-stack.md)、[`docs/roadmap.md`](docs/roadmap.md)；Phase 0 实测结论见 [`docs/phase0-findings.md`](docs/phase0-findings.md)；Phase 1 后端实现要点见 [`docs/phase1-core-notes.md`](docs/phase1-core-notes.md)、[`docs/phase1-upnp-notes.md`](docs/phase1-upnp-notes.md) 与 [`docs/phase1-tailnet-notes.md`](docs/phase1-tailnet-notes.md)（Tailscale tailnet 节点发现）；Phase 2 后端（服务目录、网络健康曲线、DNS/测速、IPv6 暴露观测）契约与实测见 [`docs/phase2-notes.md`](docs/phase2-notes.md)。
 
 ## 当前状态（Phase 1 后端核心）
 
@@ -16,7 +16,11 @@
 - **UPnP 端口映射管理**：通过 UPnP IGD（`WANIPConnection:1`，SSDP 发现 + 设备描述校验，跳过 403 干扰项，控制 URL 每次发现重取）实时枚举路由器映射（`GetGenericPortMappingEntry` 到 713）、新增/更新/删除；自有映射以 SQLite 台账 `upnp_owned_mappings` + 描述前缀 `lantern: ` 识别；新增前预查覆盖保护（同端口非自有条目 409 + existing，需显式 `overwrite:true`），表满（约 64 条，厂商返回 500）时 409 并降级为只读展示 + 自有映射保活、不淘汰任何条目；`lease>0` 每 `lease/2` 续期，启动/周期对账自动重建缺失的自有映射并站内通知；非自有映射（Tailscale/ZeroTier 等）绝不自动修改。
 - **公网 IP 监控**：通过 UPnP `GetExternalIPAddress` 获取并持久化基线（60s 轮询、可配/可关），变化时写站内通知并 SSE 广播 `public_ip`；再次启动不重复告警。**只提醒，不自动更新 DDNS**。
 - **Tailscale tailnet 节点发现**：通过 tailscaled LocalAPI Unix socket（`/var/run/tailscale/tailscaled.sock`，只读）读取 `/localapi/v0/status`，把 tailnet 里的 peer 节点（100.64.0.0/10）作为 `network="tailnet"` 的独立设备展示：IP（首选 100.x IPv4）、hostname（hostname 为 `localhost` 的 iOS 客户端回退到 DNSName 首段）、MagicDNS 名、OS、设备类型（按 OS 推断：iOS/Android→phone，macOS/Windows/Linux→computer）、在线状态（直接使用 Tailscale 的 `Online`，不做 ARP/ICMP 探活、不扫描 `100.64.0.0/10`）、`tailnet_id`（稳定节点 ID）、退出节点与标签。启动首轮基线不告警，之后新加入 tailnet 的节点发 `new_device` 通知（正文标注 Tailscale）；节点从 tailnet 消失时标记离线。同机双记录（LAN 与 tailnet 各一条，`network` 不同）不自动合并。Tailscale 不可用不影响 `degraded`，只在 `capabilities.tailscale` 报告原因。
-- **未包含**：DDNS 自动更新（按主人决定不做）；前端 UPnP 面板与新字段/事件的完整适配（另一 worker 负责）。前端页面仅做最小适配，拓扑/历史展示仍以既有页面为主。
+- **服务目录（Phase 2 A）**：`GET /api/services` 从已存储的设备信息（开放端口、mDNS/SSDP 服务标签、型号/主机名/厂商/类型、HTTP 指纹标题/Server、lan/tailnet）推导服务项（home-assistant / nas / plex / jellyfin / airplay / printer / web / ssh / rdp / router / media / iot / other），每项含稳定 `id`、`label`、一键跳转 `url`、端口、`source`、`confidence` 与中文 `reason`；支持 `?network=lan|tailnet`、`?kind=` 过滤。发现扫描（首轮/手动）时 HTTP 头指纹会保存 `http_title`/`http_server`/`http_port`。
+- **网络健康曲线（Phase 2 B）**：低频（默认 60s）对网关与用户选定的关键 LAN 设备（默认目标：网关 + 最多 5 台在线设备；`GET/PUT /api/metrics/health/targets` 管理）发 3 个 ICMP echo，ICMP 不可用时降级 TCP connect；样本存 SQLite（`health_samples`，保留 7 天），提供 `GET /api/metrics/health/series`（1h/6h/24h/7d，>720 点自动降桶）、`GET /api/metrics/health/summary`（ok/warn/down/unknown）与 `POST /api/metrics/health/check`。网关连续 3 轮完全无响应发 `health` 站内通知（30 分钟冷却，恢复通知共用冷却）。
+- **DNS 解析测试 + 定期测速（Phase 2 C）**：DNS 默认每 5 分钟解析默认 4 个域名（可配 resolver），`POST /api/metrics/dns/test` 同步立即测试，`GET /api/metrics/dns?range=` 查看曲线（保留 30 天）；测速默认每 30 分钟（启动后 30s 首测）对 `mirrors.aliyun.com` 做 Range GET（默认 5MB），`POST /api/metrics/speed/test` 异步触发（进行中 409 `busy`），`GET /api/metrics/speed?range=` 查看 mbps/ttfb/summary（保留 90 天）。
+- **IPv6 暴露观测（Phase 2 D）**：默认每 10 分钟（及 `POST /api/metrics/ipv6/check`）采集主机 IPv6 地址（global/ula/link_local）、`/proc/net/{tcp,udp}6` 通配/特定监听、IPv6 邻居表按 MAC 匹配设备，给出 `exposed_risk`（none/low/medium/high）、说明与建议；`GET /api/metrics/ipv6` 返回最新快照（保留 30 天历史）。
+- **未包含**：DDNS 自动更新（按主人决定不做）；前端 UPnP 面板与新字段/事件的完整适配（另一 worker 负责）。前端页面仅做最小适配，拓扑/历史展示仍以既有页面为主；Phase 2 前端由另一 worker 按 `docs/phase2-notes.md` 契约对接。
 
 ## 本地开发
 
@@ -64,6 +68,19 @@ cd web && npm run dev                      # http://localhost:5173
 | `LANTERN_TAILSCALE_SOCKET` | `/var/run/tailscale/tailscaled.sock` | tailscaled LocalAPI Unix socket 路径（只读读取 status） |
 | `LANTERN_TAILSCALE_REFRESH` | `60s` | tailnet 状态同步周期（钳制 10s–10m；只读本地 socket，无网络开销） |
 | `LANTERN_DEGRADED` | 未设置 | 设为 `1` 强制降级模式（禁用主动 ARP/ICMP） |
+| `LANTERN_HEALTH_INTERVAL` | `60s` | 网络健康探测周期；`0` 关闭周期（手动 `POST /api/metrics/health/check` 仍可用） |
+| `LANTERN_HEALTH_MAX_TARGETS` | `8` | 健康监控目标上限（含网关，1–64） |
+| `LANTERN_METRICS_RETENTION` | `168h` | 健康样本保留期（默认 7 天） |
+| `LANTERN_DNS_INTERVAL` | `300s` | DNS 解析测试周期；`0` 关闭周期 |
+| `LANTERN_DNS_DOMAINS` | `www.baidu.com,goproxy.cn,github.com,registry-1.docker.io` | DNS 测试域名（逗号分隔） |
+| `LANTERN_DNS_RESOLVER` | 空 | 可选 DNS resolver IP（如 `192.168.1.1`）；空=系统 resolver |
+| `LANTERN_DNS_RETENTION` | `720h` | DNS 样本保留期（30 天） |
+| `LANTERN_SPEED_INTERVAL` | `1800s` | 测速周期；`0` 关闭周期（启动后延迟 30s 首测） |
+| `LANTERN_SPEED_URL` | `http://mirrors.aliyun.com/ubuntu/ls-lR.gz` | 测速下载 URL |
+| `LANTERN_SPEED_BYTES` | `5000000` | 每次最多下载字节数 |
+| `LANTERN_SPEED_TIMEOUT` | `20s` | 单次测速超时（钳制 1s–5m） |
+| `LANTERN_IPV6_INTERVAL` | `600s` | IPv6 暴露快照周期；`0` 关闭周期（手动 `POST /api/metrics/ipv6/check` 仍可用） |
+| `LANTERN_IPV6_RETENTION` | `720h` | IPv6 历史快照保留期（30 天，始终保留最新一条） |
 | `LANTERN_SEED_DEMO` | 未设置 | 设为 `1` 时，若 `devices` 表为空则写入 7 台演示设备 |
 | `LANTERN_DEMO_EVENTS` | 未设置 | 设为 `1` 时每 30 秒推送一条演示通知（验证 SSE） |
 
@@ -134,7 +151,8 @@ lantern/
 │   ├── monitor/          # 发现/探活调度、防抖状态机、告警基线、能力自检、状态汇总
 │   ├── notify/           # 站内通知中心（落库 + SSE 广播）
 │   ├── scanner/          # 邻居表、ARP、ICMP/TCP 探测、mDNS、SSDP、OUI、类型推断、WOL
-│   ├── store/            # SQLite 存储与迁移（0001 + 0002 + 0003_upnp + 0004_tailnet）
+│   ├── metrics/          # Phase 2：服务目录推导、健康探测、DNS 测试、测速、IPv6 暴露快照
+│   ├── store/            # SQLite 存储与迁移（0001 + 0002 + 0003_upnp + 0004_tailnet + 0005 + 0006_phase2_metrics）
 │   ├── tailnet/          # Tailscale LocalAPI 客户端（Unix socket → /localapi/v0/status 解析）
 │   ├── upnp/             # UPnP IGD 客户端（goupnp）、台账/保活/重建/公网 IP 服务、FakeIGD
 │   └── web/              # go:embed 前端产物（internal/web/dist）
@@ -172,12 +190,23 @@ lantern/
 | GET | `/api/notifications` | 通知列表 + 未读数 |
 | POST | `/api/notifications/{id}/read`、`/api/notifications/read-all` | 标记已读 |
 | GET/PUT | `/api/settings[/{key}]` | 设置读写 |
-| GET | `/api/events` | SSE：`hello`、`heartbeat`（25s）、`notification`、`device`、`scan`、`public_ip`（`{ip, prev_ip, changed_at}`）、`upnp`（`{action, ...}`） |
+| GET | `/api/services` | 服务目录：从设备信息推导的服务项 `{services:[{id, device_id, device_name, ip, network, kind, label, url, ports, protocol, source, confidence, reason}], count, by_kind, devices_scanned, updated_at}`；支持 `?network=lan\|tailnet`、`?kind=` |
+| GET | `/api/metrics/health/targets` | 健康监控目标列表 `{targets:[{device_id, name, ip, is_gateway, enabled, type}], max_targets, interval_sec, updated_at}` |
+| PUT | `/api/metrics/health/targets` | 替换关键设备集合 `{"device_ids":[...]}`（网关自动包含；仅 LAN 设备，tailnet/不存在/超上限 400 带 `max_targets`） |
+| POST | `/api/metrics/health/check` | 异步立即执行一轮健康探测 → 202 `{"accepted":true}` |
+| GET | `/api/metrics/health/series` | 健康曲线 `?target_ip=` 或 `?device_id=` + `?range=1h\|6h\|24h\|7d`（默认 6h）→ points + summary（>720 点自动降桶） |
+| GET | `/api/metrics/health/summary` | 各目标汇总 `?range=`（默认 1h）→ 每目标 last_rtt/last_loss/avg/p95/loss_pct/status（ok/warn/down/unknown） |
+| POST | `/api/metrics/dns/test` | 同步立即 DNS 测试（总超时 8s）→ 200 `{resolver, results:[{domain, ok, duration_ms, ips, error}], ran_at}` 并落库 |
+| GET | `/api/metrics/dns` | DNS 曲线 `?range=1h\|6h\|24h\|7d`（默认 24h）→ 每域名 points + summary |
+| POST | `/api/metrics/speed/test` | 异步测速 → 202 `{"accepted":true,"running":true}`；进行中 409 `{"code":"busy","error":"测速进行中"}` |
+| GET | `/api/metrics/speed` | 测速曲线 `?range=1d\|7d\|30d`（默认 7d）→ latest/series/summary/running |
+| GET | `/api/metrics/ipv6` | 最新 IPv6 暴露快照（无则当场生成）；`POST /api/metrics/ipv6/check` 立即刷新返回 200 快照 |
+| GET | `/api/events` | SSE：`hello`、`heartbeat`（25s）、`notification`、`device`、`scan`、`public_ip`（`{ip, prev_ip, changed_at}`）、`upnp`（`{action, ...}`）、`metrics`（`{kind: health\|dns\|speed\|ipv6, at}`） |
 
-> 详细字段语义、事件 payload 与给其他 worker 的接口约定见 [`docs/phase1-core-notes.md`](docs/phase1-core-notes.md)；UPnP/公网 IP 的最终 API 契约（字段、错误码、删除方式）见 [`docs/phase1-upnp-notes.md`](docs/phase1-upnp-notes.md)；Tailscale tailnet 节点的字段契约、迁移说明与实测记录见 [`docs/phase1-tailnet-notes.md`](docs/phase1-tailnet-notes.md)。
+> 详细字段语义、事件 payload 与给其他 worker 的接口约定见 [`docs/phase1-core-notes.md`](docs/phase1-core-notes.md)；UPnP/公网 IP 的最终 API 契约（字段、错误码、删除方式）见 [`docs/phase1-upnp-notes.md`](docs/phase1-upnp-notes.md)；Tailscale tailnet 节点的字段契约、迁移说明与实测记录见 [`docs/phase1-tailnet-notes.md`](docs/phase1-tailnet-notes.md)；Phase 2（服务目录/健康曲线/DNS+测速/IPv6）的精确 JSON 契约、降采样规则、告警去重与实测记录见 [`docs/phase2-notes.md`](docs/phase2-notes.md)。
 
 ## 尚未实现（后续阶段）
 
 - DDNS 自动更新（按决定不做，公网 IP 变化只做站内提醒）；
-- 前端：UPnP 面板对新字段/删除确认/`upnp` 事件的完整适配（另一 worker 负责）、服务目录、健康曲线、IPv6 观测等 Phase 2 内容；
+- 前端：UPnP 面板对新字段/删除确认/`upnp` 事件的完整适配（另一 worker 负责）；Phase 2 服务目录、健康曲线、DNS/测速、IPv6 观测的界面（另一 worker 按 `docs/phase2-notes.md` 对接）；
 - 浏览器端展示能力降级提示与在线统计的完整 UI（当前仅最小适配：类型定义、扫描触发、WOL 反馈）。

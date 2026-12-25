@@ -49,6 +49,24 @@ services:
       LANTERN_TAILSCALE_SOCKET: "/var/run/tailscale/tailscaled.sock"
       # Tailnet status refresh period (10s-10m; only reads the local socket).
       LANTERN_TAILSCALE_REFRESH: "60s"
+      # --- Phase 2 observability (defaults are fine; "0" disables a loop) ---
+      # Network health probe period (gateway + key LAN devices; low frequency):
+      LANTERN_HEALTH_INTERVAL: "60s"
+      LANTERN_HEALTH_MAX_TARGETS: "8"
+      LANTERN_METRICS_RETENTION: "168h"
+      # DNS resolution test period / domains / optional resolver IP:
+      LANTERN_DNS_INTERVAL: "300s"
+      LANTERN_DNS_DOMAINS: "www.baidu.com,goproxy.cn,github.com,registry-1.docker.io"
+      # LANTERN_DNS_RESOLVER: "192.168.1.1"
+      LANTERN_DNS_RETENTION: "720h"
+      # Periodic speed test (first run ~30s after start):
+      LANTERN_SPEED_INTERVAL: "1800s"
+      LANTERN_SPEED_URL: "http://mirrors.aliyun.com/ubuntu/ls-lR.gz"
+      LANTERN_SPEED_BYTES: "5000000"
+      LANTERN_SPEED_TIMEOUT: "20s"
+      # IPv6 exposure snapshots:
+      LANTERN_IPV6_INTERVAL: "600s"
+      LANTERN_IPV6_RETENTION: "720h"
       # Force degraded mode (neighbor table + multicast + TCP fallback only):
       # LANTERN_DEGRADED: "1"
       # Optional demo helpers for local evaluation:

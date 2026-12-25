@@ -17,6 +17,7 @@ import (
 
 	"github.com/dovics/lantern/internal/api"
 	"github.com/dovics/lantern/internal/config"
+	"github.com/dovics/lantern/internal/metrics"
 	"github.com/dovics/lantern/internal/monitor"
 	"github.com/dovics/lantern/internal/notify"
 	"github.com/dovics/lantern/internal/scanner"
@@ -141,6 +142,29 @@ func run() error {
 		logger.Info("UPnP disabled by configuration")
 	}
 
+	// Phase 2 observability: network health, DNS tests, periodic speed tests
+	// and IPv6 exposure snapshots. Never fatal: every subsystem degrades
+	// independently (errors are logged and recorded, the main service stays up).
+	metricsSvc := metrics.New(metrics.Options{
+		Store:            st,
+		Center:           center,
+		Logger:           logger,
+		HealthInterval:   cfg.HealthInterval,
+		HealthMaxTargets: cfg.HealthMaxTargets,
+		HealthRetention:  cfg.MetricsRetention,
+		GatewayIP:        iface.Gateway,
+		DNSInterval:      cfg.DNSInterval,
+		DNSDomains:       cfg.DNSDomains,
+		DNSResolver:      cfg.DNSResolver,
+		DNSRetention:     cfg.DNSRetention,
+		SpeedInterval:    cfg.SpeedInterval,
+		SpeedURL:         cfg.SpeedURL,
+		SpeedBytes:       cfg.SpeedBytes,
+		SpeedTimeout:     cfg.SpeedTimeout,
+		IPv6Interval:     cfg.IPv6Interval,
+		IPv6Retention:    cfg.IPv6Retention,
+	})
+
 	// Embedded frontend. It may be only a placeholder when built without
 	// running the web build first; the SPA handler reports that clearly.
 	staticFS, err := web.DistFS()
@@ -153,6 +177,7 @@ func run() error {
 		Center:   center,
 		Monitor:  mon,
 		UPnP:     upnpSvc,
+		Metrics:  metricsSvc,
 		Logger:   logger,
 		StaticFS: staticFS,
 		Addr:     cfg.Addr,
@@ -195,6 +220,10 @@ func run() error {
 		}
 		defer upnpSvc.Stop()
 	}
+	if err := metricsSvc.Start(ctx); err != nil {
+		logger.Warn("metrics start failed; continuing without background loops", "err", err)
+	}
+	defer metricsSvc.Stop()
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -222,7 +251,7 @@ func run() error {
 
 // version is reported by /api/health and /api/system. It can be overridden at
 // build time with -ldflags "-X main.version=...".
-var version = "0.2.0-phase1"
+var version = "0.2.0-phase2"
 
 // listenTCP binds the HTTP listen address (with a clear error message).
 func listenTCP(addr string) (net.Listener, error) {

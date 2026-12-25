@@ -18,6 +18,7 @@ var ErrNotFound = errors.New("store: not found")
 const deviceColumns = `id, mac, ip, hostname, name, note, vendor, type, online, is_gateway, services,
 	first_seen, last_seen, online_since, uptime_seconds, disconnects, type_source,
 	type_reason, type_confidence, open_ports, model,
+	http_title, http_server, http_port,
 	network, tailnet_id, tailnet_dns_name, os, exit_node, tags`
 
 // ListDevices returns all known devices (LAN and tailnet), gateway first,
@@ -157,9 +158,10 @@ func (s *Store) UpsertDevice(ctx context.Context, d scanner.Device) (scanner.Dev
 	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO devices (mac, ip, hostname, name, note, vendor, type, online, is_gateway, services,
 			first_seen, last_seen, online_since, uptime_seconds, disconnects, type_source,
-			type_reason, type_confidence, open_ports, model, created_at, updated_at,
+			type_reason, type_confidence, open_ports, model, http_title, http_server, http_port,
+			created_at, updated_at,
 			network, tailnet_id, tailnet_dns_name, os, exit_node, tags)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`+conflict+` DO UPDATE SET
 			ip         = CASE WHEN excluded.ip <> '' THEN excluded.ip ELSE devices.ip END,
 			hostname   = CASE WHEN excluded.hostname <> '' THEN excluded.hostname ELSE devices.hostname END,
@@ -183,6 +185,9 @@ func (s *Store) UpsertDevice(ctx context.Context, d scanner.Device) (scanner.Dev
 			type_confidence = CASE WHEN excluded.type_confidence > 0 THEN excluded.type_confidence ELSE devices.type_confidence END,
 			open_ports = CASE WHEN excluded.open_ports <> '[]' THEN excluded.open_ports ELSE devices.open_ports END,
 			model      = CASE WHEN excluded.model <> '' THEN excluded.model ELSE devices.model END,
+			http_title = CASE WHEN excluded.http_title <> '' THEN excluded.http_title ELSE devices.http_title END,
+			http_server = CASE WHEN excluded.http_server <> '' THEN excluded.http_server ELSE devices.http_server END,
+			http_port  = CASE WHEN excluded.http_port > 0 THEN excluded.http_port ELSE devices.http_port END,
 			tailnet_dns_name = CASE WHEN excluded.tailnet_dns_name <> '' THEN excluded.tailnet_dns_name ELSE devices.tailnet_dns_name END,
 			os         = CASE WHEN excluded.os <> '' THEN excluded.os ELSE devices.os END,
 			exit_node  = excluded.exit_node,
@@ -190,7 +195,8 @@ func (s *Store) UpsertDevice(ctx context.Context, d scanner.Device) (scanner.Dev
 			updated_at = excluded.updated_at
 	`, d.MAC, d.IP, d.Hostname, d.Name, d.Note, d.Vendor, d.Type, d.Online, d.IsGateway,
 		string(services), d.FirstSeen, d.LastSeen, onlineSince, typeSource,
-		d.TypeReason, d.TypeConfidence, string(openPorts), d.Model, now, now,
+		d.TypeReason, d.TypeConfidence, string(openPorts), d.Model,
+		d.HTTPTitle, d.HTTPServer, d.HTTPPort, now, now,
 		network, d.TailnetID, d.TailnetDNSName, d.OS, d.ExitNode, string(tags))
 	if err != nil {
 		return scanner.Device{}, fmt.Errorf("store: upsert device: %w", err)
@@ -264,13 +270,15 @@ func (s *Store) InsertDeviceIfMissing(ctx context.Context, d scanner.Device) (de
 	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO devices (mac, ip, hostname, name, note, vendor, type, online, is_gateway, services,
 			first_seen, last_seen, online_since, uptime_seconds, disconnects, type_source,
-			type_reason, type_confidence, open_ports, model, created_at, updated_at,
+			type_reason, type_confidence, open_ports, model, http_title, http_server, http_port,
+			created_at, updated_at,
 			network, tailnet_id, tailnet_dns_name, os, exit_node, tags)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`+conflict+` DO NOTHING
 	`, d.MAC, d.IP, d.Hostname, d.Name, d.Note, d.Vendor, d.Type, online, d.IsGateway,
 		string(services), d.FirstSeen, d.LastSeen, onlineSince, typeSource,
-		d.TypeReason, d.TypeConfidence, string(openPorts), d.Model, now, now,
+		d.TypeReason, d.TypeConfidence, string(openPorts), d.Model,
+		d.HTTPTitle, d.HTTPServer, d.HTTPPort, now, now,
 		network, d.TailnetID, d.TailnetDNSName, d.OS, d.ExitNode, string(tags))
 	if err != nil {
 		return scanner.Device{}, false, fmt.Errorf("store: insert device: %w", err)
@@ -319,6 +327,11 @@ type DeviceIdentity struct {
 	// OpenPorts replaces the stored port fingerprint when non-nil (an empty
 	// non-nil slice clears it).
 	OpenPorts []int
+	// HTTP fingerprint (title/server/port). Empty values leave existing values
+	// unchanged; HTTPPort > 0 records which port the hint came from.
+	HTTPTitle  string
+	HTTPServer string
+	HTTPPort   int
 }
 
 // UpdateDeviceIdentity applies discovery-derived metadata to a device.
@@ -394,6 +407,16 @@ func (s *Store) UpdateDeviceIdentity(ctx context.Context, id int64, in DeviceIde
 	if in.OpenPorts != nil {
 		openPorts = in.OpenPorts
 	}
+	httpTitle, httpServer, httpPort := d.HTTPTitle, d.HTTPServer, d.HTTPPort
+	if in.HTTPTitle != "" {
+		httpTitle = in.HTTPTitle
+	}
+	if in.HTTPServer != "" {
+		httpServer = in.HTTPServer
+	}
+	if in.HTTPPort > 0 {
+		httpPort = in.HTTPPort
+	}
 	svcJSON, err := json.Marshal(services)
 	if err != nil {
 		return fmt.Errorf("store: marshal services: %w", err)
@@ -408,10 +431,10 @@ func (s *Store) UpdateDeviceIdentity(ctx context.Context, id int64, in DeviceIde
 	}
 	_, err = s.db.ExecContext(ctx, `
 		UPDATE devices SET ip = ?, hostname = ?, vendor = ?, type = ?, type_reason = ?, type_confidence = ?,
-			services = ?, open_ports = ?, model = ?, is_gateway = ?,
+			services = ?, open_ports = ?, model = ?, http_title = ?, http_server = ?, http_port = ?, is_gateway = ?,
 			last_seen = ?, updated_at = ?, tailnet_dns_name = ?, os = ?, exit_node = ?, tags = ? WHERE id = ?`,
 		ip, hostname, vendor, devType, typeReason, typeConfidence, string(svcJSON), string(portsJSON),
-		model, isGateway, lastSeen, time.Now().Unix(),
+		model, httpTitle, httpServer, httpPort, isGateway, lastSeen, time.Now().Unix(),
 		tailnetDNSName, osName, exitNode, string(tagsJSON), id)
 	if err != nil {
 		return fmt.Errorf("store: update device identity: %w", err)
@@ -657,6 +680,7 @@ func scanDevice(r rowScanner) (scanner.Device, error) {
 		&online, &gateway, &services, &firstSeen, &lastSeen,
 		&onlineSince, &uptime, &disconnects, &typeSource,
 		&d.TypeReason, &d.TypeConfidence, &openPorts, &d.Model,
+		&d.HTTPTitle, &d.HTTPServer, &d.HTTPPort,
 		&network, &tailnetID, &tailnetDNSName, &osName, &exitNode, &tags)
 	if err != nil {
 		return scanner.Device{}, err

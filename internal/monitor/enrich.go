@@ -98,6 +98,7 @@ func (s *Service) enrichDevices(ctx context.Context) {
 			hint = nb[d.IP]
 		}
 		fpRes := fpByIP[d.IP]
+		httpTitle, httpServer, httpPort := pickHTTPHint(fpRes.HTTP)
 		openPorts := fpRes.OpenPorts
 		// Persist an empty result too if fingerprinting ran but found nothing,
 		// so stale ports from a previous scan do not linger.
@@ -112,6 +113,7 @@ func (s *Service) enrichDevices(ctx context.Context) {
 		if err := s.opts.Store.UpdateDeviceIdentity(ctx, d.ID, store.DeviceIdentity{
 			Hostname: hostname, Type: cls.Type, TypeReason: cls.Reason,
 			TypeConfidence: cls.Confidence, OpenPorts: openPorts,
+			HTTPTitle: httpTitle, HTTPServer: httpServer, HTTPPort: httpPort,
 		}); err != nil {
 			s.log.Debug("enrich: update identity failed", "mac", d.MAC, "err", err)
 			continue
@@ -126,6 +128,26 @@ func (s *Service) enrichDevices(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// pickHTTPHint chooses the most informative HTTP hint (preferring a port with
+// a title or server, then lowest port) for the service catalog columns.
+func pickHTTPHint(hints []scanner.HTTPHint) (title, server string, port int) {
+	best := -1
+	for _, h := range hints {
+		score := 0
+		if h.Title != "" {
+			score += 2
+		}
+		if h.Server != "" {
+			score++
+		}
+		if best < 0 || score > best {
+			best = score
+			title, server, port = h.Title, h.Server, h.Port
+		}
+	}
+	return title, server, port
 }
 
 func equalFoldHost(a, b string) bool {
