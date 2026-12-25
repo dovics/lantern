@@ -12,11 +12,14 @@ import {
 import type { Device, DeviceType } from '../api/types'
 import {
   DEVICE_TYPE_OPTIONS,
+  deviceExtras,
   deviceMeta,
   deviceTitle,
   formatDuration,
   formatTime,
+  isManualType,
   relativeTime,
+  typeHintText,
 } from '../lib/deviceMeta'
 
 interface DeviceListViewProps {
@@ -190,6 +193,9 @@ export function DeviceListView({
               {filtered.map((d) => {
                 const meta = deviceMeta(d.type)
                 const Icon = meta.icon
+                const manual = isManualType(d)
+                const hint = typeHintText(d)
+                const extras = deviceExtras(d)
                 const uptime =
                   d.current_uptime_seconds ??
                   (d.online && d.online_since ? Math.max(0, Math.floor(Date.now() / 1000) - d.online_since) : 0)
@@ -202,19 +208,29 @@ export function DeviceListView({
                     <td className="px-5 py-3">
                       <div className="flex items-center gap-2.5">
                         <span
-                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border"
+                          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border-2"
                           style={{
-                            borderColor: `${d.online ? meta.color : '#475569'}55`,
-                            background: `${d.online ? meta.color : '#475569'}14`,
+                            borderColor: d.online ? `${meta.color}88` : '#47556955',
+                            background: d.online ? `${meta.color}1f` : '#47556914',
+                            boxShadow: d.online ? `0 0 14px -4px ${meta.color}88` : undefined,
                           }}
+                          aria-label={`类型：${meta.label}`}
                         >
-                          <Icon size={15} style={{ color: d.online ? meta.color : '#64748b' }} />
+                          <Icon size={17} strokeWidth={2.1} style={{ color: d.online ? meta.color : '#64748b' }} />
                         </span>
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5 truncate font-medium text-slate-100">
                             {deviceTitle(d)}
                             {d.is_gateway && (
                               <span className="rounded bg-cyan-400/15 px-1.5 py-px text-[9.5px] text-cyan-200">网关</span>
+                            )}
+                            {manual && (
+                              <span
+                                className="rounded bg-cyan-400/15 px-1.5 py-px text-[9.5px] text-cyan-100"
+                                title="类型由用户手动指定并固定"
+                              >
+                                手动指定
+                              </span>
                             )}
                           </div>
                           <div className="truncate text-[11px] text-slate-500" title={d.note}>
@@ -225,6 +241,16 @@ export function DeviceListView({
                               </span>
                             )}
                           </div>
+                          {(hint || extras.length > 0) && (
+                            <div
+                              className="mt-0.5 truncate text-[10px] text-slate-500"
+                              title={[hint ? `类型依据：${hint}` : '', ...extras].filter(Boolean).join(' · ')}
+                            >
+                              {hint && <span className="text-slate-400/85">依据：{hint}</span>}
+                              {hint && extras.length > 0 && <span className="mx-1 text-slate-600">·</span>}
+                              {extras.length > 0 && <span className="text-slate-600">{extras.join(' · ')}</span>}
+                            </div>
+                          )}
                         </div>
                       </div>
                     </td>
@@ -240,7 +266,13 @@ export function DeviceListView({
                         onClick={(e) => e.stopPropagation()}
                         onChange={(e) => onSetType(d, e.target.value as DeviceType)}
                         className="rounded-lg border border-white/10 bg-ink-800 px-2 py-1 text-[11px] text-slate-300 outline-none focus:border-cyan-300/40"
-                        title={d.type_source === 'manual' ? '已手动指定类型' : '自动推断，可修改'}
+                        title={
+                          manual
+                            ? '已手动指定类型'
+                            : d.type_reason
+                              ? `自动推断：${d.type_reason}（可修改）`
+                              : '自动推断，可修改'
+                        }
                       >
                         {DEVICE_TYPE_OPTIONS.map((t) => (
                           <option key={t} value={t}>
@@ -248,6 +280,11 @@ export function DeviceListView({
                           </option>
                         ))}
                       </select>
+                      {manual ? (
+                        <div className="mt-1 text-[9.5px] text-cyan-200/80">手动指定</div>
+                      ) : (
+                        hint && <div className="mt-1 max-w-[140px] truncate text-[9.5px] text-slate-500" title={hint}>{hint}</div>
+                      )}
                     </td>
                     <td className="px-3 py-3">
                       <span

@@ -2,7 +2,10 @@ import { Handle, Position, type Node, type NodeProps } from '@xyflow/react'
 import { Check, Copy, History, Power, WifiOff } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { Device } from '../api/types'
-import { deviceMeta, formatDuration, formatTime, relativeTime } from '../lib/deviceMeta'
+import { deviceMeta, deviceExtras, deviceTitle, formatDuration, formatTime, isManualType, relativeTime, typeHintText } from '../lib/deviceMeta'
+
+const BAR_BTN =
+  'nodrag nopan flex h-7 w-7 items-center justify-center rounded-full text-slate-300 transition-colors hover:bg-cyan-400/15 hover:text-cyan-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300/70'
 
 export interface DeviceNodeData extends Record<string, unknown> {
   device: Device
@@ -39,7 +42,19 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
   }, [pulseKey])
 
   const accent = online ? meta.color : '#64748b'
-  const title = device.name || device.hostname || device.ip || device.mac
+  const title = deviceTitle(device)
+  const manual = isManualType(device)
+  const typeHint = typeHintText(device)
+  const extras = deviceExtras(device)
+  const tooltip = [
+    title,
+    meta.label,
+    manual ? '类型：手动指定' : typeHint ? `类型依据：${typeHint}` : '',
+    extras.join(' · '),
+    '双击重命名 · 右键更多操作',
+  ]
+    .filter(Boolean)
+    .join(' · ')
 
   const copyValue = async (value: string, e: React.MouseEvent) => {
     e.stopPropagation()
@@ -62,8 +77,14 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
 
   return (
     <div
+      className="group relative w-[224px]"
+      data-device-id={device.id}
+      data-online={online ? 'true' : 'false'}
+      data-device-type={device.type}
+    >
+    <div
       className={[
-        'lantern-node-ring group relative w-[224px] rounded-2xl px-3.5 py-3 transition-all duration-300',
+        'lantern-node-ring relative rounded-2xl px-3.5 py-3 transition-all duration-300',
         online ? 'glass' : 'glass opacity-60 saturate-50',
         highlighted ? 'glow-border-cyan' : '',
         dimmed ? 'opacity-35' : '',
@@ -78,9 +99,7 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
         e.stopPropagation()
         data.onRequestRename?.(device)
       }}
-      title={`${title} · 双击重命名 · 右键更多操作`}
-      data-device-id={device.id}
-      data-online={online ? 'true' : 'false'}
+      title={tooltip}
     >
       {/* Hidden connection handles on all four sides */}
       {HANDLES.map((h) => (
@@ -99,8 +118,8 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
       )}
 
       <div className="relative flex items-start gap-2.5">
-        {/* Icon medallion with pulse ring */}
-        <div className="relative mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center">
+        {/* Icon medallion with pulse ring — colour-coded & enlarged by type */}
+        <div className="relative mt-0.5 flex h-11 w-11 shrink-0 items-center justify-center">
           {online && (
             <span
               className="animate-pulse-ring absolute inset-0 rounded-full"
@@ -108,16 +127,17 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
             />
           )}
           <div
-            className="relative flex h-10 w-10 items-center justify-center rounded-full border"
+            className="relative flex h-11 w-11 items-center justify-center rounded-full border-2"
             style={{
-              borderColor: `${accent}66`,
+              borderColor: online ? `${accent}99` : '#47556966',
               background: online
-                ? `radial-gradient(circle at 35% 25%, ${accent}33, rgb(7 11 20 / 0.9))`
+                ? `radial-gradient(circle at 35% 25%, ${accent}3d, rgb(7 11 20 / 0.92))`
                 : 'rgb(15 23 42 / 0.9)',
-              boxShadow: online ? `0 0 18px -2px ${accent}88` : 'none',
+              boxShadow: online ? `0 0 18px -2px ${accent}99` : 'none',
             }}
+            aria-label={`类型：${meta.label}`}
           >
-            <Icon size={18} strokeWidth={1.9} style={{ color: online ? accent : '#94a3b8' }} />
+            <Icon size={20} strokeWidth={2.1} style={{ color: online ? accent : '#94a3b8' }} />
           </div>
           {/* Online/offline status dot */}
           <span
@@ -130,7 +150,7 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
         </div>
 
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5 pr-10">
+          <div className="flex items-center gap-1.5">
             <div
               className={[
                 'truncate text-[13px] font-semibold tracking-tight',
@@ -142,6 +162,14 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
             {device.is_gateway && (
               <span className="shrink-0 rounded bg-cyan-400/15 px-1.5 py-px text-[9.5px] font-medium text-cyan-200">
                 网关
+              </span>
+            )}
+            {manual && (
+              <span
+                className="shrink-0 rounded bg-cyan-400/15 px-1.5 py-px text-[9.5px] font-medium text-cyan-100"
+                title="类型由用户手动指定并固定"
+              >
+                手动指定
               </span>
             )}
           </div>
@@ -161,37 +189,16 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
               .filter(Boolean)
               .join(' · ') || meta.label}
           </div>
-        </div>
-
-        {/* Hover quick actions */}
-        <div className="absolute top-2 right-2 flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-          <button
-            type="button"
-            className="rounded-md p-1 text-slate-400 hover:bg-white/10 hover:text-cyan-200"
-            title={copied ? '已复制' : '复制 IP'}
-            aria-label="复制 IP"
-            onClick={(e) => copyValue(device.ip, e)}
-          >
-            {copied ? <Check size={13} /> : <Copy size={13} />}
-          </button>
-          <button
-            type="button"
-            className="rounded-md p-1 text-slate-400 hover:bg-white/10 hover:text-cyan-200"
-            title="查看在线历史"
-            aria-label="查看在线历史"
-            onClick={dispatch('lantern:history')}
-          >
-            <History size={13} />
-          </button>
-          <button
-            type="button"
-            className="rounded-md p-1 text-slate-400 hover:bg-white/10 hover:text-cyan-200"
-            title="Wake-on-LAN"
-            aria-label="Wake-on-LAN"
-            onClick={dispatch('lantern:wol')}
-          >
-            <Power size={13} />
-          </button>
+          {typeHint && (
+            <div className="mt-1 truncate text-[10px] text-slate-400/85" title={`类型依据：${typeHint}`}>
+              依据：{typeHint}
+            </div>
+          )}
+          {!typeHint && extras.length > 0 && (
+            <div className="mt-1 truncate text-[10px] text-slate-500/90" title={extras.join(' · ')}>
+              {extras.join(' · ')}
+            </div>
+          )}
         </div>
       </div>
 
@@ -238,6 +245,47 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
       {highlighted && (
         <span className="pointer-events-none absolute -inset-[3px] rounded-[18px] border border-cyan-300/50" />
       )}
+    </div>
+
+      {/* Floating quick-action bar BELOW the card (out-of-node, offset).
+          Hidden until hover/focus-within; never overlaps the card's text.
+          `pt-2` bridges the gap so the pointer can travel to it without
+          losing :hover on the group wrapper. */}
+      <div className="pointer-events-none absolute top-full left-1/2 z-20 -translate-x-1/2 pt-2 opacity-0 transition-all duration-200 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
+        <div
+          role="toolbar"
+          aria-label={`${title} 快捷操作`}
+          className="glass-strong flex items-center gap-0.5 rounded-full px-1.5 py-1 shadow-[0_10px_30px_-12px_rgba(0,0,0,0.9)] ring-1 ring-white/10"
+        >
+          <button
+            type="button"
+            className={BAR_BTN}
+            title={copied ? '已复制' : '复制 IP'}
+            aria-label="复制 IP"
+            onClick={(e) => copyValue(device.ip, e)}
+          >
+            {copied ? <Check size={13} className="text-emerald-300" /> : <Copy size={13} />}
+          </button>
+          <button
+            type="button"
+            className={BAR_BTN}
+            title="查看在线历史"
+            aria-label="查看在线历史"
+            onClick={dispatch('lantern:history')}
+          >
+            <History size={13} />
+          </button>
+          <button
+            type="button"
+            className={BAR_BTN}
+            title="Wake-on-LAN"
+            aria-label="Wake-on-LAN"
+            onClick={dispatch('lantern:wol')}
+          >
+            <Power size={13} />
+          </button>
+        </div>
+      </div>
     </div>
   )
 }

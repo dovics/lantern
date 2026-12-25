@@ -31,6 +31,20 @@ export interface Device {
   /** seconds in the current online session; 0 when offline */
   current_uptime_seconds?: number
   type_source?: string
+  // --- optional device-classification fields (added by the classify backend;
+  // older backends omit them, so all consumers must tolerate undefined) ---
+  /** Human-readable (Chinese) reason for the inferred type, e.g. "厂商 Apple + 62078/iPhone 同步端口". */
+  type_reason?: string
+  /** Open TCP ports observed during a scan. */
+  open_ports?: number[]
+  /** Device model from SSDP/UPnP description, when available. */
+  model?: string
+  /** Network segment the device was seen on. */
+  network?: 'lan' | 'tailnet'
+  /** Node id on the tailnet (when network === 'tailnet'). */
+  tailnet_node_id?: string
+  /** Operating system guess (e.g. from hostname/TTL/mDNS). */
+  os?: string
 }
 
 export interface NotificationItem {
@@ -80,10 +94,27 @@ export interface PortMapping {
   owned?: boolean
   /** Seconds left for leased owned mappings. */
   lease_remaining?: number | null
-  /** "router" = currently on the router; "ledger" = owned ledger row missing from the router. */
+  /** Compatibility for older payloads. */
   owner?: string
   /** Whether the mapping is currently present on the router. */
   present?: boolean
+  /**
+   * Whether internal_ip belongs to the LANtern host itself. Many routers
+   * (e.g. Huawei ONTs) only allow the device a mapping points at to delete it;
+   * non-deletable entries may be rejected with 409 code=delete_rejected.
+   */
+  deletable?: boolean
+}
+
+/** Error body shape for 409 responses on port-mapping delete/create. */
+export interface PortMappingErrorBody {
+  error?: string
+  code?: string
+  /** Raw UPnP error code (e.g. 714 = NoSuchEntryInArray) from the router. */
+  upnp_code?: number
+  /** The existing mapping involved in a conflict / rejected delete. */
+  existing?: PortMapping
+  detail?: string
 }
 
 export interface RouterStatus {

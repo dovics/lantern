@@ -90,7 +90,9 @@ export function layoutDevices(devices: Device[], mode: LayoutMode): LayoutResult
     const cols = Math.max(1, Math.ceil(Math.sqrt(Math.max(1, n) * 1.55)))
     const ordered = gateway ? [gateway, ...satellites] : devices
     const gapX = NODE_W + 56
-    const gapY = NODE_H + 46
+    // Extra vertical room: nodes can grow ~1 line taller (classification hint)
+    // and the hover quick-action bar floats just below each card.
+    const gapY = NODE_H + 86
     ordered.forEach((d, i) => {
       const col = i % cols
       const row = Math.floor(i / cols)

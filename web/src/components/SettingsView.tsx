@@ -403,6 +403,9 @@ export function SettingsView({ health, system, scan, healthError, systemError, d
           家庭局域网感知与网络健康工具 · Go 单二进制 + 内嵌 React 前端 + SQLite · 版本 {version}。
           通知走站内通知中心（SSE），不接入 Slack / 邮件。扫描状态每 1.5 秒轮询（扫描中）刷新。
           <RefreshCw size={11} className="ml-1 inline" />
+          <div className="mt-2 border-t border-white/5 pt-2 text-[11px] text-slate-500">
+            设备识别依赖 mDNS / SSDP / 反向 DNS / 常见端口指纹，可能误判，可在设备上右键（或列表「类型」下拉）手动改类型并固定。
+          </div>
         </div>
       </div>
     </div>

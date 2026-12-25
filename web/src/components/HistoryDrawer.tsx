@@ -15,10 +15,13 @@ import type { Device, DeviceEvent } from '../api/types'
 import { useDeviceEventsQuery, useDeviceIPsQuery } from '../hooks/queries'
 import { MOCK_EVENTS, MOCK_IPS } from '../lib/mock'
 import {
+  deviceExtras,
+  deviceMeta,
   formatDateTime,
   formatDuration,
   formatTime,
   relativeTime,
+  typeHintText,
 } from '../lib/deviceMeta'
 
 interface HistoryDrawerProps {
@@ -164,10 +167,39 @@ export function HistoryDrawer({ device, demo, onClose }: HistoryDrawerProps) {
             <Stat
               label="IP / 类型"
               value={device.ip || '—'}
-              sub={`${device.type}${device.type_source === 'manual' ? '（手动）' : ''}`}
+              sub={`${deviceMeta(device.type).label}${device.type_source === 'manual' ? '（手动指定）' : ''}`}
               mono
             />
           </div>
+
+          {/* Classification details (optional fields from the classify backend) */}
+          {(() => {
+            const hint = typeHintText(device)
+            const extras = deviceExtras(device)
+            if (!hint && extras.length === 0) return null
+            return (
+              <div
+                className="mb-4 rounded-xl border border-white/8 bg-white/[0.03] px-3 py-2.5 text-[11px] leading-relaxed"
+                data-testid="history-classify"
+              >
+                {device.type_source === 'manual' ? (
+                  <div className="text-cyan-200/90">设备类型：手动指定</div>
+                ) : hint ? (
+                  <div className="text-slate-400">
+                    <span className="text-slate-500">类型依据：</span>
+                    <span className="text-slate-300">{hint}</span>
+                  </div>
+                ) : null}
+                {extras.length > 0 && (
+                  <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-slate-400">
+                    {extras.map((x) => (
+                      <span key={x}>{x}</span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )
+          })()}
 
           {/* IP history */}
           <div className="mb-5">

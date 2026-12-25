@@ -574,6 +574,7 @@ function AppInner({
               prefillDevice={prefillDevice}
               upnpCapability={capabilities?.upnp}
               systemUpnp={systemQuery.data?.upnp}
+              interfaceIp={systemQuery.data?.interface?.ip}
               onToast={(m, k) => toast.push(m, k ?? 'info')}
             />
           )}

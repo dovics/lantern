@@ -5,6 +5,8 @@ import {
   CheckCircle2,
   Clock,
   Globe,
+  HelpCircle,
+  Info,
   Plus,
   RefreshCw,
   Router,
@@ -13,6 +15,7 @@ import {
   ServerCog,
   Trash2,
   Unplug,
+  WifiOff,
   XCircle,
 } from 'lucide-react'
 import {
@@ -44,7 +47,28 @@ interface PortMappingsViewProps {
   upnpCapability?: { available: boolean; reason?: string }
   /** UPnP status block from /api/system (used as fallback router info). */
   systemUpnp?: UpnpSystemStatus
+  /** LAN interface IP of the LANtern host (/api/system interface.ip); a mapping
+   *  pointing here targets the host itself rather than an unknown device. */
+  interfaceIp?: string
   onToast: (message: string, kind?: 'info' | 'success' | 'warn') => void
+}
+
+/**
+ * How a mapping's internal target relates to the LAN and the discovered device
+ * list. Purely informational — nothing is hidden or deleted based on this.
+ */
+type TargetState =
+  | { kind: 'device'; device: Device; online: boolean }
+  | { kind: 'host' }
+  | { kind: 'unknown' }
+
+function resolveTarget(m: PortMapping, devices: Device[], interfaceIp?: string): TargetState {
+  const linked = m.device_id != null ? devices.find((d) => d.id === m.device_id) : undefined
+  if (linked) return { kind: 'device', device: linked, online: linked.online }
+  const byIp = m.internal_ip ? devices.find((d) => d.ip === m.internal_ip) : undefined
+  if (byIp) return { kind: 'device', device: byIp, online: byIp.online }
+  if (interfaceIp && m.internal_ip === interfaceIp) return { kind: 'host' }
+  return { kind: 'unknown' }
 }
 
 type ConflictState = { kind: 'conflict'; existing?: PortMapping; message: string } | null
@@ -112,6 +136,7 @@ export function PortMappingsView({
   prefillDevice,
   upnpCapability,
   systemUpnp,
+  interfaceIp,
   onToast,
 }: PortMappingsViewProps) {
   const { data, isError, isLoading, error, refetch, isFetching } = usePortMappingsQuery()
@@ -288,8 +313,41 @@ export function PortMappingsView({
     },
     onError: (err: unknown) => {
       const code = apiErrorCode(err)
-      if (code === 'not_owned' || (err instanceof ApiError && err.status === 409)) {
+      const invalidate = () => {
+        // Always resync so the list reflects what is actually on the router.
+        void queryClient.invalidateQueries({ queryKey: queryKeys.portMappings })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.system })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.health })
+      }
+      if (code === 'delete_rejected') {
+        // Router refused (e.g. Huawei ONT 714): keep the row, show backend's
+        // Chinese explanation and refresh from the router.
+        const body = err instanceof ApiError ? (err.body as { error?: string } | undefined) : undefined
+        onToast(`删除被路由器拒绝：${body?.error || (err instanceof Error ? err.message : '条目仍然存在')}`, 'warn')
+        invalidate()
+      } else if (code === 'not_owned') {
+        // Server says the mapping isn't ours: if it sent the existing entry,
+        // ask for force confirmation before retrying.
+        const existing =
+          err instanceof ApiError ? (err.body as { existing?: PortMapping } | undefined)?.existing : undefined
+        if (existing) {
+          void nav
+            .confirm({
+              title: '该映射由外部程序创建，强制删除？',
+              message: `该映射不是 LANtern 创建的（来源：${existing.source || '外部'}）。\n强制删除会直接修改路由器上的映射表，可能影响其他应用。\n\n${existing.protocol} ${existing.external_port} → ${existing.internal_ip}:${existing.internal_port}`,
+              confirmLabel: '强制删除',
+              danger: true,
+            })
+            .then((ok) => {
+              if (ok) remove.mutate({ id: existing.id, force: true })
+            })
+        } else {
+          onToast(`删除被拒绝：${err instanceof Error ? err.message : '该映射不是 LANtern 创建的'}`, 'warn')
+        }
+        invalidate()
+      } else if (err instanceof ApiError && err.status === 409) {
         onToast(`删除被拒绝：${err instanceof Error ? err.message : '该映射不是 LANtern 创建的'}`, 'warn')
+        invalidate()
       } else if (err instanceof ApiError && err.status === 503) {
         onToast('UPnP 服务已禁用或未就绪（503），无法删除映射', 'warn')
       } else {
@@ -335,10 +393,14 @@ export function PortMappingsView({
   }
 
   const handleDelete = async (m: PortMapping) => {
+    const nonLocalHint =
+      m.deletable === false
+        ? '\n\n注意：该映射的目标不是 LANtern 本机；华为光猫等设备只允许映射指向的设备删除自身条目，删除可能被路由器拒绝（届时请在原设备上删除或在光猫管理页面清理）。'
+        : ''
     if (isExternal(m)) {
       const ok = await nav.confirm({
         title: '删除外部创建的映射？',
-        message: `该映射不是 LANtern 创建的（来源：${m.source || '外部'}）。\n强制删除会直接修改路由器上的映射表，可能影响其他应用（如 Tailscale / ZeroTier）。\n\n${m.protocol} ${m.external_port} → ${m.internal_ip}:${m.internal_port}`,
+        message: `该映射不是 LANtern 创建的（来源：${m.source || '外部'}）。\n强制删除会直接修改路由器上的映射表，可能影响其他应用（如 Tailscale / ZeroTier）。\n\n${m.protocol} ${m.external_port} → ${m.internal_ip}:${m.internal_port}${nonLocalHint}`,
         confirmLabel: '强制删除',
         danger: true,
       })
@@ -346,7 +408,17 @@ export function PortMappingsView({
       remove.mutate({ id: m.id, force: true })
       return
     }
-    // Owned mappings are deleted directly (no confirmation).
+    if (m.deletable === false) {
+      const ok = await nav.confirm({
+        title: '删除该映射？',
+        message: `${m.protocol} ${m.external_port} → ${m.internal_ip}:${m.internal_port}${nonLocalHint}`,
+        confirmLabel: '尝试删除',
+        danger: true,
+      })
+      if (!ok) return
+    }
+    // Owned mappings are deleted directly (no confirmation) unless the target
+    // is not this host and the router may reject the delete.
     remove.mutate({ id: m.id, force: false })
   }
 
@@ -362,6 +434,20 @@ export function PortMappingsView({
   }, [mappings, query])
 
   const lastSyncDate = parseServerTime(router?.last_sync_at)
+
+  // Target association summary (informational only — never hides a mapping).
+  const unknownTargets = useMemo(
+    () => mappings.filter((m) => resolveTarget(m, devices, interfaceIp).kind === 'unknown'),
+    [mappings, devices, interfaceIp],
+  )
+  const offlineTargets = useMemo(
+    () =>
+      mappings.filter((m) => {
+        const t = resolveTarget(m, devices, interfaceIp)
+        return t.kind === 'device' && !t.online
+      }),
+    [mappings, devices, interfaceIp],
+  )
 
   return (
     <div className="glass flex h-full flex-col overflow-hidden rounded-2xl">
@@ -472,6 +558,43 @@ export function PortMappingsView({
                 <div className="font-medium">无法读取端口映射</div>
                 <div className="text-amber-200/80">{errorMessage(undefined, error instanceof Error ? error.message : '后端不可达')}</div>
               </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Target-association hints (informational; mappings are never hidden or deleted) */}
+      {!isLoading && !isError && (unknownTargets.length > 0 || offlineTargets.length > 0) && (
+        <div
+          className="mx-5 mt-3 flex items-start gap-2.5 rounded-xl border border-slate-400/20 bg-slate-400/[0.07] px-3.5 py-2.5 text-[11.5px] leading-relaxed text-slate-300"
+          role="status"
+          data-testid="upnp-target-hint"
+        >
+          <Info size={15} className="mt-0.5 shrink-0 text-slate-400" />
+          <div>
+            {unknownTargets.length > 0 && (
+              <div>
+                <span className="font-medium text-slate-200">
+                  {unknownTargets.length} 条映射的目标不在当前局域网发现列表
+                </span>
+                （
+                {unknownTargets
+                  .slice(0, 3)
+                  .map((m) => `${m.internal_ip}:${m.internal_port}`)
+                  .join('、')}
+                {unknownTargets.length > 3 ? ' 等' : ''}
+                ）：可能为历史遗留映射或设备已离线/不在网内，已保留显示，不会自动删除。
+              </div>
+            )}
+            {offlineTargets.length > 0 && (
+              <div className={unknownTargets.length > 0 ? 'mt-0.5 text-slate-400' : ''}>
+                {offlineTargets.length} 条映射的目标设备当前离线（已关联设备但未在线）。
+              </div>
+            )}
+            {mappings.some((m) => m.deletable === false) && (
+              <div className={unknownTargets.length + offlineTargets.length > 0 ? 'mt-0.5 text-slate-400' : ''}>
+                部分映射的目标不是本机（标记「非本机」）：华为光猫只允许映射指向的设备删除自身条目，删除可能被拒绝，可尝试后按提示到原设备或光猫管理页清理。
+              </div>
             )}
           </div>
         </div>
@@ -697,10 +820,16 @@ export function PortMappingsView({
             <tbody>
               {filtered.map((m: PortMapping) => {
                 const external = isExternal(m)
-                const device = m.device_id != null ? devices.find((x) => x.id === m.device_id) : undefined
+                const target = resolveTarget(m, devices, interfaceIp)
+                const device = target.kind === 'device' ? target.device : undefined
                 const busy = remove.isPending || renew.isPending || sync.isPending
                 return (
-                  <tr key={m.id} className="border-t border-white/5 hover:bg-white/[0.03]">
+                  <tr
+                    key={m.id}
+                    className="border-t border-white/5 hover:bg-white/[0.03]"
+                    data-mapping-id={m.id}
+                    data-target-state={target.kind === 'device' ? (target.online ? 'online' : 'offline') : target.kind}
+                  >
                     <td className="px-5 py-3">
                       <span
                         className={[
@@ -712,8 +841,45 @@ export function PortMappingsView({
                       </span>
                     </td>
                     <td className="px-3 py-3 font-mono text-slate-200">{m.external_port}</td>
-                    <td className="px-3 py-3 font-mono text-slate-300">
-                      {m.internal_ip}:{m.internal_port}
+                    <td className="px-3 py-3">
+                      <div className="font-mono text-slate-300">
+                        {m.internal_ip}:{m.internal_port}
+                      </div>
+                      {target.kind === 'unknown' && (
+                        <span
+                          className="mt-1 inline-flex items-center gap-1 rounded-full border border-slate-400/30 bg-slate-400/10 px-2 py-0.5 text-[10px] text-slate-300"
+                          title={`内网目标 ${m.internal_ip} 不在当前局域网设备发现列表${m.device_id == null ? '，且未关联任何设备' : ''}。可能为历史遗留映射，或目标设备当前离线/不在网内；不会自动删除。${m.deletable === false ? '\n该目标也不是本机：华为光猫等只允许映射指向的设备删除自身条目，删除可能被拒绝。' : ''}`}
+                        >
+                          <HelpCircle size={10} className="shrink-0 text-slate-400" />
+                          目标不在局域网 / 未发现（可能为历史映射）
+                          {m.deletable === false && <span className="text-slate-500">· 非本机，删除可能被拒</span>}
+                        </span>
+                      )}
+                      {target.kind === 'device' && !target.online && (
+                        <span
+                          className="mt-1 inline-flex items-center gap-1 rounded-full border border-amber-300/30 bg-amber-400/10 px-2 py-0.5 text-[10px] text-amber-200"
+                          title={`已关联设备 ${deviceTitle(target.device)}，但该设备当前不在线`}
+                        >
+                          <WifiOff size={10} className="shrink-0" />
+                          目标离线
+                        </span>
+                      )}
+                      {target.kind === 'host' && (
+                        <span
+                          className="mt-1 inline-flex items-center gap-1 rounded-full border border-cyan-300/25 bg-cyan-400/10 px-2 py-0.5 text-[10px] text-cyan-200"
+                          title={`内网目标 ${m.internal_ip} 是 LANtern 宿主机本机网卡地址（未作为设备条目出现）`}
+                        >
+                          本机（LANtern 宿主机）
+                        </span>
+                      )}
+                      {m.deletable === false && target.kind !== 'unknown' && (
+                        <span
+                          className="mt-1 inline-flex items-center gap-1 rounded-full border border-slate-400/25 bg-white/[0.03] px-2 py-0.5 text-[10px] text-slate-400"
+                          title="该映射的目标不是 LANtern 本机；华为光猫等只允许映射指向的设备删除自身条目，删除可能被路由拒绝（可尝试，被拒后请到原设备或光猫管理页清理）"
+                        >
+                          非本机目标，光猫可能拒绝删除
+                        </span>
+                      )}
                     </td>
                     <td className="px-3 py-3 text-slate-300">
                       <div className="truncate" title={m.description || m.name || undefined}>
@@ -786,10 +952,12 @@ export function PortMappingsView({
                             demo || notFound || !upnpAvailable
                               ? 'UPnP 不可用，无法删除'
                               : external
-                                ? '强制删除外部映射（需二次确认）'
+                                ? `强制删除外部映射（需二次确认）${m.deletable === false ? '；非本机目标，路由器可能拒绝' : ''}`
                                 : m.present === false
                                   ? '路由器上已缺失，删除可清理台账记录'
-                                  : '删除映射'
+                                  : m.deletable === false
+                                    ? '删除映射（非本机目标，路由器可能拒绝）'
+                                    : '删除映射'
                           }
                           aria-label={external ? '强制删除外部映射' : '删除映射'}
                         >

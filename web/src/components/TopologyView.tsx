@@ -98,7 +98,8 @@ function buildGraph(
       },
       draggable: true,
       selectable: true,
-      zIndex: d.is_gateway ? 10 : 1,
+      // Hovered node is lifted so its floating action bar stays above neighbours.
+      zIndex: hoveredId === d.id ? 30 : d.is_gateway ? 10 : 1,
     }
   })
 

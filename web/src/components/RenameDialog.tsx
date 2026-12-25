@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Tag } from 'lucide-react'
 import type { Device, DeviceType } from '../api/types'
-import { DEVICE_TYPE_OPTIONS, deviceMeta } from '../lib/deviceMeta'
+import { DEVICE_TYPE_OPTIONS, deviceExtras, deviceMeta, typeHintText } from '../lib/deviceMeta'
 
 interface RenameDialogProps {
   device: Device | null
@@ -101,6 +101,17 @@ export function RenameDialog({ device, saving, liveUpdateFailed, onCancel, onSav
               </option>
             ))}
           </select>
+          {(() => {
+            const hint = typeHintText(device)
+            const extras = deviceExtras(device)
+            if (!hint && extras.length === 0) return null
+            return (
+              <span className="mt-1.5 block text-[10.5px] leading-relaxed text-slate-500">
+                {hint && <span className="block">当前类型依据：{hint}</span>}
+                {extras.length > 0 && <span className="block text-slate-600">{extras.join(' · ')}</span>}
+              </span>
+            )
+          })()}
         </label>
 
         {liveUpdateFailed && (

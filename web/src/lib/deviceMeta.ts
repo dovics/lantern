@@ -46,6 +46,60 @@ export function deviceTitle(d: { name?: string; hostname?: string; ip?: string; 
   return d.name || d.hostname || d.ip || d.mac || '未知设备'
 }
 
+/** Vendor label the backend assigns to locally-administered (randomized) MACs. */
+export function isRandomMacVendor(vendor: string | undefined | null): boolean {
+  return !!vendor && vendor.includes('随机 MAC')
+}
+
+/**
+ * Why this device got its current type — shown as small helper text in cards,
+ * lists and the detail drawer. Returns null when the backend provides nothing.
+ * - manual type: null (a separate "手动指定" badge is rendered instead)
+ * - backend `type_reason` when present
+ * - randomized MAC with unknown type: a friendly explanation
+ */
+export function typeHintText(d: {
+  type?: string
+  vendor?: string
+  type_source?: string
+  type_reason?: string
+}): string | null {
+  if (d.type_source === 'manual') return null
+  if (d.type_reason) return d.type_reason
+  if ((!d.type || d.type === 'unknown') && isRandomMacVendor(d.vendor)) {
+    return '随机 MAC（手机/物联网设备常见）'
+  }
+  return null
+}
+
+/** True when the user pinned the type manually. */
+export function isManualType(d: { type_source?: string }): boolean {
+  return d.type_source === 'manual'
+}
+
+/** Extra classification facts (model / OS / open ports / network) for detail views. */
+export function deviceExtras(d: {
+  model?: string
+  os?: string
+  open_ports?: number[]
+  network?: 'lan' | 'tailnet'
+  tailnet_node_id?: string
+}): string[] {
+  const out: string[] = []
+  if (d.model) out.push(`型号 ${d.model}`)
+  if (d.os) out.push(`系统 ${d.os}`)
+  if (d.open_ports && d.open_ports.length > 0) out.push(`开放端口 ${d.open_ports.join(', ')}`)
+  if (d.network === 'tailnet') {
+    out.push(d.tailnet_node_id ? `Tailnet 节点 ${d.tailnet_node_id}` : 'Tailnet 设备')
+  }
+  return out
+}
+
+/** Single-line compact extra summary (for list rows / tooltips). */
+export function deviceExtrasLine(d: Parameters<typeof deviceExtras>[0]): string {
+  return deviceExtras(d).join(' · ')
+}
+
 export function formatTime(unixSec: number | undefined | null): string {
   if (!unixSec) return '—'
   const d = new Date(unixSec * 1000)
