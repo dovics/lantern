@@ -42,6 +42,11 @@ const (
 	DefaultIPv6Retention    = 720 * time.Hour
 	// DefaultDNSDomains are the DNS test domains.
 	DefaultDNSDomains = "www.baidu.com,goproxy.cn,github.com,registry-1.docker.io"
+
+	// Phase 3 webhook defaults.
+	DefaultWebhookTimeout = 5 * time.Second
+	DefaultWebhookQueue   = 256
+	MaxWebhookQueue       = 4096
 )
 
 // Config is the resolved runtime configuration.
@@ -131,6 +136,20 @@ type Config struct {
 	// IPv6Retention is how long historical IPv6 snapshots are kept
 	// (LANTERN_IPV6_RETENTION; default 720h = 30 days).
 	IPv6Retention time.Duration
+	// --- Phase 3 webhooks / exposure ---
+	// WebhookHTTPTimeout is the per-attempt delivery timeout
+	// (LANTERN_WEBHOOK_TIMEOUT; default 5s, clamped 1s..30s).
+	WebhookHTTPTimeout time.Duration
+	// WebhookQueueSize is the async delivery queue capacity
+	// (LANTERN_WEBHOOK_QUEUE; default 256, clamped 16..4096).
+	WebhookQueueSize int
+	// WebhookRetryDelays is the retry backoff schedule
+	// (LANTERN_WEBHOOK_RETRY, comma-separated Go durations; default 10s,60s,300s).
+	WebhookRetryDelays []time.Duration
+	// ExposureProbeURL, when set (LANTERN_EXPOSURE_PROBE_URL), is GET by the
+	// exposure self-check (3s timeout, no redirects) to hint external
+	// reachability. Empty = no outbound request at all.
+	ExposureProbeURL string
 	// Warnings collects non-fatal configuration problems noticed at load time.
 	Warnings []string
 }
@@ -286,7 +305,62 @@ func Load() Config {
 		}
 	}
 	cfg.loadMetrics()
+	cfg.loadPhase3()
 	return cfg
+}
+
+// loadPhase3 reads the Phase 3 environment variables (webhook delivery and
+// the optional exposure probe URL).
+func (cfg *Config) loadPhase3() {
+	cfg.WebhookHTTPTimeout = DefaultWebhookTimeout
+	cfg.WebhookQueueSize = DefaultWebhookQueue
+	cfg.WebhookRetryDelays = []time.Duration{10 * time.Second, 60 * time.Second, 300 * time.Second}
+	cfg.ExposureProbeURL = strings.TrimSpace(os.Getenv("LANTERN_EXPOSURE_PROBE_URL"))
+	if raw := strings.TrimSpace(os.Getenv("LANTERN_WEBHOOK_TIMEOUT")); raw != "" {
+		if d, err := ParseDuration(raw); err == nil && d > 0 {
+			if d < time.Second {
+				d = time.Second
+			}
+			if d > 30*time.Second {
+				d = 30 * time.Second
+			}
+			cfg.WebhookHTTPTimeout = d
+		} else {
+			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_WEBHOOK_TIMEOUT %q; using %s", raw, DefaultWebhookTimeout))
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("LANTERN_WEBHOOK_QUEUE")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 16 && n <= MaxWebhookQueue {
+			cfg.WebhookQueueSize = n
+		} else {
+			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_WEBHOOK_QUEUE %q; using %d", raw, DefaultWebhookQueue))
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("LANTERN_WEBHOOK_RETRY")); raw != "" {
+		if raw == "0" || raw == "none" || raw == "off" {
+			cfg.WebhookRetryDelays = []time.Duration{}
+		} else {
+			var delays []time.Duration
+			ok := true
+			for _, part := range strings.Split(raw, ",") {
+				part = strings.TrimSpace(part)
+				if part == "" {
+					continue
+				}
+				d, err := ParseDuration(part)
+				if err != nil {
+					ok = false
+					break
+				}
+				delays = append(delays, d)
+			}
+			if ok && len(delays) > 0 && len(delays) <= 6 {
+				cfg.WebhookRetryDelays = delays
+			} else {
+				cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_WEBHOOK_RETRY %q; using 10s,60s,300s", raw))
+			}
+		}
+	}
 }
 
 // loadMetrics reads the Phase 2 observability environment variables. Zero

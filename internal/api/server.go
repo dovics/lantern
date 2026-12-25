@@ -13,22 +13,26 @@ import (
 	"github.com/dovics/lantern/internal/metrics"
 	"github.com/dovics/lantern/internal/monitor"
 	"github.com/dovics/lantern/internal/notify"
+	"github.com/dovics/lantern/internal/security"
 	"github.com/dovics/lantern/internal/store"
 	"github.com/dovics/lantern/internal/upnp"
+	"github.com/dovics/lantern/internal/webhook"
 )
 
 // Server holds the dependencies of the HTTP layer.
 type Server struct {
-	store   *store.Store
-	center  *notify.Center
-	monitor *monitor.Service
-	upnp    *upnp.Service
-	metrics *metrics.Service
-	log     *slog.Logger
-	mux     *http.ServeMux
-	start   time.Time
-	addr    string
-	version string
+	store    *store.Store
+	center   *notify.Center
+	monitor  *monitor.Service
+	upnp     *upnp.Service
+	metrics  *metrics.Service
+	security *security.Service
+	webhooks *webhook.Service
+	log      *slog.Logger
+	mux      *http.ServeMux
+	start    time.Time
+	addr     string
+	version  string
 }
 
 // Options configures a Server.
@@ -45,7 +49,13 @@ type Options struct {
 	// nil degrades the /api/metrics/* endpoints to 503. The service catalog
 	// (/api/services) is derived from the store and works without it.
 	Metrics *metrics.Service
-	Logger  *slog.Logger
+	// Security is the Phase 3 passive ARP security + exposure self-check
+	// service; nil degrades /api/security/* to 503.
+	Security *security.Service
+	// Webhooks is the Phase 3 outbound webhook service; nil degrades
+	// /api/webhooks/* to 503 (the events catalog still works).
+	Webhooks *webhook.Service
+	Logger   *slog.Logger
 	// StaticFS, when non-nil, serves embedded frontend assets (already rooted
 	// at the dist directory) with SPA fallback to index.html.
 	StaticFS staticFS
@@ -69,16 +79,18 @@ func New(opts Options) (*Server, error) {
 		opts.Logger = slog.Default()
 	}
 	s := &Server{
-		store:   opts.Store,
-		center:  opts.Center,
-		monitor: opts.Monitor,
-		upnp:    opts.UPnP,
-		metrics: opts.Metrics,
-		log:     opts.Logger,
-		mux:     http.NewServeMux(),
-		start:   time.Now(),
-		addr:    opts.Addr,
-		version: opts.Version,
+		store:    opts.Store,
+		center:   opts.Center,
+		monitor:  opts.Monitor,
+		upnp:     opts.UPnP,
+		metrics:  opts.Metrics,
+		security: opts.Security,
+		webhooks: opts.Webhooks,
+		log:      opts.Logger,
+		mux:      http.NewServeMux(),
+		start:    time.Now(),
+		addr:     opts.Addr,
+		version:  opts.Version,
 	}
 	s.routes(opts.StaticFS)
 	return s, nil
@@ -137,6 +149,22 @@ func (s *Server) routes(staticFS staticFS) {
 	s.mux.HandleFunc("GET /api/metrics/speed", s.handleSpeed)
 	s.mux.HandleFunc("GET /api/metrics/ipv6", s.handleIPv6)
 	s.mux.HandleFunc("POST /api/metrics/ipv6/check", s.handleIPv6Check)
+
+	// Phase 3: ARP security, public exposure self-check, webhooks.
+	s.mux.HandleFunc("GET /api/security/events", s.handleSecurityEvents)
+	s.mux.HandleFunc("GET /api/security/status", s.handleSecurityStatus)
+	s.mux.HandleFunc("POST /api/security/gateway/accept", s.handleSecurityGatewayAccept)
+	s.mux.HandleFunc("POST /api/security/events/{id}/ack", s.handleSecurityEventAck)
+	s.mux.HandleFunc("POST /api/security/ack-all", s.handleSecurityAckAll)
+	s.mux.HandleFunc("GET /api/security/exposure", s.handleSecurityExposure)
+	s.mux.HandleFunc("POST /api/security/exposure/check", s.handleSecurityExposureCheck)
+	s.mux.HandleFunc("GET /api/webhooks", s.handleListWebhooks)
+	s.mux.HandleFunc("POST /api/webhooks", s.handleCreateWebhook)
+	s.mux.HandleFunc("GET /api/webhooks/events", s.handleWebhookEvents)
+	s.mux.HandleFunc("PUT /api/webhooks/{id}", s.handleUpdateWebhook)
+	s.mux.HandleFunc("DELETE /api/webhooks/{id}", s.handleDeleteWebhook)
+	s.mux.HandleFunc("POST /api/webhooks/{id}/test", s.handleTestWebhook)
+	s.mux.HandleFunc("GET /api/webhooks/{id}/deliveries", s.handleWebhookDeliveries)
 
 	s.mux.HandleFunc("GET /api/events", s.handleSSE)
 
@@ -305,6 +333,52 @@ type systemResponse struct {
 	Subscribers  int                      `json:"subscribers"`
 	PublicIP     string                   `json:"public_ip,omitempty"`
 	Metrics      *metricsSummary          `json:"metrics,omitempty"`
+	Security     *securitySummary         `json:"security,omitempty"`
+}
+
+// securitySummary is an optional compact view of the Phase 3 security and
+// webhook state in /api/system.
+type securitySummary struct {
+	Risk              string `json:"risk"`
+	Events24h         int    `json:"events_24h"`
+	UnackedHigh       int    `json:"unacked_high"`
+	GatewayMACMatches bool   `json:"gateway_mac_matches"`
+	ExposureRisk      string `json:"exposure_risk"`
+	ExposureScore     int    `json:"exposure_score"`
+	WebhooksEnabled   int    `json:"webhooks_enabled"`
+}
+
+// securitySystemSummary builds the compact security summary for /api/system
+// without running any network I/O (reads stored state only).
+func (s *Server) securitySystemSummary() *securitySummary {
+	if s.security == nil && s.webhooks == nil {
+		return nil
+	}
+	sum := &securitySummary{Risk: "none", GatewayMACMatches: true, ExposureRisk: "none"}
+	if s.security != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if st, err := s.security.Status(ctx); err == nil {
+			sum.Risk = st.Risk
+			sum.Events24h = st.Events24h
+			sum.UnackedHigh = st.UnackedHigh
+			sum.GatewayMACMatches = st.Gateway.MACMatches
+			sum.ExposureRisk = st.Exposure.Risk
+			sum.ExposureScore = st.Exposure.Score
+		}
+		cancel()
+	}
+	if s.webhooks != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if hooks, err := s.webhooks.List(ctx); err == nil {
+			for _, h := range hooks {
+				if h.Enabled {
+					sum.WebhooksEnabled++
+				}
+			}
+		}
+		cancel()
+	}
+	return sum
 }
 
 // metricsSummary is an optional compact view of the Phase 2 metrics state in
@@ -367,6 +441,7 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 		resp.Tailscale = &ts
 	}
 	resp.Metrics = s.metricsSummary()
+	resp.Security = s.securitySystemSummary()
 	writeJSON(w, http.StatusOK, resp)
 }
 

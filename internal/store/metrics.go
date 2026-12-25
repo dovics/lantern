@@ -545,7 +545,7 @@ func (s *Store) PurgeIPv6SnapshotsBefore(ctx context.Context, ts int64) (int64, 
 // set (including "health" added in Phase 2).
 func NotificationKindValid(kind string) bool {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "info", "new_device", "public_ip", "upnp", "system", "health":
+	case "info", "new_device", "public_ip", "upnp", "system", "health", "security":
 		return true
 	}
 	return false

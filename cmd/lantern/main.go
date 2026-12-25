@@ -21,10 +21,12 @@ import (
 	"github.com/dovics/lantern/internal/monitor"
 	"github.com/dovics/lantern/internal/notify"
 	"github.com/dovics/lantern/internal/scanner"
+	"github.com/dovics/lantern/internal/security"
 	"github.com/dovics/lantern/internal/store"
 	"github.com/dovics/lantern/internal/tailnet"
 	"github.com/dovics/lantern/internal/upnp"
 	"github.com/dovics/lantern/internal/web"
+	"github.com/dovics/lantern/internal/webhook"
 )
 
 func main() {
@@ -102,6 +104,23 @@ func run() error {
 		tsOpts.client = tsClient
 	}
 
+	// Phase 3 passive security: ARP/IP conflict + gateway-MAC observation and
+	// the public exposure self-check. Wired into the monitor as a passive
+	// observer and to the UPnP service (set below) for mapping enumeration.
+	secOpts := security.Options{
+		Store:            st,
+		Center:           center,
+		Logger:           logger,
+		GatewayIP:        iface.Gateway,
+		SelfIP:           iface.IP,
+		SelfMAC:          iface.MAC,
+		ExposureProbeURL: cfg.ExposureProbeURL,
+		ReadNeighbors: func() ([]scanner.NeighborEntry, error) {
+			return scanner.NewNeighborTable().Read(iface.Name)
+		},
+	}
+	securitySvc := security.New(secOpts)
+
 	mon, err := monitor.New(monitor.Options{
 		Store:                 st,
 		Center:                center,
@@ -116,6 +135,7 @@ func run() error {
 		TailnetRefresh:        cfg.TailscaleRefresh,
 		TailnetDisabled:       tsOpts.disabled,
 		TailnetDisabledReason: tsOpts.reason,
+		Security:              securitySvc,
 	})
 	if err != nil {
 		return err
@@ -137,6 +157,7 @@ func run() error {
 			Capabilities:      mon,
 		})
 		mon.SetStatusProvider(upnpSvc)
+		securitySvc.SetUPnPProvider(upnpAdapter{svc: upnpSvc})
 	} else {
 		mon.SetCapabilities(monitor.Capability{Available: false, Reason: "UPnP 已通过 LANTERN_UPNP_DISABLED=1 禁用"})
 		logger.Info("UPnP disabled by configuration")
@@ -165,6 +186,18 @@ func run() error {
 		IPv6Retention:    cfg.IPv6Retention,
 	})
 
+	// Phase 3 outbound webhooks: subscribes to the SSE bus, maps events and
+	// delivers signed JSON POSTs asynchronously with retry/backoff.
+	webhookSvc := webhook.New(webhook.Options{
+		Store:       st,
+		Center:      center,
+		Logger:      logger,
+		Timeout:     cfg.WebhookHTTPTimeout,
+		QueueSize:   cfg.WebhookQueueSize,
+		RetryDelays: cfg.WebhookRetryDelays,
+		Version:     version,
+	})
+
 	// Embedded frontend. It may be only a placeholder when built without
 	// running the web build first; the SPA handler reports that clearly.
 	staticFS, err := web.DistFS()
@@ -178,6 +211,8 @@ func run() error {
 		Monitor:  mon,
 		UPnP:     upnpSvc,
 		Metrics:  metricsSvc,
+		Security: securitySvc,
+		Webhooks: webhookSvc,
 		Logger:   logger,
 		StaticFS: staticFS,
 		Addr:     cfg.Addr,
@@ -224,6 +259,14 @@ func run() error {
 		logger.Warn("metrics start failed; continuing without background loops", "err", err)
 	}
 	defer metricsSvc.Stop()
+	if err := securitySvc.Start(ctx); err != nil {
+		logger.Warn("security start failed; continuing without passive security checks", "err", err)
+	}
+	defer securitySvc.Stop()
+	if err := webhookSvc.Start(ctx); err != nil {
+		logger.Warn("webhook start failed; deliveries disabled", "err", err)
+	}
+	defer webhookSvc.Stop()
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -251,7 +294,43 @@ func run() error {
 
 // version is reported by /api/health and /api/system. It can be overridden at
 // build time with -ldflags "-X main.version=...".
-var version = "0.2.0-phase2"
+var version = "0.3.0-phase3"
+
+// upnpAdapter adapts *upnp.Service to security.UPnPProvider without making
+// the security package import upnp (upnp imports monitor, which would cycle).
+type upnpAdapter struct{ svc *upnp.Service }
+
+func (a upnpAdapter) ExposureMappings(ctx context.Context) ([]security.MappingView, bool, string) {
+	list, err := a.svc.List(ctx)
+	if err != nil {
+		return nil, false, err.Error()
+	}
+	out := make([]security.MappingView, 0, len(list.Mappings))
+	for _, m := range list.Mappings {
+		out = append(out, security.MappingView{
+			Protocol: m.Protocol, ExternalPort: m.ExternalPort,
+			InternalPort: m.InternalPort, InternalIP: m.InternalIP,
+			Description: m.Description, Owned: m.Owned, Deletable: m.Deletable,
+		})
+	}
+	avail := list.Router.Available
+	reason := ""
+	if !avail {
+		reason = list.Router.LastError
+		if reason == "" {
+			reason = "路由器 UPnP 不可用"
+		}
+	}
+	return out, avail, reason
+}
+
+func (a upnpAdapter) PublicIP(ctx context.Context) string {
+	ip, _, ok := a.svc.PublicIP(ctx)
+	if !ok {
+		return ""
+	}
+	return ip
+}
 
 // listenTCP binds the HTTP listen address (with a clear error message).
 func listenTCP(addr string) (net.Listener, error) {

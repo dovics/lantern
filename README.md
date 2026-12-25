@@ -2,7 +2,7 @@
 
 家庭局域网感知与网络健康工具：轻量、单容器、自用。Go 单二进制后端 + 内嵌 React 拓扑图前端 + SQLite，跑在 x99 上持续观测局域网。
 
-> 产品与路线图见 [`docs/product.md`](docs/product.md)、[`docs/tech-stack.md`](docs/tech-stack.md)、[`docs/roadmap.md`](docs/roadmap.md)；Phase 0 实测结论见 [`docs/phase0-findings.md`](docs/phase0-findings.md)；Phase 1 后端实现要点见 [`docs/phase1-core-notes.md`](docs/phase1-core-notes.md)、[`docs/phase1-upnp-notes.md`](docs/phase1-upnp-notes.md) 与 [`docs/phase1-tailnet-notes.md`](docs/phase1-tailnet-notes.md)（Tailscale tailnet 节点发现）；Phase 2 后端（服务目录、网络健康曲线、DNS/测速、IPv6 暴露观测）契约与实测见 [`docs/phase2-notes.md`](docs/phase2-notes.md)。
+> 产品与路线图见 [`docs/product.md`](docs/product.md)、[`docs/tech-stack.md`](docs/tech-stack.md)、[`docs/roadmap.md`](docs/roadmap.md)；Phase 0 实测结论见 [`docs/phase0-findings.md`](docs/phase0-findings.md)；Phase 1 后端实现要点见 [`docs/phase1-core-notes.md`](docs/phase1-core-notes.md)、[`docs/phase1-upnp-notes.md`](docs/phase1-upnp-notes.md) 与 [`docs/phase1-tailnet-notes.md`](docs/phase1-tailnet-notes.md)（Tailscale tailnet 节点发现）；Phase 2 后端（服务目录、网络健康曲线、DNS/测速、IPv6 暴露观测）契约与实测见 [`docs/phase2-notes.md`](docs/phase2-notes.md)；Phase 3 后端（ARP 安全被动检测、公网暴露自检、事件 webhook 出口）契约与实测见 [`docs/phase3-notes.md`](docs/phase3-notes.md)。
 
 ## 当前状态（Phase 1 后端核心）
 
@@ -20,7 +20,10 @@
 - **网络健康曲线（Phase 2 B）**：低频（默认 60s）对网关与用户选定的关键 LAN 设备（默认目标：网关 + 最多 5 台在线设备；`GET/PUT /api/metrics/health/targets` 管理）发 3 个 ICMP echo，ICMP 不可用时降级 TCP connect；样本存 SQLite（`health_samples`，保留 7 天），提供 `GET /api/metrics/health/series`（1h/6h/24h/7d，>720 点自动降桶）、`GET /api/metrics/health/summary`（ok/warn/down/unknown）与 `POST /api/metrics/health/check`。网关连续 3 轮完全无响应发 `health` 站内通知（30 分钟冷却，恢复通知共用冷却）。
 - **DNS 解析测试 + 定期测速（Phase 2 C）**：DNS 默认每 5 分钟解析默认 4 个域名（可配 resolver），`POST /api/metrics/dns/test` 同步立即测试，`GET /api/metrics/dns?range=` 查看曲线（保留 30 天）；测速默认每 30 分钟（启动后 30s 首测）对 `mirrors.aliyun.com` 做 Range GET（默认 5MB），`POST /api/metrics/speed/test` 异步触发（进行中 409 `busy`），`GET /api/metrics/speed?range=` 查看 mbps/ttfb/summary（保留 90 天）。
 - **IPv6 暴露观测（Phase 2 D）**：默认每 10 分钟（及 `POST /api/metrics/ipv6/check`）采集主机 IPv6 地址（global/ula/link_local）、`/proc/net/{tcp,udp}6` 通配/特定监听、IPv6 邻居表按 MAC 匹配设备，给出 `exposed_risk`（none/low/medium/high）、说明与建议；`GET /api/metrics/ipv6` 返回最新快照（保留 30 天历史）。
-- **未包含**：DDNS 自动更新（按主人决定不做）；前端 UPnP 面板与新字段/事件的完整适配（另一 worker 负责）。前端页面仅做最小适配，拓扑/历史展示仍以既有页面为主；Phase 2 前端由另一 worker 按 `docs/phase2-notes.md` 契约对接。
+- **ARP 安全被动检测（Phase 3 A）**：纯被动观察邻居表/ARP 扫描/发现结果/探活确认（不发任何探测包），维护 10 分钟滑动窗口的 IP↔MAC 映射：`ip_conflict`（同一 IP 窗口内 ≥2 个 MAC 且各见 ≥2 次，medium，30 分钟冷却）、`gateway_mac_changed`（网关 MAC 首次写入基线并跨重启持久化，之后变化即 high，可通过 `POST /api/security/gateway/accept` 接受新基线）、`rogue_router`（邻居带 netlink `NTF_ROUTER` 但非网关/非网关 MAC，medium）、`multi_ip`（同一 MAC >3 个 IP，info 观察记录）、`arp_anomaly`（同一 MAC >5 个 IP，low）。事件写入 `security_events`（保留 30 天），发 `security` 站内通知与 SSE `security` 事件；`GET /api/security/status` 汇总风险（none/low/medium/high）、网关基线比对与暴露摘要；支持单条 ack 与 ack-all。
+- **公网暴露自检（Phase 3 B）**：合并 UPnP 映射（自有 + 外部，`upnp.Service.List`）与本机 `/proc/net/{tcp,tcp6,udp,udp6}` 监听端口，对每条映射判断 `listening`、`tool_owned`（Tailscale/ZeroTier 等）、风险（敏感外部端口 high / 管理类端口或失效映射 medium / 其余 low）与建议；列出本机通配监听的敏感端口（信息性，注明是否公网可达取决于光猫映射/DMZ）；给出 `summary{risk, score 0–100, recommendations}`；`GET /api/security/exposure` 返回最新快照、`POST /api/security/exposure/check` 同步重查（≤10s，不访问外网；可选 `LANTERN_EXPOSURE_PROBE_URL` 做一次 3s GET 探测）。
+- **事件 webhook 出口（Phase 3 C）**：`/api/webhooks` CRUD（secret 只写不读，`has_secret`）、`POST /api/webhooks/{id}/test`、`GET /api/webhooks/{id}/deliveries`、`GET /api/webhooks/events`；webhook 服务订阅 SSE 总线，把内部事件映射为 `device.online/offline/seen_new/ip_change/updated`、`public_ip.changed`、`upnp.created/updated/deleted/rebuilt/degraded`、`security.<kind>`、`exposure.risk_changed`、`health.gateway_down/recovered`、`scan.completed`、`test`；异步有界队列（默认 256，满则丢弃不阻塞）+ HTTP POST JSON，带 `X-Lantern-Event`/`X-Lantern-Delivery`/`X-Lantern-Signature`（HMAC-SHA256），2xx 成功，3xx 不跟随视为失败，失败按 10s/60s/300s 最多重试 3 次（默认 5s 超时）；允许私网/回环目标（Home Assistant/内网脚本），仅允许 http/https。
+- **未包含**：DDNS 自动更新（按主人决定不做）；前端 UPnP 面板与新字段/事件的完整适配（另一 worker 负责）。前端页面仅做最小适配，拓扑/历史展示仍以既有页面为主；Phase 2 前端由另一 worker 按 `docs/phase2-notes.md` 契约对接；Phase 3 前端（安全中心/暴露自检/webhook 设置）由另一 worker 按 `docs/phase3-notes.md` 契约对接。
 
 ## 本地开发
 
@@ -83,6 +86,10 @@ cd web && npm run dev                      # http://localhost:5173
 | `LANTERN_IPV6_RETENTION` | `720h` | IPv6 历史快照保留期（30 天，始终保留最新一条） |
 | `LANTERN_SEED_DEMO` | 未设置 | 设为 `1` 时，若 `devices` 表为空则写入 7 台演示设备 |
 | `LANTERN_DEMO_EVENTS` | 未设置 | 设为 `1` 时每 30 秒推送一条演示通知（验证 SSE） |
+| `LANTERN_WEBHOOK_TIMEOUT` | `5s` | 单次 webhook 投递超时（钳制 1s–30s） |
+| `LANTERN_WEBHOOK_QUEUE` | `256` | webhook 异步投递队列容量（16–4096；满时丢弃事件、不阻塞主流程） |
+| `LANTERN_WEBHOOK_RETRY` | `10s,60s,300s` | 失败重试退避序列（逗号分隔；`0`/`off` 关闭重试） |
+| `LANTERN_EXPOSURE_PROBE_URL` | 空 | 可选：配置后暴露自检会 GET 该 URL（3s 超时、不跟随重定向）用于外部可达性提示；默认不发任何外网请求 |
 
 ### 常用命令
 
@@ -152,7 +159,9 @@ lantern/
 │   ├── notify/           # 站内通知中心（落库 + SSE 广播）
 │   ├── scanner/          # 邻居表、ARP、ICMP/TCP 探测、mDNS、SSDP、OUI、类型推断、WOL
 │   ├── metrics/          # Phase 2：服务目录推导、健康探测、DNS 测试、测速、IPv6 暴露快照
-│   ├── store/            # SQLite 存储与迁移（0001 + 0002 + 0003_upnp + 0004_tailnet + 0005 + 0006_phase2_metrics）
+│   ├── security/         # Phase 3：ARP 安全被动检测、公网暴露自检
+│   ├── webhook/          # Phase 3：事件 webhook 投递（SSE 订阅、签名、重试）
+│   ├── store/            # SQLite 存储与迁移（0001 + 0002 + 0003_upnp + 0004_tailnet + 0005 + 0006_phase2_metrics + 0007_phase3_security_webhooks）
 │   ├── tailnet/          # Tailscale LocalAPI 客户端（Unix socket → /localapi/v0/status 解析）
 │   ├── upnp/             # UPnP IGD 客户端（goupnp）、台账/保活/重建/公网 IP 服务、FakeIGD
 │   └── web/              # go:embed 前端产物（internal/web/dist）
@@ -201,12 +210,22 @@ lantern/
 | POST | `/api/metrics/speed/test` | 异步测速 → 202 `{"accepted":true,"running":true}`；进行中 409 `{"code":"busy","error":"测速进行中"}` |
 | GET | `/api/metrics/speed` | 测速曲线 `?range=1d\|7d\|30d`（默认 7d）→ latest/series/summary/running |
 | GET | `/api/metrics/ipv6` | 最新 IPv6 暴露快照（无则当场生成）；`POST /api/metrics/ipv6/check` 立即刷新返回 200 快照 |
-| GET | `/api/events` | SSE：`hello`、`heartbeat`（25s）、`notification`、`device`、`scan`、`public_ip`（`{ip, prev_ip, changed_at}`）、`upnp`（`{action, ...}`）、`metrics`（`{kind: health\|dns\|speed\|ipv6, at}`） |
+| GET | `/api/security/events` | 安全事件列表 `?range=1h\|6h\|24h\|7d\|30d`（默认 24h）、`kind`、`severity`、`limit`（默认 100 最大 500）→ `{events:[{id, ts, kind, severity, ip, mac, detail, meta, acked_at}], count, from, to, by_kind, by_severity}` |
+| GET | `/api/security/status` | 安全态势 `{ok, risk, gateway{ip, mac, baseline_mac, mac_matches, baseline_at}, last_check_at, events_24h, unacked_high, counts_by_kind, exposure{risk, score, checked_at}}` |
+| POST | `/api/security/gateway/accept` | 接受当前网关 MAC 为新基线（记录 `accepted_gateway` info 事件、确认未确认的网关变化事件），返回最新 status |
+| POST | `/api/security/events/{id}/ack`、`/api/security/ack-all` | 确认单条 / 全部安全事件 |
+| GET | `/api/security/exposure` | 最新公网暴露自检快照（无则当场检查）：`{available, reason, checked_at, public_ip, upnp_available, vm, mappings[], local_listeners[], summary, notes, probe?}` |
+| POST | `/api/security/exposure/check` | 同步重新执行暴露自检（≤10s）→ 200 新快照 |
+| GET/POST/PUT/DELETE | `/api/webhooks[/{id}]` | webhook 管理：GET 列表 `{webhooks, count, available}`；POST 创建 201；PUT 部分更新（secret 缺省不改、空串清除）；DELETE 204；secret 永不回显（仅 `has_secret`） |
+| POST | `/api/webhooks/{id}/test` | 同步投递 `test` 事件 → `{ok, status, duration_ms, error}` |
+| GET | `/api/webhooks/events` | 支持的 webhook 事件类型与中文说明 `{events:[{event, description}]}` |
+| GET | `/api/webhooks/{id}/deliveries` | 最近投递记录 `{deliveries:[{id, webhook_id, delivery_id, event, attempt, status, ok, duration_ms, error, created_at}], count}` |
+| GET | `/api/events` | SSE：`hello`、`heartbeat`（25s）、`notification`、`device`、`scan`、`public_ip`（`{ip, prev_ip, changed_at}`）、`upnp`（`{action, ...}`）、`metrics`（`{kind: health\|dns\|speed\|ipv6, at}`）、`security`（`{id, kind, severity, ip, mac, title, detail, meta, ts, at}`） |
 
-> 详细字段语义、事件 payload 与给其他 worker 的接口约定见 [`docs/phase1-core-notes.md`](docs/phase1-core-notes.md)；UPnP/公网 IP 的最终 API 契约（字段、错误码、删除方式）见 [`docs/phase1-upnp-notes.md`](docs/phase1-upnp-notes.md)；Tailscale tailnet 节点的字段契约、迁移说明与实测记录见 [`docs/phase1-tailnet-notes.md`](docs/phase1-tailnet-notes.md)；Phase 2（服务目录/健康曲线/DNS+测速/IPv6）的精确 JSON 契约、降采样规则、告警去重与实测记录见 [`docs/phase2-notes.md`](docs/phase2-notes.md)。
+> 详细字段语义、事件 payload 与给其他 worker 的接口约定见 [`docs/phase1-core-notes.md`](docs/phase1-core-notes.md)；UPnP/公网 IP 的最终 API 契约（字段、错误码、删除方式）见 [`docs/phase1-upnp-notes.md`](docs/phase1-upnp-notes.md)；Tailscale tailnet 节点的字段契约、迁移说明与实测记录见 [`docs/phase1-tailnet-notes.md`](docs/phase1-tailnet-notes.md)；Phase 2（服务目录/健康曲线/DNS+测速/IPv6）的精确 JSON 契约、降采样规则、告警去重与实测记录见 [`docs/phase2-notes.md`](docs/phase2-notes.md)；Phase 3（ARP 安全检测/公网暴露自检/webhook 出口）的阈值与冷却、风险评分、API 字段、webhook 事件映射表、签名/重试语义与 x99 实测见 [`docs/phase3-notes.md`](docs/phase3-notes.md)。
 
 ## 尚未实现（后续阶段）
 
 - DDNS 自动更新（按决定不做，公网 IP 变化只做站内提醒）；
-- 前端：UPnP 面板对新字段/删除确认/`upnp` 事件的完整适配（另一 worker 负责）；Phase 2 服务目录、健康曲线、DNS/测速、IPv6 观测的界面（另一 worker 按 `docs/phase2-notes.md` 对接）；
+- 前端：UPnP 面板对新字段/删除确认/`upnp` 事件的完整适配（另一 worker 负责）；Phase 2 服务目录、健康曲线、DNS/测速、IPv6 观测的界面（另一 worker 按 `docs/phase2-notes.md` 对接）；Phase 3 安全中心/暴露自检/webhook 设置界面（另一 worker 按 `docs/phase3-notes.md` 对接）；
 - 浏览器端展示能力降级提示与在线统计的完整 UI（当前仅最小适配：类型定义、扫描触发、WOL 反馈）。

@@ -84,6 +84,7 @@ func (s *Service) runProbeRound(ctx context.Context) {
 	if nerr != nil {
 		s.log.Debug("probe round: neighbor read failed", "err", nerr)
 	}
+	s.observeSecurityNeighbors(entries)
 
 	byIP := map[string]scanner.NeighborEntry{}
 	for _, e := range entries {
@@ -236,6 +237,9 @@ func (s *Service) runProbeRound(ctx context.Context) {
 // applyConfirm records positive evidence for a device, flipping offline ->
 // online if needed, and updates last_seen.
 func (s *Service) applyConfirm(ctx context.Context, d scanner.Device, method string, now time.Time) {
+	if d.IP != "" && d.MAC != "" {
+		s.observeSecurityIPMAC(d.IP, d.MAC, "probe")
+	}
 	s.tracker.Sync(d.ID, d.Online, timeFromUnix(d.LastSeen))
 	flipped := s.tracker.Confirm(d.ID, now)
 	if d.Online && !flipped {
