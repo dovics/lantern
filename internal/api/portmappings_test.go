@@ -423,3 +423,142 @@ func TestPortMappingsDeletableAndDeleteRejected(t *testing.T) {
 		t.Fatalf("delete owned: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestPortMappingsRouterLocalIPTargetFields(t *testing.T) {
+	e := newUPnPTestServer(t)
+	rec := doJSON(t, e.h, "GET", "/api/port-mappings", "")
+	var raw struct {
+		Router map[string]any `json:"router"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &raw)
+	if raw.Router["local_ip"] != "192.168.1.59" {
+		t.Errorf("router.local_ip = %v", raw.Router["local_ip"])
+	}
+	ips, ok := raw.Router["local_ips"].([]any)
+	if !ok || len(ips) != 1 || ips[0] != "192.168.1.59" {
+		t.Errorf("router.local_ips = %v", raw.Router["local_ips"])
+	}
+	if raw.Router["only_local_targets"] != false {
+		t.Errorf("router.only_local_targets = %v (options default false)", raw.Router["only_local_targets"])
+	}
+	// /api/system upnp block carries local_ip.
+	rec = doJSON(t, e.h, "GET", "/api/system", "")
+	var sys struct {
+		UPnP map[string]any `json:"upnp"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &sys)
+	if sys.UPnP["local_ip"] != "192.168.1.59" {
+		t.Errorf("system.upnp = %v", sys.UPnP)
+	}
+}
+
+func newUPnPLocalOnlyTestServer(t *testing.T) *upnpTestEnv {
+	t.Helper()
+	e := newUPnPTestServer(t)
+	// Rebuild the service with OnlyLocalTargets enabled.
+	svc := upnp.New(upnp.Options{Store: e.st, Center: notify.NewCenter(e.st), IGD: e.igd, LocalIPs: []string{"192.168.1.59"}, LocalIP: "192.168.1.59", OnlyLocalTargets: true})
+	srv, err := New(Options{Store: e.st, Center: notify.NewCenter(e.st), UPnP: svc})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	return &upnpTestEnv{srv: srv, st: e.st, igd: e.igd, svc: svc, h: srv.Handler()}
+}
+
+func TestPortMappingsCreatePrecheckTargetNotAllowed(t *testing.T) {
+	e := newUPnPLocalOnlyTestServer(t)
+	rec := doJSON(t, e.h, "GET", "/api/port-mappings", "")
+	var list upnp.ListResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &list)
+	if !list.Router.OnlyLocalTargets || list.Router.LocalIP != "192.168.1.59" {
+		t.Fatalf("router = %+v", list.Router)
+	}
+
+	rec = doJSON(t, e.h, "POST", "/api/port-mappings", `{"protocol":"TCP","external_port":45679,"internal_port":80,"internal_ip":"192.168.1.115","name":"remote"}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Error      string   `json:"error"`
+		Code       string   `json:"code"`
+		AllowedIPs []string `json:"allowed_ips"`
+		UPnPCode   *int     `json:"upnp_code"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	if body.Code != "target_not_allowed" || body.UPnPCode != nil {
+		t.Errorf("body = %+v", body)
+	}
+	if len(body.AllowedIPs) != 1 || body.AllowedIPs[0] != "192.168.1.59" {
+		t.Errorf("allowed_ips = %v", body.AllowedIPs)
+	}
+	for _, want := range []string{"192.168.1.59", "402", "Tailscale"} {
+		if !strings.Contains(body.Error, want) {
+			t.Errorf("error missing %q: %s", want, body.Error)
+		}
+	}
+	if len(e.igd.Adds()) != 0 || len(e.igd.Entries()) != 4 {
+		t.Errorf("router touched: adds=%v entries=%d", e.igd.Adds(), len(e.igd.Entries()))
+	}
+
+	// Local target still works.
+	rec = doJSON(t, e.h, "POST", "/api/port-mappings", `{"protocol":"TCP","external_port":45678,"internal_port":45678,"internal_ip":"192.168.1.59","name":"local","lease_duration":60}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("local create = %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPortMappingsCreateRouter402TargetNotAllowed(t *testing.T) {
+	e := newUPnPTestServer(t) // OnlyLocalTargets=false: exercise router-side 402
+	e.igd.FailNext("Add", &upnp.UPnPError{Op: "AddPortMapping", Code: upnp.CodeInvalidArgs, Desc: "Invalid Args"})
+	rec := doJSON(t, e.h, "POST", "/api/port-mappings", `{"protocol":"TCP","external_port":45679,"internal_port":80,"internal_ip":"192.168.1.115","name":"remote"}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Error      string   `json:"error"`
+		Code       string   `json:"code"`
+		AllowedIPs []string `json:"allowed_ips"`
+		UPnPCode   int      `json:"upnp_code"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	if body.Code != "target_not_allowed" || body.UPnPCode != 402 {
+		t.Errorf("body = %+v", body)
+	}
+	if len(body.AllowedIPs) != 1 || body.AllowedIPs[0] != "192.168.1.59" {
+		t.Errorf("allowed_ips = %v", body.AllowedIPs)
+	}
+	if !strings.Contains(body.Error, "192.168.1.59") {
+		t.Errorf("error = %q", body.Error)
+	}
+}
+
+func TestPortMappingsRenewPrecheckTargetNotAllowed(t *testing.T) {
+	e := newUPnPTestServer(t) // OnlyLocalTargets=false: create a non-local owned mapping
+	rec := doJSON(t, e.h, "POST", "/api/port-mappings", `{"protocol":"TCP","external_port":45677,"internal_port":45677,"internal_ip":"192.168.1.115","name":"remote"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var pm upnp.PortMapping
+	_ = json.Unmarshal(rec.Body.Bytes(), &pm)
+	// Rebuild the service with OnlyLocalTargets enabled on the same store.
+	svc := upnp.New(upnp.Options{Store: e.st, Center: notify.NewCenter(e.st), IGD: e.igd, LocalIPs: []string{"192.168.1.59"}, LocalIP: "192.168.1.59", OnlyLocalTargets: true})
+	srv, err := New(Options{Store: e.st, Center: notify.NewCenter(e.st), UPnP: svc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := len(e.igd.Adds())
+	rec = doJSON(t, srv.Handler(), "POST", "/api/port-mappings/"+strconvItoa(pm.ID)+"/renew", "")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("renew status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Code       string   `json:"code"`
+		AllowedIPs []string `json:"allowed_ips"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	if body.Code != "target_not_allowed" || len(body.AllowedIPs) != 1 || body.AllowedIPs[0] != "192.168.1.59" {
+		t.Errorf("body = %+v", body)
+	}
+	if len(e.igd.Adds()) != before {
+		t.Errorf("renew must not call AddPortMapping: adds %d -> %d", before, len(e.igd.Adds()))
+	}
+}

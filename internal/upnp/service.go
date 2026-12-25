@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -29,8 +30,14 @@ type Options struct {
 	// interface IP is used when nil.
 	IGD    IGD
 	Logger *slog.Logger
-	// LocalIP is the LAN interface address used for SSDP when IGD is nil.
+	// LocalIP is the LAN interface address used for SSDP when IGD is nil, and
+	// the preferred local target shown as router.local_ip.
 	LocalIP string
+	// OnlyLocalTargets restricts AddPortMapping to targets in the local IP
+	// set (default false in Options for backwards compatibility with tests;
+	// config enables it by default via LANTERN_UPNP_ONLY_LOCAL_TARGETS). The
+	// home Huawei modem rejects non-local targets with UPnP 402 Invalid Args.
+	OnlyLocalTargets bool
 	// LocalIPs overrides the set of local IPv4 addresses used to compute
 	// PortMapping.Deletable. nil = detect all non-loopback IPv4 addresses of
 	// the host interfaces (plus LocalIP); a non-nil slice (even empty) is used
@@ -97,8 +104,11 @@ type Service struct {
 	// ownedCount caches len(ledger) for Status().
 	ownedCount int
 	// localIPs is the canonical set of this host's IPv4 addresses used for
-	// PortMapping.Deletable.
+	// PortMapping.Deletable and the only-local-targets check.
 	localIPs map[string]bool
+	// localIP is the preferred local IPv4 (Options.LocalIP when valid, else
+	// the first local IPv4, else the first entry of OverrideLocalIPs).
+	localIP string
 
 	// lifecycle
 	cancel      context.CancelFunc
@@ -131,6 +141,7 @@ func New(opts Options) *Service {
 		g.SOAPTimeout = DefaultSOAPTimeout
 		igd = g
 	}
+	localIPs := resolveLocalIPs(opts.LocalIPs, opts.LocalIP)
 	return &Service{
 		opts:        opts,
 		store:       opts.Store,
@@ -141,8 +152,33 @@ func New(opts Options) *Service {
 		sem:         make(chan struct{}, 1),
 		cooldown:    map[string]int64{},
 		initialDone: make(chan struct{}),
-		localIPs:    resolveLocalIPs(opts.LocalIPs, opts.LocalIP),
+		localIPs:    localIPs,
+		localIP:     pickLocalIP(opts.LocalIP, localIPs, opts.LocalIPs),
 	}
+}
+
+// pickLocalIP chooses the preferred local IPv4 reported as router.local_ip:
+// the configured LAN interface IP when valid, otherwise the first override /
+// detected local IPv4.
+func pickLocalIP(configured string, set map[string]bool, override []string) string {
+	if n := normalizeIPv4(configured); n != "" {
+		return n
+	}
+	if len(override) > 0 {
+		for _, ip := range override {
+			if n := normalizeIPv4(ip); n != "" {
+				return n
+			}
+		}
+		return ""
+	}
+	if ips := LocalIPv4s(); len(ips) > 0 {
+		return ips[0]
+	}
+	for ip := range set {
+		return ip
+	}
+	return ""
 }
 
 // SetCapabilitiesReporter registers the monitor hook after construction.
@@ -740,17 +776,44 @@ func mergeMappings(router []RouterMapping, ledgerRows []OwnedLedgerRow, devices 
 
 func (s *Service) routerStatusLocked() RouterStatus {
 	return RouterStatus{
-		Available:      s.available,
-		Capacity:       s.opts.Capacity,
-		Used:           s.used,
-		ControlURL:     s.controlURL,
-		Name:           s.deviceName,
-		UDN:            s.deviceUDN,
-		LastSyncAt:     s.lastSyncAt,
-		LastError:      s.lastError,
-		Degraded:       s.degraded,
-		DegradedReason: s.degradedReason,
+		Available:        s.available,
+		Capacity:         s.opts.Capacity,
+		Used:             s.used,
+		ControlURL:       s.controlURL,
+		Name:             s.deviceName,
+		UDN:              s.deviceUDN,
+		LastSyncAt:       s.lastSyncAt,
+		LastError:        s.lastError,
+		Degraded:         s.degraded,
+		DegradedReason:   s.degradedReason,
+		LocalIP:          s.localIP,
+		LocalIPs:         s.localIPList(),
+		OnlyLocalTargets: s.opts.OnlyLocalTargets,
 	}
+}
+
+// localIPList returns the sorted local IPv4 set as a slice (never nil).
+func (s *Service) localIPList() []string {
+	out := make([]string, 0, len(s.localIPs))
+	for ip := range s.localIPs {
+		out = append(out, ip)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// allowedTargetIPs returns the IPs a mapping may target under the
+// only-local-targets rule: the preferred local IP first, then the rest.
+func (s *Service) allowedTargetIPs() []string {
+	if s.localIP != "" {
+		return []string{s.localIP}
+	}
+	return s.localIPList()
+}
+
+func (s *Service) isLocalTarget(ip string) bool {
+	n := normalizeIPv4(ip)
+	return n != "" && s.localIPs[n]
 }
 
 // RouterStatus returns the last known router link state.
@@ -789,6 +852,7 @@ func (s *Service) Status() SystemStatus {
 		PublicIPInterval:  int(s.opts.PublicIPInterval.Seconds()),
 		LastRebuildCount:  s.lastRebuildCnt,
 		LastRebuildAt:     s.lastRebuildAt,
+		LocalIP:           s.localIP,
 	}
 }
 
@@ -1360,6 +1424,11 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (PortMapping, e
 			return PortMapping{}, err
 		}
 	}
+	// Only-local-targets pre-check: refuse a non-local internal_ip locally
+	// before touching the router (the home Huawei modem answers UPnP 402).
+	if s.opts.OnlyLocalTargets && !s.isLocalTarget(req.InternalIP) {
+		return PortMapping{}, &TargetNotAllowedError{InternalIP: req.InternalIP, AllowedIPs: s.allowedTargetIPs()}
+	}
 
 	opCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
@@ -1435,6 +1504,17 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (PortMapping, e
 				em := existing
 				em.Protocol, em.ExternalPort = req.Protocol, req.ExternalPort
 				return PortMapping{}, &ConflictError{Existing: toAPIMapping(em, nil, s.loadDevices(opCtx), s.now().Unix())}
+			case IsCode(err, CodeInvalidArgs) && !s.isLocalTarget(req.InternalIP):
+				detail := ""
+				if ue, ok := AsUPnPError(err); ok {
+					detail = ue.Desc
+				}
+				return PortMapping{}, &TargetNotAllowedError{
+					InternalIP: req.InternalIP,
+					AllowedIPs: s.allowedTargetIPs(),
+					UPnPCode:   CodeInvalidArgs,
+					Detail:     detail,
+				}
 			case IsTableFullVendorError(err) && !exists:
 				after, _ := s.igd.List(opCtx)
 				used := len(entries)
@@ -1756,12 +1836,22 @@ func (s *Service) Renew(ctx context.Context, id int64) (PortMapping, error) {
 		return PortMapping{}, err
 	}
 	row := ledgerToRow(m)
+	if s.opts.OnlyLocalTargets && !s.isLocalTarget(row.InternalIP) {
+		return PortMapping{}, &TargetNotAllowedError{InternalIP: row.InternalIP, AllowedIPs: s.allowedTargetIPs()}
+	}
 	if _, err := s.discoverLocked(opCtx); err != nil {
 		return PortMapping{}, &RouterError{Op: "发现路由器", Err: err}
 	}
 	if err := s.applyOwnedLocked(opCtx, row); err != nil {
 		if IsTableFullVendorError(err) {
 			return PortMapping{}, ErrTableFull
+		}
+		if IsCode(err, CodeInvalidArgs) && !s.isLocalTarget(row.InternalIP) {
+			detail := ""
+			if ue, ok := AsUPnPError(err); ok {
+				detail = ue.Desc
+			}
+			return PortMapping{}, &TargetNotAllowedError{InternalIP: row.InternalIP, AllowedIPs: s.allowedTargetIPs(), UPnPCode: CodeInvalidArgs, Detail: detail}
 		}
 		return PortMapping{}, asRouterError("AddPortMapping", err)
 	}

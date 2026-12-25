@@ -89,3 +89,24 @@ func TestTailscaleConfigOverrides(t *testing.T) {
 		t.Fatalf("invalid refresh fallback: %s", cfg.TailscaleRefresh)
 	}
 }
+
+func TestUPnPOnlyLocalTargetsConfig(t *testing.T) {
+	t.Setenv("LANTERN_UPNP_ONLY_LOCAL_TARGETS", "")
+	cfg := Load()
+	if !cfg.UPnPOnlyLocalTargets {
+		t.Fatal("default must be true")
+	}
+	t.Setenv("LANTERN_UPNP_ONLY_LOCAL_TARGETS", "false")
+	if cfg := Load(); cfg.UPnPOnlyLocalTargets {
+		t.Error("false should disable")
+	}
+	t.Setenv("LANTERN_UPNP_ONLY_LOCAL_TARGETS", "0")
+	if cfg := Load(); cfg.UPnPOnlyLocalTargets {
+		t.Error("0 should disable")
+	}
+	t.Setenv("LANTERN_UPNP_ONLY_LOCAL_TARGETS", "bogus")
+	cfg = Load()
+	if !cfg.UPnPOnlyLocalTargets || len(cfg.Warnings) == 0 {
+		t.Errorf("invalid should fall back to true with warning: %+v", cfg)
+	}
+}

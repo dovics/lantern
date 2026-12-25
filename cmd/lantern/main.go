@@ -130,6 +130,7 @@ func run() error {
 			Center:            center,
 			Logger:            logger,
 			LocalIP:           iface.IP,
+			OnlyLocalTargets:  cfg.UPnPOnlyLocalTargets,
 			ReconcileInterval: cfg.UPnPInterval,
 			PublicIPInterval:  cfg.PublicIPInterval,
 			Capabilities:      mon,

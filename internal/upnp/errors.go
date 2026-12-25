@@ -184,6 +184,25 @@ func (e *DeleteRejectedError) Error() string {
 	}
 }
 
+// TargetNotAllowedError reports a mapping whose internal_ip is not this host
+// when the router only accepts local targets (HTTP 409, code
+// "target_not_allowed"). UPnPCode is 402 when the router itself rejected the
+// AddPortMapping with Invalid Args, 0 when the local pre-check refused it.
+type TargetNotAllowedError struct {
+	InternalIP string
+	AllowedIPs []string
+	UPnPCode   int
+	Detail     string
+}
+
+func (e *TargetNotAllowedError) Error() string {
+	allowed := "本机"
+	if len(e.AllowedIPs) > 0 {
+		allowed = e.AllowedIPs[0]
+	}
+	return fmt.Sprintf("华为光猫只允许把端口映射指向 LANtern 所在主机（%s，即发送 UPnP 请求的地址）；指向其他局域网设备会被光猫拒绝（UPnP 402 Invalid Args）。Tailscale 等工具会自动管理自己的映射，无需手动创建。", allowed)
+}
+
 // RouterError wraps a communication/operation failure against the router's
 // IGD (HTTP 502). Detail carries the underlying message for diagnostics.
 type RouterError struct {
