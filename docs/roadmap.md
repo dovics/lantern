@@ -31,10 +31,10 @@
 
 ## Phase 2 · 迭代
 
-- [ ] 服务目录：识别服务类型并一键跳转
-- [ ] 网络健康曲线：网关与关键设备延迟/丢包低频记录
-- [ ] DNS 解析测试 + 定期测速
-- [ ] IPv6 暴露观测
+- [x] 服务目录：识别服务类型并一键跳转
+- [x] 网络健康曲线：网关与关键设备延迟/丢包低频记录
+- [x] DNS 解析测试 + 定期测速
+- [x] IPv6 暴露观测
 
 ## Phase 3 · 长期（按需）
 
@@ -65,3 +65,17 @@
 - UPnP 映射页：目标不在局域网/离线/本机标注；非本机目标 `deletable=false` 提示；光猫拒绝删除非本机映射时返回 `409 delete_rejected` 与明确原因，不再误报成功（89ff495、08ca6ea）。华为光猫只允许映射目标设备自身删除条目，ZeroTier 遗留的 `UDP 54726 → 192.168.1.100` 需在原设备或光猫管理页清理。
 - **Tailscale tailnet 节点发现**（3b8a6c4，迁移 0004）：经 `/var/run/tailscale/tailscaled.sock` 只读 LocalAPI 同步 peer（network=tailnet，带 OS/在线/DNSName），compose 只读挂载该目录；前 9 台 LAN + 7 台 tailnet 共 16 台。
 - **设备识别增强**（ed550ed，迁移 0005）：反向 PTR/NetBIOS/mDNS SRV/TXT/model、首轮/手动扫描时 TCP 端口与 HTTP 头指纹、OUI/名称启发式，返回 `type_reason`/`type_confidence`/`open_ports`/`model`；实测 LAN 9 台中 7 台给出类型与依据，其余给出“随机 MAC/证据不足”原因，可手动改类型。
+
+---
+
+## Phase 2 进展（2026-12-26）
+
+实现与契约见 `docs/phase2-notes.md`（后端 46a4add + 前端 b94fe69/8268377，main 8268377）：
+
+- 服务目录（`/api/services`）：从端口/服务标签/HTTP 标题推导 web、ssh、rdp、router、nas、printer 等，http(s) 可一键打开，ssh/rdp 提供复制命令。
+- 网络健康曲线（`/api/metrics/health/*`）：默认网关 + 最多 5 台关键 LAN 设备，每 60s 3 个 ICMP 包（降级 TCP），RTT/丢包/jitter 保留 7 天并降采样；网关连续 3 轮不可达站内告警（含冷却）；目标可配置。
+- DNS 解析测试（每 5 分钟，自定义域名/resolver）+ 定期测速（每 30 分钟，5MB Range 下载，可手动触发）。
+- IPv6 暴露观测（`/api/metrics/ipv6`）：主机地址/通配监听端口/设备 link-local 与 global 地址、风险评级与建议。
+- x99 实测：服务 12 项、健康 6 目标（网关 ICMP ~1ms）、DNS 4/4、测速 ~47Mbps、IPv6 无全局地址/通配监听 25/风险 none；内存 ~21MB。
+
+**Phase 1 出口提醒**：7 天稳定性观察仍在进行（18080 实例，更新到 8268377 镜像后建议重新开始计时）。
