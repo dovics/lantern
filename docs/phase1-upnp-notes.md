@@ -24,9 +24,9 @@ Phase 0 结论 + 本次实现时在真实光猫上的复测发现：
 - `internal/upnp/`
   - `upnp.go`：`IGD` 接口（`Discover/Info/List/GetSpecific/Add/Delete/ExternalIP`）。
   - `goupnp.go`：`GoupnpIGD`，基于 `github.com/huin/goupnp v1.3.1`。SSDP 绑定 LAN 接口 IP（`192.168.1.59:0`）发 M-SEARCH（IGD:1、IGD:2、WANIPConnection:1 依次尝试，每个 3s，整体 5s 超时），抓描述校验，SOAP 超时 5s（HTTP client timeout）。传输类失败自动重新发现重试一次；UPnP SOAP fault（401/500/713/714/718 等）不重新发现。`GetExternalIPAddress` 校验非空且是合法 IPv4。
-  - `errors.go`：`UPnPError{Op,Code,Desc}`、错误码常量（401/500/713/714/718/728 等）、`AsUPnPError/CodeOf/IsCode/IsNoSuchEntry/IsTableFullVendorError/IsUnsupportedAction`；以及 Service 层错误：`ErrNoGateway`、`ErrTableFull`、`ErrMappingNotFound`、`ValidationError`(400)、`ConflictError`(409 + existing)、`NotOwnedError`(409 + existing)、`RouterError`(502 + detail)。
-  - `fake.go`：`FakeIGD` 内存实现（64 容量、静默覆盖、表满 500、714/713、可注入失败/外部 IP 变化），用于单元测试与 API handler 测试。
-  - `types.go`：`PortMapping`（API 形态）、`RouterMapping`、`RouterStatus`、`ListResponse`、`SystemStatus`、`CreateRequest`、`DeleteRequest`、自有识别与描述前缀工具、负数非自有 id 编解码。
+  - `errors.go`：`UPnPError{Op,Code,Desc}`、错误码常量（401/500/713/714/718/728 等）、`AsUPnPError/CodeOf/IsCode/IsNoSuchEntry/IsTableFullVendorError/IsUnsupportedAction`；以及 Service 层错误：`ErrNoGateway`、`ErrTableFull`、`ErrMappingNotFound`、`ValidationError`(400)、`ConflictError`(409 + existing)、`NotOwnedError`(409 + existing)、`DeleteRejectedError`(409 + existing + upnp_code)、`RouterError`(502 + detail)。
+  - `fake.go`：`FakeIGD` 内存实现（64 容量、静默覆盖、表满 500、714/713、可注入失败/外部 IP 变化；`SimulateHuaweiDeleteRule` 模拟“非本机条目 Delete 返回 714 但保留”、`SetDeleteKeep` 可模拟假成功），用于单元测试与 API handler 测试。
+  - `types.go`：`PortMapping`（API 形态，含 `deletable`）、`RouterMapping`、`RouterStatus`、`ListResponse`、`SystemStatus`、`CreateRequest`、`DeleteRequest`、自有识别与描述前缀工具、负数非自有 id 编解码、`LocalIPv4s()`。
   - `service.go`：上层 `Service`（见下）。
   - `goupnp_test.go`：用 `httptest` 起一个模拟 SOAP 路由器验证 713/714/500/401、静默覆盖、重新发现重试、跳过 403 干扰、枚举上限。
   - `upnp_test.go`：Service 层单测（台账/自有识别/覆盖保护/表满/对账重建/租约续期/公网 IP 基线变化/退避恢复/能力上报等）。
@@ -105,6 +105,7 @@ Phase 0 结论 + 本次实现时在真实光猫上的复测发现：
       "owned": true,                   // 是否 LANtern 自有（前端判断用这个）
       "owner": "router",               // "router"=当前在路由器上; "ledger"=自有台账行但路由器上缺失（present=false）
       "present": true,                 // 是否当前存在于路由器
+      "deletable": true,               // internal_ip 是否本机 IPv4（见 §6.4 删除语义）；所有映射都返回该字段
       "created_at": 1798180689,        // 自有=台账时间；非自有=0
       "updated_at": 1798180689
     }
@@ -127,6 +128,7 @@ Phase 0 结论 + 本次实现时在真实光猫上的复测发现：
 
 - `id`：自有映射 = `upnp_owned_mappings.id`（正数）；非自有映射 = `-(1_000_000_000 + external_port*2 + protoBit)`（TCP=0, UDP=1），可由服务端从 id 反解 `(protocol, external_port)`。
 - 非自有映射 `created_at/updated_at` 不可知（0），除非同 key 有历史台账行。
+- `deletable`（向后兼容新增，bool，始终返回）：`internal_ip` 是否属于本机（`scanner` 识别出的 LAN 接口 IP + 本机所有非回环/非链路本地 IPv4 接口地址，如 `192.168.1.59`、`tailscale0` 的 `100.x`、docker 网桥等；可用 `upnp.Options.LocalIPs` 覆盖）。华为光猫只接受/只允许 `internalClient` 为本机（发 SOAP 请求的 IP）的条目被删除：`deletable=false` 的映射删除会被固件拒绝（见 §6.4）。`existing`（409 conflict / not_owned / delete_rejected）与 POST/renew 响应里的映射对象也带该字段。
 - 设备关联：`internal_ip` 与 `devices.ip` 匹配时返回 `device_id`；自有映射优先用台账 `device_id`。
 
 ### 6.2 `POST /api/port-mappings/sync`
@@ -173,13 +175,17 @@ Phase 0 结论 + 本次实现时在真实光猫上的复测发现：
 ### 6.4 `DELETE /api/port-mappings/{id}`
 
 - `{id}` 为 `GET` 返回的映射 `id`：
-  - **正数**（自有台账 id）：删除该自有映射（路由器 `DeletePortMapping` + 台账行）。若路由器上已不存在则幂等清理台账并返回 204。
+  - **正数**（自有台账 id）：删除该自有映射（路由器 `DeletePortMapping` + 台账行）。
   - **负数**（非自有合成 id）：自动解码为 `(protocol, external_port)`。删除非自有映射必须加 `?force=true`，否则 **409** `{"error":"非 LANtern 创建的映射（...）；如需删除请设置 force=true","code":"not_owned","existing":PortMapping}`。
 - 也可用查询参数指定：`DELETE /api/port-mappings/0?protocol=UDP&external_port=54726&force=true`（`{id}` 用 `0` 或 `-` 占位）；若同时给正数 id 与 query，二者必须一致否则 400。
-- 成功：**204 No Content**（空响应体）。随后写 `upnp` 通知并广播 SSE `upnp` 事件（`action:"deleted"`）。
-- 失败：400 非法 id/端口；404 `port mapping not found`（路由器无此条且无台账行）；409 `not_owned`；502 `router_error`。
+- **删除后必定重新枚举确认**（`GetGenericPortMappingEntry`）：`DeletePortMapping` 返回成功或 714 都不直接当作成功。
+  - 重新枚举后目标条目**已不存在** → 成功：**204 No Content**；清理自有台账行，写 `upnp` 通知并广播 SSE `upnp` 事件（`action:"deleted"`）。路由器上早已不存在的自有台账行也走这里（幂等清台账，204）。
+  - 重新枚举后目标条目**仍在** → **409**，`code:"delete_rejected"`，不清理台账、不写“已删除”通知、不广播；见 §6.5。
+- 为什么会出现 `delete_rejected`：华为光猫对 `internalClient` 不是本机（发 SOAP 请求的 IP，x99 为 `192.168.1.59`）的条目，`DeletePortMapping` 返回 `UPnPError 714 NoSuchEntryInArray`（`GetSpecificPortMappingEntry` 也返回 714，`AddPortMapping` 指向非本机返回 `402 Invalid Args`），但条目仍在枚举里；即光猫只允许映射指向的设备删除自己的条目。LANtern 之前把 714 当成“已不存在”而返回 204，导致列表刷新后条目还在。现在对此返回 409 `delete_rejected` 与明确文案。
+- 对 `deletable=false` 的映射仍允许尝试删除（带 `force=true`）；固件若真能删掉就返回 204，否则 409 `delete_rejected`；**绝不静默成功**。
+- 失败：400 非法 id/端口；404 `port mapping not found`（路由器无此条且无台账行）；409 `not_owned` / `delete_rejected`；502 `router_error`（发现/枚举/回读确认失败；`DeletePortMapping` 返回非 714 错误且回读显示条目已不存在时按成功处理）。
 
-前端推荐：直接对 `GET` 里的 `mapping.id` 发 `DELETE /api/port-mappings/{id}`；若 `mapping.owned === false`，先弹确认再带 `force=true`。
+前端推荐：直接对 `GET` 里的 `mapping.id` 发 `DELETE /api/port-mappings/{id}`；若 `mapping.owned === false`，先弹确认再带 `force=true`。当 `mapping.deletable === false` 时建议在行内/确认框提示“非本机映射，华为光猫可能拒绝删除”；收到 409 `delete_rejected` 时展示 `error` 文案（已是可读中文原因），随后 invalidate 列表（条目仍在）。
 
 ### 6.5 端口映射错误响应形态
 
@@ -188,8 +194,16 @@ Phase 0 结论 + 本次实现时在真实光猫上的复测发现：
  "code": "conflict", "existing": { ...PortMapping... }}
 {"error": "映射表已满（64 条），请先删除已有映射", "code": "table_full"}
 {"error": "非 LANtern 创建的映射（...）；如需删除请设置 force=true", "code": "not_owned", "existing": { ... }}
+{"error": "光猫拒绝删除该映射（UPnP 714）：目标 192.168.1.100 不是本机，华为光猫只允许映射指向的设备删除自己的条目；请在原设备上删除或在光猫管理页面清理",
+ "code": "delete_rejected", "upnp_code": 714, "existing": { ...PortMapping... }}
 {"error": "路由器 UPnP 操作失败（AddPortMapping）: ...", "code": "router_error", "detail": "..."}
 ```
+
+`delete_rejected`（HTTP 409）字段：
+- `code`: `"delete_rejected"`（固定）
+- `error`: 可读中文说明。`UPnP 714` 且 `existing.deletable=false` 时为 `光猫拒绝删除该映射（UPnP 714）：目标 <ip> 不是本机，华为光猫只允许映射指向的设备删除自己的条目；请在原设备上删除或在光猫管理页面清理`；`UPnP 714` 但目标为本机时为 `光猫拒绝删除该映射（UPnP 714），但条目 <ip>:<port> 仍在路由器枚举中；请稍后重试或在光猫管理页面清理`；其他 UPnP 错误码为 `路由器拒绝删除该映射（UPnP <code> <desc>），但条目 <ip>:<port> 仍在路由器枚举中；...`；路由器返回成功但条目仍在时为 `路由器返回成功但条目 <ip>:<port> 仍在枚举中，删除未生效；...`
+- `upnp_code`: 可选，`DeletePortMapping` 返回的 UPnP 错误码（如 `714`）；路由器“假成功”时省略。
+- `existing`: 重新枚举得到的当前映射对象（含 `owned`、`deletable` 等，同 §6.1）。
 
 ### 6.6 `POST /api/port-mappings/{id}/renew`
 
@@ -296,9 +310,15 @@ Phase 0 结论 + 本次实现时在真实光猫上的复测发现：
     - `LANTERN_UPNP_WRITE_TEST=1 go test -tags integration -v -run TestIntegrationUPnPWriteCycle ./internal/upnp/` → PASS，`baseline restored exactly (4 entries)`（TCP 45690 lease 60 建→回读→删→逐字段比对）。
 12. **表满保护**：真实光猫未填满；由单元/API 测试覆盖（fake 64 条容量：枚举已满时 Create 不调用 Add 直接 409 `table_full`；Add 返回厂商 500 时回读并 409；对账在表满时不淘汰任何条目、保留自有台账 `present:false`、进入 degraded 并通知）。`GetSpecific` 对本机外部条目返回 714 的光猫怪癖由 `TestCreateConflictWhenGetSpecificIsBlind` 回归覆盖。
 
+13. **删除误报修复验证（2026-12-25 复测，独立实例 :18081 + 临时 DB，未动 :18080 生产实例与数据卷）**：
+    - `GET /api/port-mappings` → 4 条基线：`id=-1000109453 UDP 54726 → 192.168.1.100`（ZeroTier）`deletable=false`，`UDP 41641 → 192.168.1.115` `deletable=false`，`UDP 14940 → 192.168.1.18` `deletable=false`，`UDP 30399 → 192.168.1.59` `deletable=true`（本机 LAN 接口 IP）。
+    - `DELETE /api/port-mappings/-1000109453?force=true` → **409** `{"code":"delete_rejected","upnp_code":714,"error":"光猫拒绝删除该映射（UPnP 714）：目标 192.168.1.100 不是本机，华为光猫只允许映射指向的设备删除自己的条目；请在原设备上删除或在光猫管理页面清理","existing":{UDP 54726 → 192.168.1.100:54726, owned:false, deletable:false}}`；日志 `upnp: delete not effective; entry still on router key=UDP/54726 owned=false deletable=false delete_err="UPnP DeletePortMapping failed: code=714 (NoSuchEntryInArray)"`；探针枚举光猫仍为 4 条基线逐字段未变。
+    - 自建 `POST {"protocol":"TCP","external_port":45678,"internal_port":45678,"internal_ip":"192.168.1.59","name":"del-fixtest","lease_duration":60}` → **201** `id=1, owned=true, source=lantern, deletable=true, description="lantern: del-fixtest"`；`DELETE /api/port-mappings/1`（不带 force）→ **204**，通知 `端口映射已删除 | TCP 45678 → 192.168.1.59:45678`；随后 `GET` 回到 4 条，探针枚举 `restored_exact: true`（`UDP 54726→.100`、`UDP 14940→.18`、`UDP 30399→.59`、`UDP 41641→.115` 逐字段一致）。
+    - 测试容器/临时镜像/临时 DB 已删除；`lantern`（:18080，`lantern:latest`，卷 `lantern_lantern-data`）全程未被停止或修改，验证结束时仍正常返回 4 条映射。
+
 ## 10. 测试
 
-- 单元测试（无网络/无特权）：`go test ./...` 全部通过（9 个包，106 项）。其中 `internal/upnp` 覆盖：
+- 单元测试（无网络/无特权）：`go test ./...` 全部通过（9 个包，117 项）。其中 `internal/upnp` 覆盖：
   - 错误码分类（500/728 表满，718 冲突，714 不存在，713 枚举结束，401 不支持）；
   - `goupnp` SOAP 层（httptest 模拟光猫：枚举到 713/上限 256、714/500、静默覆盖、传输失败自动重新发现重试一次、SOAP 业务错误不重新发现、跳过 403 干扰与无 WANIPConnection 描述）；
   - 描述前缀与自有识别（台账四元组匹配 / `lantern` 前缀 / adopt 但绝不 adopt 非自有 / 槽位被占不覆盖）；
@@ -308,8 +328,9 @@ Phase 0 结论 + 本次实现时在真实光猫上的复测发现：
   - 租约续期（`lease/2` 触发、永久条目永不续期、`last_applied_at` 更新）；
   - 公网 IP（首次基线不告警、未变不告警、变化写通知 + 广播 SSE + 更新 since、持久化跨重启不重复告警、错误保留基线、无效 IP 拒绝）；
   - 退避（2^n 封顶 5 分钟、路由器恢复后自动恢复与能力上报、优雅停止）；
-  - 删除（自有按 id / 按 query、非自有无 force 409、负数合成 id 自动解码 + force、已消失条目幂等清台账、续期、手机器人 `SetCapabilities` 上报）。
-- API handler 测试（`internal/api/portmappings_test.go`，FakeIGD）：GET 基线/降级、POST 201/409 冲突+existing/覆盖/400/409 table_full/502 router_error、DELETE 204/409 not_owned/404/400/负数 id+force、sync、renew、`/api/upnp/status`、`/api/system` 与 `/api/health` 的 `public_ip`/`upnp`。
+  - 删除（自有按 id / 按 query、非自有无 force 409、负数合成 id 自动解码 + force、已消失条目幂等清台账、续期、手机器人 `SetCapabilities` 上报）；
+  - 删除回读确认与 `deletable`（`FakeIGD.SimulateHuaweiDeleteRule` 模拟“Delete 返回 714 但枚举仍存在”→ `DeleteRejectedError`；714 且条目已消失 → 成功清理；路由器假成功但条目仍在 → 拒绝；其他 UPnP 错误码且条目仍在 → 拒绝；`deletable` 按本机 IPv4 集合计算、冲突/同步/POST 响应携带；`LocalIPv4s` 过滤回环/链路本地）。
+- API handler 测试（`internal/api/portmappings_test.go`，FakeIGD）：GET 基线/降级、POST 201/409 冲突+existing/覆盖/400/409 table_full/502 router_error、DELETE 204/409 not_owned/404/400/负数 id+force、sync、renew、`/api/upnp/status`、`/api/system` 与 `/api/health` 的 `public_ip`/`upnp`；`deletable` 字段与 DELETE 409 `delete_rejected`（`code/upnp_code/error/existing`）及本机非自有映射可删、自有映射建后删 204。
 - store 测试：迁移版本 [1,2,3]、`upnp_owned_mappings` CRUD/upsert 保留 created_at/device_id 清空/按 key 删除、`FindDeviceIDByIP`。
 - 集成测试：见 §9.11（需真实光猫与 host 网络）。
 
@@ -322,6 +343,7 @@ Phase 0 结论 + 本次实现时在真实光猫上的复测发现：
 - 公网 IP 仅来自 `GetExternalIPAddress`，未加外部 HTTP 兜底（如 ifconfig.me）；路由器不可达时保留上次基线并记 `public_ip_ok=false`。
 - 公网 IP 变化通知只写站内通知 + SSE；不做 DDNS 更新（主人决定），文档不承诺 DDNS。
 - 非自有映射的负数合成 id 只编码 `(protocol, external_port)`；若同一 ID 对应条目在两次请求之间变化，删除以当时路由器上的实际条目为准（`force=true` 才允许删）。
+- **华为光猫固件限制：`internalClient` 非本机的映射无法通过本机 UPnP 删除**（`DeletePortMapping` 返回 714 但条目仍在；`AddPortMapping` 到非本机返回 402）。LANtern 现在用 `deletable` 标注并返回 409 `delete_rejected`；真正清理这类条目（如 ZeroTier 遗留的 `UDP 54726 → 192.168.1.100`）需在对应设备上操作或在光猫管理页面删除。`deletable` 按本机全部非回环 IPv4 接口地址计算，光猫实际只认发 SOAP 请求的源地址（LAN 接口 IP），因此 `deletable=true` 的条目（如发往 tailscale IP 的）仍可能被拒绝并返回 `delete_rejected`。
 - 通知冷却（10 分钟）按 key 内存记账，重启后清空；不持久化 cooldown。
 - 前端未改动：`useLanternEvents` 尚未监听 `upnp` 事件（见 §6.9 提示），`TopBar` 的公网 IP 仍是占位；`PortMappingsView` 仍按旧骨架字段展示（`owned/source/leased` 等新字段待前端 worker 接入）。
 - 旧骨架 `port_mappings` 表与 store 方法保留未删（兼容），不再有写入路径。

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,7 +41,7 @@ func newUPnPTestServer(t *testing.T) *upnpTestEnv {
 	igd := upnp.NewFakeIGD()
 	igd.Seed(baselineMappings())
 	center := notify.NewCenter(st)
-	svc := upnp.New(upnp.Options{Store: st, Center: center, IGD: igd, PublicIPInterval: 60 * time.Second})
+	svc := upnp.New(upnp.Options{Store: st, Center: center, IGD: igd, PublicIPInterval: 60 * time.Second, LocalIPs: []string{"192.168.1.59"}})
 	srv, err := New(Options{Store: st, Center: center, UPnP: svc})
 	if err != nil {
 		t.Fatalf("new server: %v", err)
@@ -333,5 +334,92 @@ func TestPortMappingsDeleteBySynthesizedID(t *testing.T) {
 	}
 	if _, err := e.igd.GetSpecific(context.Background(), "UDP", 54726); err == nil {
 		t.Error("entry should be gone")
+	}
+}
+
+func TestPortMappingsDeletableAndDeleteRejected(t *testing.T) {
+	e := newUPnPTestServer(t)
+	// GET: deletable reflects internal_ip == local host IP (.59).
+	rec := doJSON(t, e.h, "GET", "/api/port-mappings", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list: %d", rec.Code)
+	}
+	var list upnp.ListResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &list)
+	for _, m := range list.Mappings {
+		want := m.InternalIP == "192.168.1.59"
+		if m.Deletable != want {
+			t.Errorf("%s %d -> %s: deletable=%v want %v", m.Protocol, m.ExternalPort, m.InternalIP, m.Deletable, want)
+		}
+	}
+	// raw JSON includes the field for every mapping.
+	var raw struct {
+		Mappings []map[string]any `json:"mappings"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &raw)
+	for _, m := range raw.Mappings {
+		if _, ok := m["deletable"]; !ok {
+			t.Errorf("mapping missing deletable key: %v", m)
+		}
+	}
+
+	// Huawei rule: only .59 entries can be deleted.
+	e.igd.SimulateHuaweiDeleteRule("192.168.1.59")
+	var nonLocalID int64
+	for _, m := range list.Mappings {
+		if m.ExternalPort == 54726 {
+			nonLocalID = m.ID
+		}
+	}
+	rec = doJSON(t, e.h, "DELETE", "/api/port-mappings/"+strconvItoa(nonLocalID)+"?force=true", "")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("delete rejected status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Error    string           `json:"error"`
+		Code     string           `json:"code"`
+		UPnPCode int              `json:"upnp_code"`
+		Existing upnp.PortMapping `json:"existing"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	if body.Code != "delete_rejected" || body.UPnPCode != 714 {
+		t.Errorf("body = %+v", body)
+	}
+	if body.Existing.ExternalPort != 54726 || body.Existing.InternalIP != "192.168.1.100" || body.Existing.Deletable || body.Existing.Owned {
+		t.Errorf("existing = %+v", body.Existing)
+	}
+	for _, want := range []string{"714", "192.168.1.100", "不是本机", "光猫管理页面"} {
+		if !strings.Contains(body.Error, want) {
+			t.Errorf("error missing %q: %s", want, body.Error)
+		}
+	}
+	// Router still has 4 entries; nothing deleted.
+	if got := len(e.igd.Entries()); got != 4 {
+		t.Errorf("entries = %d, want 4", got)
+	}
+	// Local non-owned mapping (30399 -> .59) CAN be force-deleted.
+	var localID int64
+	for _, m := range list.Mappings {
+		if m.ExternalPort == 30399 {
+			localID = m.ID
+		}
+	}
+	rec = doJSON(t, e.h, "DELETE", "/api/port-mappings/"+strconvItoa(localID)+"?force=true", "")
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete local non-owned: %d %s", rec.Code, rec.Body.String())
+	}
+	// Owned local mapping create + delete -> 201 then 204.
+	rec = doJSON(t, e.h, "POST", "/api/port-mappings", `{"protocol":"TCP","external_port":45090,"internal_port":45090,"internal_ip":"192.168.1.59","name":"t","lease_duration":60}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
+	}
+	var pm upnp.PortMapping
+	_ = json.Unmarshal(rec.Body.Bytes(), &pm)
+	if !pm.Deletable {
+		t.Errorf("created mapping deletable = false: %+v", pm)
+	}
+	rec = doJSON(t, e.h, "DELETE", "/api/port-mappings/"+strconvItoa(pm.ID), "")
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete owned: %d %s", rec.Code, rec.Body.String())
 	}
 }

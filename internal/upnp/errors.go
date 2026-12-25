@@ -149,6 +149,41 @@ func (e *NotOwnedError) Error() string {
 		e.Existing.Protocol, e.Existing.ExternalPort, e.Existing.InternalIP, e.Existing.InternalPort, e.Existing.Name)
 }
 
+// DeleteRejectedError reports that DeletePortMapping did not actually remove
+// the mapping: after the DeletePortMapping call the enumeration still lists
+// the entry (HTTP 409, code "delete_rejected").
+//
+// The home Huawei modem answers UPnP 714 NoSuchEntryInArray for entries whose
+// internal client is not the host issuing the request and keeps them in the
+// table; AddPortMapping to a non-local client returns 402 Invalid Args too.
+// Such entries can only be removed on the device that owns them or from the
+// modem's web UI.
+type DeleteRejectedError struct {
+	Existing PortMapping
+	UPnPCode int    // UPnP fault code from DeletePortMapping (714 etc.); 0 when the router reported success yet the entry remains
+	Detail   string // optional fault description / underlying error
+}
+
+func (e *DeleteRejectedError) Error() string {
+	mp := e.Existing
+	target := fmt.Sprintf("%s:%d", mp.InternalIP, mp.InternalPort)
+	switch {
+	case e.UPnPCode == CodeNoSuchEntry && !mp.Deletable:
+		return fmt.Sprintf("光猫拒绝删除该映射（UPnP 714）：目标 %s 不是本机，华为光猫只允许映射指向的设备删除自己的条目；请在原设备上删除或在光猫管理页面清理", mp.InternalIP)
+	case e.UPnPCode == CodeNoSuchEntry:
+		return fmt.Sprintf("光猫拒绝删除该映射（UPnP 714），但条目 %s 仍在路由器枚举中；请稍后重试或在光猫管理页面清理", target)
+	case e.UPnPCode != 0:
+		if e.Detail != "" {
+			return fmt.Sprintf("路由器拒绝删除该映射（UPnP %d %s），但条目 %s 仍在路由器枚举中；请稍后重试或在路由器管理页面清理", e.UPnPCode, e.Detail, target)
+		}
+		return fmt.Sprintf("路由器拒绝删除该映射（UPnP %d），但条目 %s 仍在路由器枚举中；请稍后重试或在路由器管理页面清理", e.UPnPCode, target)
+	case e.Detail != "":
+		return fmt.Sprintf("路由器未接受删除请求（%s），条目 %s 仍在路由器枚举中；请稍后重试或在路由器管理页面清理", e.Detail, target)
+	default:
+		return fmt.Sprintf("路由器返回成功但条目 %s 仍在枚举中，删除未生效；请稍后重试或在路由器管理页面清理", target)
+	}
+}
+
 // RouterError wraps a communication/operation failure against the router's
 // IGD (HTTP 502). Detail carries the underlying message for diagnostics.
 type RouterError struct {

@@ -31,6 +31,11 @@ type Options struct {
 	Logger *slog.Logger
 	// LocalIP is the LAN interface address used for SSDP when IGD is nil.
 	LocalIP string
+	// LocalIPs overrides the set of local IPv4 addresses used to compute
+	// PortMapping.Deletable. nil = detect all non-loopback IPv4 addresses of
+	// the host interfaces (plus LocalIP); a non-nil slice (even empty) is used
+	// as-is (tests).
+	LocalIPs []string
 	// ReconcileInterval is the keep-alive/reconcile/rebuild period (default 60s).
 	ReconcileInterval time.Duration
 	// PublicIPInterval is the public-IP poll period (default 60s; 0 disables
@@ -91,6 +96,9 @@ type Service struct {
 	failCounts map[string]int
 	// ownedCount caches len(ledger) for Status().
 	ownedCount int
+	// localIPs is the canonical set of this host's IPv4 addresses used for
+	// PortMapping.Deletable.
+	localIPs map[string]bool
 
 	// lifecycle
 	cancel      context.CancelFunc
@@ -133,6 +141,7 @@ func New(opts Options) *Service {
 		sem:         make(chan struct{}, 1),
 		cooldown:    map[string]int64{},
 		initialDone: make(chan struct{}),
+		localIPs:    resolveLocalIPs(opts.LocalIPs, opts.LocalIP),
 	}
 }
 
@@ -567,13 +576,40 @@ func (s *Service) ledger(ctx context.Context) ([]store.OwnedMapping, map[string]
 	return rows, byKey, nil
 }
 
-// deviceLookup returns a cached ip -> device_id resolver.
+// resolveLocalIPs builds the canonical local IPv4 set for Deletable.
+func resolveLocalIPs(override []string, extra ...string) map[string]bool {
+	out := map[string]bool{}
+	if override != nil {
+		for _, ip := range override {
+			if n := normalizeIPv4(ip); n != "" {
+				out[n] = true
+			}
+		}
+		return out
+	}
+	for _, ip := range append(LocalIPv4s(), extra...) {
+		if n := normalizeIPv4(ip); n != "" {
+			out[n] = true
+		}
+	}
+	return out
+}
+
+// deviceLookup returns a cached ip -> device_id resolver plus the local IP
+// set used for the Deletable flag.
 type deviceLookup struct {
-	byIP map[string]int64
+	byIP     map[string]int64
+	localIPs map[string]bool
+}
+
+// isLocalIP reports whether ip is one of this host's IPv4 addresses.
+func (d deviceLookup) isLocalIP(ip string) bool {
+	n := normalizeIPv4(ip)
+	return n != "" && d.localIPs[n]
 }
 
 func (s *Service) loadDevices(ctx context.Context) deviceLookup {
-	l := deviceLookup{byIP: map[string]int64{}}
+	l := deviceLookup{byIP: map[string]int64{}, localIPs: s.localIPs}
 	devs, err := s.store.ListDevices(ctx)
 	if err != nil {
 		return l
@@ -604,6 +640,7 @@ func toAPIMapping(rm RouterMapping, row *OwnedLedgerRow, devices deviceLookup, n
 		Description:   rm.Description,
 		Owner:         typeOwnerRouter,
 		Present:       true,
+		Deletable:     devices.isLocalIP(rm.InternalIP),
 	}
 	if owned {
 		pm.Owned = true
@@ -661,6 +698,7 @@ func ledgerOnlyMapping(row *OwnedLedgerRow, devices deviceLookup, now int64) Por
 		Owned:          true,
 		Present:        false,
 		Owner:          typeOwnerRouter,
+		Deletable:      devices.isLocalIP(row.InternalIP),
 		CreatedAt:      row.CreatedAt,
 		UpdatedAt:      row.UpdatedAt,
 		LeaseRemaining: LeaseRemaining(int64(row.LeaseDuration), row.LastAppliedAt, now),
@@ -1631,18 +1669,40 @@ func (s *Service) Delete(ctx context.Context, req DeleteRequest) error {
 		em := toAPIMapping(existing, row, s.loadDevices(opCtx), s.now().Unix())
 		return &NotOwnedError{Existing: em}
 	}
-	if err := s.igd.Delete(opCtx, req.Protocol, req.ExternalPort); err != nil {
-		if !IsNoSuchEntry(err) {
-			return asRouterError("删除端口映射", err)
+	// Issue DeletePortMapping, then ALWAYS re-enumerate: on the home Huawei
+	// modem DeletePortMapping returns 714 (NoSuchEntryInArray) for entries
+	// whose internal client is not this host while the entry stays in the
+	// table, so a 714 alone must not be reported as success. Some firmwares
+	// also report success without removing the entry.
+	delErr := s.igd.Delete(opCtx, req.Protocol, req.ExternalPort)
+	after, lerr := s.igd.List(opCtx)
+	if lerr != nil {
+		if delErr != nil && !IsNoSuchEntry(delErr) {
+			return asRouterError("删除端口映射", delErr)
 		}
+		s.noteOpFail(lerr)
+		return asRouterError("回读确认删除结果", lerr)
 	}
+	s.setRouterOK(len(after), s.now())
+	if still, present := findEntry(after, req.Protocol, req.ExternalPort); present {
+		em := toAPIMapping(still, row, s.loadDevices(opCtx), s.now().Unix())
+		rej := &DeleteRejectedError{Existing: em}
+		if ue, ok := AsUPnPError(delErr); ok {
+			rej.UPnPCode = ue.Code
+			rej.Detail = ue.Desc
+		} else if delErr != nil && delErr != ErrNoGateway {
+			rej.Detail = delErr.Error()
+		}
+		s.log.Warn("upnp: delete not effective; entry still on router",
+			"key", MappingKey(req.Protocol, req.ExternalPort), "owned", owned,
+			"deletable", em.Deletable, "delete_err", delErr)
+		return rej
+	}
+	// Confirmed gone: clean up the ledger row (if any), notify and broadcast.
 	if row != nil {
 		if err := s.store.DeleteOwnedMapping(opCtx, row.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
 			return err
 		}
-	}
-	if after, lerr := s.igd.List(opCtx); lerr == nil {
-		s.setRouterOK(len(after), s.now())
 	}
 	s.refreshOwnedCount(opCtx)
 
@@ -1663,6 +1723,17 @@ func (s *Service) Delete(ctx context.Context, req DeleteRequest) error {
 		"owned": owned, "force": !owned && req.Force,
 	})
 	return nil
+}
+
+// findEntry looks up (protocol, external_port) in an enumeration snapshot.
+func findEntry(entries []RouterMapping, protocol string, externalPort int) (RouterMapping, bool) {
+	key := MappingKey(protocol, externalPort)
+	for _, e := range entries {
+		if e.Key() == key {
+			return e, true
+		}
+	}
+	return RouterMapping{}, false
 }
 
 // Renew re-applies an owned mapping immediately (resets its lease).

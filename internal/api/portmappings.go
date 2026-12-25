@@ -85,7 +85,7 @@ type createPortMappingReq struct {
 
 // writeUPnPError maps service errors to HTTP status codes:
 //   - validation       400
-//   - conflict / not-owned 409 with the existing mapping
+//   - conflict / not-owned / delete-rejected 409 with the existing mapping
 //   - table full       409 (message: 映射表已满)
 //   - not found        404
 //   - router failure   502 with detail
@@ -111,6 +111,19 @@ func writeUPnPError(s *Server, w http.ResponseWriter, err error) {
 			"code":     "not_owned",
 			"existing": ne.Existing,
 		})
+		return
+	}
+	var dre *upnp.DeleteRejectedError
+	if errors.As(err, &dre) {
+		body := map[string]any{
+			"error":    dre.Error(),
+			"code":     "delete_rejected",
+			"existing": dre.Existing,
+		}
+		if dre.UPnPCode != 0 {
+			body["upnp_code"] = dre.UPnPCode
+		}
+		writeJSON(w, http.StatusConflict, body)
 		return
 	}
 	if errors.Is(err, upnp.ErrTableFull) {
@@ -168,7 +181,10 @@ func (s *Server) handleCreatePortMapping(w http.ResponseWriter, r *http.Request)
 //     directly (id may be a placeholder like 0).
 //   - force=true is required to delete a mapping LANtern does not own.
 //
-// Success: 204 No Content.
+// Success (the entry is confirmed gone by re-enumeration): 204 No Content.
+// When DeletePortMapping does not actually remove the entry (e.g. the home
+// Huawei modem answers UPnP 714 for non-local internal clients), the response
+// is 409 {"code":"delete_rejected","error":"...","existing":PortMapping}.
 func (s *Server) handleDeletePortMapping(w http.ResponseWriter, r *http.Request) {
 	rawID := r.PathValue("id")
 	req := upnp.DeleteRequest{}

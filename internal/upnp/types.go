@@ -1,6 +1,7 @@
 package upnp
 
 import (
+	"net"
 	"strings"
 	"time"
 )
@@ -83,6 +84,51 @@ type PortMapping struct {
 	Description    string `json:"description,omitempty"`     // raw router description (name is the display name)
 	Owner          string `json:"owner,omitempty"`           // "router" (discovered on router) | "ledger" (owned, currently absent)
 	Present        bool   `json:"present"`                   // true when currently present on the router
+	Deletable      bool   `json:"deletable"`                 // internal_ip belongs to this host: the router is expected to accept DeletePortMapping for it
+}
+
+// LocalIPv4s returns the non-loopback, non-link-local unicast IPv4 addresses
+// of the local interfaces (LAN, tailscale0, docker bridges, ...). It is used
+// as the default set for PortMapping.Deletable.
+func LocalIPv4s() []string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		v4 := ip.To4()
+		if v4 == nil || v4.IsLoopback() || v4.IsUnspecified() || v4.IsLinkLocalUnicast() {
+			continue
+		}
+		s := v4.String()
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// normalizeIPv4 returns the canonical dotted-quad form of an IPv4 address
+// string, or "" when s is not a valid IPv4 address.
+func normalizeIPv4(s string) string {
+	ip := net.ParseIP(strings.TrimSpace(s))
+	if ip == nil {
+		return ""
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String()
+	}
+	return ""
 }
 
 // RouterStatus summarizes the UPnP IGD link and mapping table.

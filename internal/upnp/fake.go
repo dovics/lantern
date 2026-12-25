@@ -30,6 +30,10 @@ type FakeIGD struct {
 	listErr      error
 	extIPErr     error
 	beforeAdd    func(m RouterMapping) error
+	// deleteKeep, when set, is consulted by Delete: keep=true leaves the
+	// entry in the table and returns the hook's error (which may be nil, e.g.
+	// a router that acknowledges DeletePortMapping without removing entries).
+	deleteKeep func(m RouterMapping) (error, bool)
 }
 
 // NewFakeIGD creates a FakeIGD with the Phase 0 capacity estimate (64) and a
@@ -120,6 +124,38 @@ func (f *FakeIGD) SetBeforeAdd(fn func(RouterMapping) error) {
 	f.mu.Lock()
 	f.beforeAdd = fn
 	f.mu.Unlock()
+}
+
+// SetDeleteKeep installs a hook consulted by Delete (nil clears it).
+// Returning keep=true leaves the entry in place and makes Delete return the
+// returned error; returning keep=false proceeds with the removal (and still
+// returns the returned error, which may be nil), modeling a router whose
+// DeletePortMapping reports a fault after removing the entry.
+func (f *FakeIGD) SetDeleteKeep(fn func(m RouterMapping) (error, bool)) {
+	f.mu.Lock()
+	f.deleteKeep = fn
+	f.mu.Unlock()
+}
+
+// SimulateHuaweiDeleteRule models the home Huawei modem: DeletePortMapping for
+// an entry whose internal client is not one of localIPs returns UPnP 714
+// (NoSuchEntryInArray) while the entry stays in the table. Entries targeting a
+// local IP delete normally (nil clears the rule when called with no IPs).
+func (f *FakeIGD) SimulateHuaweiDeleteRule(localIPs ...string) {
+	if len(localIPs) == 0 {
+		f.SetDeleteKeep(nil)
+		return
+	}
+	allowed := map[string]bool{}
+	for _, ip := range localIPs {
+		allowed[ip] = true
+	}
+	f.SetDeleteKeep(func(m RouterMapping) (error, bool) {
+		if allowed[m.InternalIP] {
+			return nil, false
+		}
+		return &UPnPError{Op: "DeletePortMapping", Code: CodeNoSuchEntry, Desc: "NoSuchEntryInArray"}, true
+	})
 }
 
 // Entries returns a snapshot of the current router table in enumeration order.
@@ -276,8 +312,17 @@ func (f *FakeIGD) Delete(ctx context.Context, protocol string, externalPort int)
 		return ErrNoGateway
 	}
 	k := MappingKey(protocol, externalPort)
-	if _, ok := f.entries[k]; !ok {
+	m, ok := f.entries[k]
+	if !ok {
 		return &UPnPError{Op: "DeletePortMapping", Code: CodeNoSuchEntry, Desc: "NoSuchEntryInArray"}
+	}
+	deleteErr := error(nil)
+	if f.deleteKeep != nil {
+		if err, keep := f.deleteKeep(m); keep {
+			return err
+		} else {
+			deleteErr = err
+		}
 	}
 	delete(f.entries, k)
 	for i, o := range f.order {
@@ -287,7 +332,7 @@ func (f *FakeIGD) Delete(ctx context.Context, protocol string, externalPort int)
 		}
 	}
 	f.deletes = append(f.deletes, k)
-	return nil
+	return deleteErr
 }
 
 func (f *FakeIGD) ExternalIP(ctx context.Context) (string, error) {

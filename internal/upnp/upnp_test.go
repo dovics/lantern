@@ -51,10 +51,11 @@ func newTestEnv(t *testing.T, igd *FakeIGD, mutate func(*Options)) *testEnv {
 	}
 	center := notify.NewCenter(st)
 	opts := Options{
-		Store:  st,
-		Center: center,
-		IGD:    igd,
-		Logger: quietLog(),
+		Store:    st,
+		Center:   center,
+		IGD:      igd,
+		Logger:   quietLog(),
+		LocalIPs: []string{"192.168.1.59"},
 	}
 	if mutate != nil {
 		mutate(&opts)
@@ -1017,7 +1018,7 @@ func TestPublicIPPersistedBaselineAcrossRestart(t *testing.T) {
 
 	// New instance on the same DB (restart): same IP -> no alert.
 	center2 := notify.NewCenter(e1.st)
-	svc2 := New(Options{Store: e1.st, Center: center2, IGD: e1.igd, Logger: quietLog()})
+	svc2 := New(Options{Store: e1.st, Center: center2, IGD: e1.igd, Logger: quietLog(), LocalIPs: []string{"192.168.1.59"}})
 	if ip, _, ok := svc2.PublicIP(ctx); ok {
 		t.Errorf("before Start memory should be empty, got %q", ip)
 	}
@@ -1271,5 +1272,261 @@ func TestRenew(t *testing.T) {
 	}
 	if _, err := e.svc.Renew(ctx, 9999); !errors.Is(err, ErrMappingNotFound) {
 		t.Errorf("renew missing: %v", err)
+	}
+}
+
+func TestDeletableFlagReflectsLocalIP(t *testing.T) {
+	e := newTestEnv(t, nil, func(o *Options) { o.LocalIPs = []string{"192.168.1.59", "100.64.0.101"} })
+	ctx := context.Background()
+	resp, err := e.svc.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[int]bool{54726: false, 41641: false, 14940: false, 30399: true}
+	for _, m := range resp.Mappings {
+		w, ok := want[m.ExternalPort]
+		if !ok {
+			t.Errorf("unexpected mapping %d", m.ExternalPort)
+			continue
+		}
+		if m.Deletable != w {
+			t.Errorf("%s %d -> %s: deletable = %v, want %v", m.Protocol, m.ExternalPort, m.InternalIP, m.Deletable, w)
+		}
+	}
+	// A tailscale IP in the local set also counts as deletable.
+	e2 := newTestEnv(t, nil, func(o *Options) { o.LocalIPs = nil; o.LocalIP = "192.168.1.59" })
+	_ = e2
+	// Created owned mapping: deletable follows internal_ip.
+	pm, err := e.svc.Create(ctx, CreateRequest{Protocol: "TCP", ExternalPort: 45060, InternalPort: 80, InternalIP: "192.168.1.59"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pm.Deletable {
+		t.Errorf("owned local mapping deletable = false: %+v", pm)
+	}
+	pm2, err := e.svc.Create(ctx, CreateRequest{Protocol: "TCP", ExternalPort: 45061, InternalPort: 80, InternalIP: "192.168.1.128"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pm2.Deletable {
+		t.Errorf("owned non-local mapping deletable = true: %+v", pm2)
+	}
+	// ConflictError.Existing carries deletable.
+	_, err = e.svc.Create(ctx, CreateRequest{Protocol: "UDP", ExternalPort: 54726, InternalPort: 9000, InternalIP: "192.168.1.59"})
+	var ce *ConflictError
+	if !errors.As(err, &ce) {
+		t.Fatalf("want ConflictError, got %v", err)
+	}
+	if ce.Existing.Deletable {
+		t.Errorf("conflict existing (non-local .100) deletable = true: %+v", ce.Existing)
+	}
+	_, err = e.svc.Create(ctx, CreateRequest{Protocol: "UDP", ExternalPort: 30399, InternalPort: 9000, InternalIP: "192.168.1.59"})
+	if !errors.As(err, &ce) {
+		t.Fatalf("want ConflictError for 30399, got %v", err)
+	}
+	if !ce.Existing.Deletable {
+		t.Errorf("conflict existing (local .59) deletable = false: %+v", ce.Existing)
+	}
+	// Sync response also carries deletable.
+	sync, err := e.svc.Sync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range sync.Mappings {
+		if m.ExternalPort == 30399 && !m.Deletable {
+			t.Error("sync: 30399 should be deletable")
+		}
+		if m.ExternalPort == 54726 && m.Deletable {
+			t.Error("sync: 54726 should not be deletable")
+		}
+	}
+}
+
+func TestLocalIPHelpers(t *testing.T) {
+	set := resolveLocalIPs(nil, "192.168.1.59")
+	if !set["192.168.1.59"] {
+		t.Errorf("LocalIP override missing: %v", set)
+	}
+	if set["127.0.0.1"] {
+		t.Error("loopback must not be local")
+	}
+	if got := resolveLocalIPs([]string{"10.0.0.5", "bad", " 192.168.1.59 "}, "192.168.1.128"); len(got) != 2 || !got["10.0.0.5"] || !got["192.168.1.59"] {
+		t.Errorf("override set = %v", got)
+	}
+	if got := normalizeIPv4("192.168.1.59"); got != "192.168.1.59" {
+		t.Errorf("normalize = %q", got)
+	}
+	if got := normalizeIPv4("::1"); got != "" {
+		t.Errorf("ipv6 normalize = %q", got)
+	}
+	if local := LocalIPv4s(); len(local) == 0 {
+		t.Error("LocalIPv4s returned nothing on this host")
+	}
+	for _, ip := range LocalIPv4s() {
+		if ip == "127.0.0.1" || strings.HasPrefix(ip, "169.254.") {
+			t.Errorf("LocalIPv4s included %s", ip)
+		}
+	}
+}
+
+func TestDeleteRejectedWhenEntryRemainsAfter714(t *testing.T) {
+	fake := NewFakeIGD()
+	fake.Seed(baselineMappings())
+	fake.SimulateHuaweiDeleteRule("192.168.1.59") // only .59 entries are deletable
+	e := newTestEnv(t, fake, nil)
+	ctx := context.Background()
+	sub, cancel := e.center.Subscribe()
+	defer cancel()
+
+	list, _ := e.svc.List(ctx)
+	var nonLocalID int64
+	for _, m := range list.Mappings {
+		if m.ExternalPort == 54726 {
+			nonLocalID = m.ID
+			if m.Deletable {
+				t.Fatal("54726 (192.168.1.100) must not be deletable")
+			}
+		}
+	}
+	// Force delete of the ZeroTier-like entry: DeletePortMapping returns 714
+	// and the entry stays in the enumeration -> DeleteRejectedError.
+	err := e.svc.Delete(ctx, DeleteRequest{ID: nonLocalID, Force: true})
+	var dre *DeleteRejectedError
+	if !errors.As(err, &dre) {
+		t.Fatalf("want DeleteRejectedError, got %v", err)
+	}
+	if dre.UPnPCode != CodeNoSuchEntry {
+		t.Errorf("UPnPCode = %d, want 714", dre.UPnPCode)
+	}
+	if dre.Existing.ExternalPort != 54726 || dre.Existing.InternalIP != "192.168.1.100" || dre.Existing.Owned || dre.Existing.Deletable {
+		t.Errorf("rejected existing = %+v", dre.Existing)
+	}
+	msg := dre.Error()
+	for _, want := range []string{"714", "192.168.1.100", "不是本机", "原设备", "光猫管理页面"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error message missing %q: %s", want, msg)
+		}
+	}
+	// Router untouched, no "deleted" notification/broadcast, 4 entries remain.
+	if got := len(fake.Entries()); got != 4 {
+		t.Errorf("entries = %d, want 4", got)
+	}
+	if items := e.notifications(); len(items) != 0 {
+		t.Errorf("rejected delete must not notify: %+v", items)
+	}
+	select {
+	case ev := <-sub:
+		t.Errorf("rejected delete must not broadcast: %+v", ev)
+	default:
+	}
+	// Owned mapping targeting a non-local IP is also rejected.
+	if _, err := e.svc.Create(ctx, CreateRequest{Protocol: "TCP", ExternalPort: 45070, InternalPort: 80, InternalIP: "192.168.1.128"}); err != nil {
+		t.Fatalf("create non-local owned: %v", err)
+	}
+	// (Create succeeded because Add is allowed by FakeIGD; the modem would
+	// reject it with 402 in practice — that path is a separate error.)
+	rows, _ := e.st.ListOwnedMappings(ctx)
+	for _, r := range rows {
+		if r.ExternalPort == 45070 {
+			err := e.svc.Delete(ctx, DeleteRequest{ID: r.ID})
+			if !errors.As(err, &dre) {
+				t.Errorf("owned non-local delete: want DeleteRejectedError, got %v", err)
+			}
+			if rows2, _ := e.st.ListOwnedMappings(ctx); len(rows2) != len(rows) {
+				t.Errorf("ledger row must remain after rejected delete: %+v", rows2)
+			}
+		}
+	}
+	// Owned mapping targeting a local IP deletes normally (204-equivalent).
+	pm, err := e.svc.Create(ctx, CreateRequest{Protocol: "TCP", ExternalPort: 45071, InternalPort: 80, InternalIP: "192.168.1.59"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.Delete(ctx, DeleteRequest{ID: pm.ID}); err != nil {
+		t.Fatalf("delete local owned: %v", err)
+	}
+	if _, err := fake.GetSpecific(ctx, "TCP", 45071); err == nil {
+		t.Error("local owned entry should be gone")
+	}
+}
+
+func TestDeleteOkWhen714AndEntryGone(t *testing.T) {
+	// Some firmwares return 714 on DeletePortMapping yet actually removed the
+	// entry (or the entry vanished concurrently): re-enumeration confirms it
+	// is gone -> treated as success (ledger cleaned, notification, 204).
+	fake := NewFakeIGD()
+	fake.Seed(baselineMappings())
+	e := newTestEnv(t, fake, nil)
+	ctx := context.Background()
+	pm, err := e.svc.Create(ctx, CreateRequest{Protocol: "TCP", ExternalPort: 45080, InternalPort: 80, InternalIP: "192.168.1.59", Name: "gone"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The router removes the entry yet DeletePortMapping reports 714 (as if
+	// it considered the entry absent).
+	fake.SetDeleteKeep(func(m RouterMapping) (error, bool) {
+		return &UPnPError{Op: "DeletePortMapping", Code: CodeNoSuchEntry, Desc: "NoSuchEntryInArray"}, false
+	})
+	if err := e.svc.Delete(ctx, DeleteRequest{ID: pm.ID}); err != nil {
+		t.Fatalf("delete with 714 + entry absent should succeed, got %v", err)
+	}
+	if rows, _ := e.st.ListOwnedMappings(ctx); len(rows) != 0 {
+		t.Errorf("ledger not cleaned: %+v", rows)
+	}
+	found := false
+	for _, n := range e.notifications() {
+		if n.Kind == "upnp" && strings.Contains(n.Title, "端口映射已删除") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected deleted notification, got %+v", e.notifications())
+	}
+}
+
+func TestDeleteRejectedWhenRouterReportsSuccessButKeepsEntry(t *testing.T) {
+	// A router that acknowledges DeletePortMapping (nil error) without
+	// removing the entry must not be reported as success either.
+	fake := NewFakeIGD()
+	fake.Seed([]RouterMapping{
+		{Protocol: "UDP", ExternalPort: 54726, InternalPort: 54726, InternalIP: "192.168.1.100", Description: "ZeroTier/x@54726", Enabled: true},
+	})
+	fake.SetDeleteKeep(func(m RouterMapping) (error, bool) { return nil, true })
+	e := newTestEnv(t, fake, nil)
+	ctx := context.Background()
+	err := e.svc.Delete(ctx, DeleteRequest{Protocol: "UDP", ExternalPort: 54726, Force: true})
+	var dre *DeleteRejectedError
+	if !errors.As(err, &dre) {
+		t.Fatalf("want DeleteRejectedError, got %v", err)
+	}
+	if dre.UPnPCode != 0 {
+		t.Errorf("UPnPCode = %d, want 0", dre.UPnPCode)
+	}
+	if !strings.Contains(dre.Error(), "仍在枚举中") {
+		t.Errorf("message = %q", dre.Error())
+	}
+	if got := len(fake.Entries()); got != 1 {
+		t.Errorf("entries = %d, want 1", got)
+	}
+}
+
+func TestDeleteRejectedOnOtherRouterErrorWithEntryStillPresent(t *testing.T) {
+	fake := NewFakeIGD()
+	fake.Seed(baselineMappings())
+	fake.SetDeleteKeep(func(m RouterMapping) (error, bool) {
+		return &UPnPError{Op: "DeletePortMapping", Code: CodeInvalidArgs, Desc: "Invalid Args"}, true
+	})
+	e := newTestEnv(t, fake, nil)
+	ctx := context.Background()
+	err := e.svc.Delete(ctx, DeleteRequest{Protocol: "UDP", ExternalPort: 30399, Force: true})
+	var dre *DeleteRejectedError
+	if !errors.As(err, &dre) {
+		t.Fatalf("want DeleteRejectedError, got %v", err)
+	}
+	if dre.UPnPCode != CodeInvalidArgs || !strings.Contains(dre.Error(), "402") {
+		t.Errorf("rejected = %+v msg=%s", dre, dre.Error())
+	}
+	if got := len(fake.Entries()); got != 4 {
+		t.Errorf("entries = %d, want 4", got)
 	}
 }

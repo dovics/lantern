@@ -155,9 +155,9 @@ lantern/
 | POST | `/api/wol` | 对任意 MAC 发魔术包（`{"mac":"..."}`） |
 | POST | `/api/scan` | 触发异步手动扫描（返回 `accepted`、`scan_id`、`status`） |
 | GET | `/api/scan/status` | 扫描状态（运行中/阶段/上次结果/下次探活时间） |
-| GET | `/api/port-mappings` | 路由器实时枚举 + 台账合并；`{mappings, count, router{available, capacity, used, control_url, last_sync_at, last_error, degraded}}`；路由器不可达 200 降级 |
+| GET | `/api/port-mappings` | 路由器实时枚举 + 台账合并；`{mappings, count, router{available, capacity, used, control_url, last_sync_at, last_error, degraded}}`；每条映射含 `owned`/`source`/`present`/`deletable`；路由器不可达 200 降级 |
 | POST | `/api/port-mappings` | 新增/更新映射；覆盖保护 409 `conflict` + `existing`（`overwrite:true` 才覆盖非自有）；表满 409 `table_full`；路由器错误 502；201 + 映射 |
-| DELETE | `/api/port-mappings/{id}` | 删除映射；`id` 为 GET 返回的 id（正数自有；负数非自有需 `?force=true`）；也可 `?protocol=&external_port=`；成功 204 |
+| DELETE | `/api/port-mappings/{id}` | 删除映射；`id` 为 GET 返回的 id（正数自有；负数非自有需 `?force=true`）；也可 `?protocol=&external_port=`；删除后重新枚举确认：条目已消失 204，仍在则 409 `delete_rejected`（如华为光猫拒绝删除非本机映射） |
 | POST | `/api/port-mappings/sync` | 立即重新发现 + 枚举 + 对账（重建/续期）+ 公网 IP 检查，返回最新列表/状态 |
 | POST | `/api/port-mappings/{id}/renew` | 立即续期自有映射（重发 AddPortMapping） |
 | GET | `/api/upnp/status` | UPnP 缓存状态：公网 IP/since/ok、used、capacity_estimate、degraded、owned_count、上次重建 |
