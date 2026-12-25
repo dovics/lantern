@@ -31,6 +31,9 @@ export const SERVICE_KIND_META: Record<ServiceKind, ServiceKindMeta> = {
   media: { label: '媒体', icon: Tv, color: '#f472b6' },
   iot: { label: 'IoT', icon: Cpu, color: '#fbbf24' },
   airplay: { label: 'AirPlay', icon: Apple, color: '#e2e8f0' },
+  plex: { label: 'Plex', icon: Tv, color: '#e5a00d' },
+  jellyfin: { label: 'Jellyfin', icon: Tv, color: '#a78bfa' },
+  'home-assistant': { label: 'Home Assistant', icon: Cpu, color: '#38bdf8' },
   other: { label: '其他', icon: Box, color: '#94a3b8' },
 }
 
@@ -45,6 +48,9 @@ export const SERVICE_KIND_ORDER: ServiceKind[] = [
   'media',
   'iot',
   'airplay',
+  'plex',
+  'jellyfin',
+  'home-assistant',
   'other',
 ]
 
@@ -124,7 +130,7 @@ export function fmtPct(v: number | null | undefined, digits = 1): string {
   return `${v.toFixed(digits)}%`
 }
 
-export function fmtMbps(v: number | null | undefined, digits = 1): string {
+export function fmtMbps(v: number | null | undefined, digits = 2): string {
   if (v == null || !Number.isFinite(v)) return '—'
   return `${v.toFixed(digits)}`
 }
@@ -152,8 +158,122 @@ export const RANGE_LABELS: Record<string, string> = {
   '30d': '30 天',
 }
 
-/** Sprint command for SSH services. */
-export function sshCommand(ip: string, port?: number): string {
-  if (!ip) return ''
-  return port && port !== 22 ? `ssh -p ${port} ${ip}` : `ssh ${ip}`
+/** True only for URLs the browser can actually open in a new tab. */
+export function isHttpUrl(url: string | null | undefined): boolean {
+  return typeof url === 'string' && /^https?:\/\//i.test(url.trim())
+}
+
+/** Extract host:port from a non-http service URL (e.g. rdp://ip:3389, tcp://ip:22, ssh://ip:22/). */
+export function hostPortFromUrl(url: string | null | undefined, fallbackIp?: string, fallbackPort?: number): string {
+  if (typeof url === 'string' && url.trim()) {
+    try {
+      const u = new URL(url.trim())
+      const host = u.hostname.replace(/^\[|\]$/g, '')
+      const port = u.port || ''
+      if (host) return port ? `${host}:${port}` : host
+    } catch {
+      /* fall through */
+    }
+  }
+  if (fallbackIp) return fallbackPort ? `${fallbackIp}:${fallbackPort}` : fallbackIp
+  return ''
+}
+
+/** SSH command for ssh services (handles ssh:// URLs and port lists). */
+export function sshCommand(ip: string, port?: number, url?: string | null): string {
+  let host = ip
+  let p = port
+  if (typeof url === 'string' && url.trim()) {
+    const hp = hostPortFromUrl(url, ip, port)
+    const idx = hp.lastIndexOf(':')
+    if (idx > 0) {
+      host = hp.slice(0, idx)
+      const parsed = Number(hp.slice(idx + 1))
+      if (Number.isFinite(parsed) && parsed > 0) p = parsed
+    } else if (hp) {
+      host = hp
+    }
+  }
+  if (!host) return ''
+  return p && p !== 22 ? `ssh -p ${p} ${host}` : `ssh ${host}`
+}
+
+export interface ServiceAction {
+  /** Whether "打开 ↗" (window.open) is usable (http/https only). */
+  canOpen: boolean
+  /** Secondary copy action (ssh command / rdp target / tcp host:port / raw url). */
+  copyLabel?: string
+  copyValue?: string
+  copyTitle?: string
+  /** Explanation shown in the disabled open button's tooltip. */
+  hint?: string
+}
+
+/** Decides how a service entry can be launched/copied, based on its URL scheme. */
+export function serviceAction(s: {
+  kind?: string
+  url?: string | null
+  ip?: string
+  ports?: number[]
+}): ServiceAction {
+  const url = typeof s.url === 'string' ? s.url.trim() : ''
+  const port = s.ports?.[0]
+  if (url && isHttpUrl(url)) {
+    return { canOpen: true }
+  }
+  const hp = hostPortFromUrl(url || null, s.ip, port)
+  switch ((s.kind || '').toLowerCase()) {
+    case 'ssh': {
+      const cmd = sshCommand(s.ip || '', port, url || null)
+      return {
+        canOpen: false,
+        copyLabel: cmd,
+        copyValue: cmd,
+        copyTitle: `复制 SSH 命令：${cmd}`,
+        hint: 'SSH 服务无法用浏览器打开，已提供复制命令',
+      }
+    }
+    case 'rdp': {
+      const target = hostPortFromUrl(url || null, s.ip, port || 3389)
+      return {
+        canOpen: false,
+        copyLabel: target || '复制地址',
+        copyValue: target,
+        copyTitle: `复制远程桌面地址：${target}（Windows 可用 mstsc /v:${target}）`,
+        hint: `远程桌面（RDP）需使用 mstsc：mstsc /v:${target || 'ip:3389'}`,
+      }
+    }
+    case 'nas': {
+      // SMB/AFP URLs (smb://ip/) can't be opened in a browser.
+      const target = hp || s.ip || ''
+      return {
+        canOpen: false,
+        copyLabel: target,
+        copyValue: target,
+        copyTitle: `复制共享地址：${url || target}`,
+        hint: url
+          ? `文件共享协议（${url.split('://')[0]}://）无法用浏览器打开，可复制地址到文件管理器打开`
+          : '该服务没有可直接打开的 URL',
+      }
+    }
+    default: {
+      if (url && !/^https?:\/\//i.test(url)) {
+        const scheme = url.split('://')[0]
+        return {
+          canOpen: false,
+          copyLabel: hp || url,
+          copyValue: hp || url,
+          copyTitle: `复制地址：${hp || url}`,
+          hint: `${scheme}:// 协议无法用浏览器打开，可复制地址后使用对应客户端`,
+        }
+      }
+      return {
+        canOpen: false,
+        copyLabel: hp || undefined,
+        copyValue: hp || undefined,
+        copyTitle: hp ? `复制地址：${hp}` : undefined,
+        hint: '该服务没有可直接打开的 URL',
+      }
+    }
+  }
 }

@@ -152,9 +152,11 @@ export function SpeedSection({ demo }: { demo: boolean }) {
   const series = useMemo(() => data?.series ?? [], [data])
   const chartData = useMemo(() => toSpeedData(series), [series])
   const points = chartData.filter((d) => d.ok && d.mbps != null)
-  const latest = data?.latest ?? (series.length > 0 ? series[series.length - 1] : null)
-  const latestLive =
-    latest && (latest.ts as number) > 1e12 ? { ...latest, ts: Math.floor((latest.ts as number) / 1000) } : latest
+  // `latest` is null when there are no samples at all; `series` may still hold
+  // samples in the selected range when latest belongs outside it. Matches the
+  // real backend: latest includes failed samples (ok=false, mbps=0).
+  const latest = data?.latest ?? null
+  const latestLive = latest ? { ...latest, ts: normalizeTs(latest.ts) ?? latest.ts } : null
   const summary = data?.summary
 
   const tooltip = makeTooltip((raw) => {

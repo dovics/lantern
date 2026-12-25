@@ -149,7 +149,9 @@ function Ipv6Body({ data }: { data: Ipv6MetricsResponse }) {
     [host.listening],
   )
   const wildcardCount =
-    summary.wildcard_v6_listeners ?? host.listening_wildcard_count ?? listeners.filter((l) => l.wildcard).length
+    summary.wildcard_v6_listeners ??
+    host.listening_wildcard_count ??
+    listeners.filter((l) => isWildcardListener(l)).length
   const neighbors = data.neighbors_without_device ?? []
   const notes = data.notes ?? []
   const recs = data.recommendations ?? []
@@ -360,27 +362,35 @@ function Ipv6Body({ data }: { data: Ipv6MetricsResponse }) {
   )
 }
 
+/** Wildcard when the backend flag says so, or bind is "[::]" / "::" (older shapes). */
+function isWildcardListener(l: Ipv6Listener): boolean {
+  if (typeof l.wildcard === 'boolean') return l.wildcard
+  const bind = (l.bind ?? '').trim()
+  return bind === '[::]' || bind === '::' || bind === '0.0.0.0' || bind === '*'
+}
+
 function ListenerRow({ l }: { l: Ipv6Listener }) {
   const sensitive = SENSITIVE_PORTS.has(l.port)
+  const wildcard = isWildcardListener(l)
   return (
     <tr
       className={[
         'border-t border-white/5',
-        l.wildcard ? 'bg-amber-400/[0.045]' : '',
+        wildcard ? 'bg-amber-400/[0.045]' : '',
       ].join(' ')}
-      data-wildcard={l.wildcard ? 'true' : 'false'}
+      data-wildcard={wildcard ? 'true' : 'false'}
       data-port={l.port}
     >
       <td className="px-2 py-1.5 font-mono text-[10px] text-slate-400 uppercase">{l.proto || '—'}</td>
       <td className="truncate px-2 py-1.5 font-mono text-[10.5px] text-slate-300" title={l.bind || ''}>
-        {l.bind || (l.wildcard ? '::' : '—')}
+        {l.bind || (wildcard ? '[::]' : '—')}
       </td>
       <td className="px-2 py-1.5 text-right font-mono text-[11px]">
-        <span className={l.wildcard ? 'font-semibold text-amber-200' : 'text-slate-200'}>{l.port}</span>
+        <span className={wildcard ? 'font-semibold text-amber-200' : 'text-slate-200'}>{l.port}</span>
       </td>
       <td className="px-2 py-1.5 text-right">
         <span className="inline-flex items-center gap-1">
-          {l.wildcard && (
+          {wildcard && (
             <span
               className="rounded bg-amber-400/15 px-1.5 py-px text-[9px] text-amber-200"
               title="监听所有 IPv6 地址（::），若本机有全局 IPv6 则可被公网访问"
@@ -404,9 +414,9 @@ function ListenerRow({ l }: { l: Ipv6Listener }) {
 
 function DeviceRow({ d }: { d: Ipv6DeviceInfo }) {
   const [open, setOpen] = useState(false)
-  const ll = d.link_local ?? []
-  const global = d.global ?? []
-  const ula = d.ula ?? []
+  const ll = Array.isArray(d.link_local) ? d.link_local : []
+  const global = Array.isArray(d.global) ? d.global : []
+  const ula = Array.isArray(d.ula) ? d.ula : []
   const name = d.name || `设备 #${d.device_id}`
   return (
     <>

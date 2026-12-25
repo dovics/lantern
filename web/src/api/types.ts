@@ -304,6 +304,8 @@ export interface SystemResponse {
   upnp?: UpnpSystemStatus
   /** Present only when the monitor is running (older/placeholder backends omit it). */
   tailscale?: TailscaleSystemStatus
+  /** Optional Phase 2 metrics summary (older backends omit it). */
+  metrics?: MetricsSystemStatus
   device_count: number
   online_count: number
   subscribers: number
@@ -424,6 +426,9 @@ export type ServiceKind =
   | 'iot'
   | 'airplay'
   | 'other'
+  | 'plex'
+  | 'jellyfin'
+  | 'home-assistant'
 
 export interface ServiceEntry {
   id: string
@@ -433,10 +438,15 @@ export interface ServiceEntry {
   network?: 'lan' | 'tailnet' | string
   kind: ServiceKind | string
   label: string
-  /** May be empty (e.g. non-web services) — then "打开" is disabled. */
-  url?: string
+  /**
+   * May be null / empty (e.g. non-web services). Non-http(s) schemes such as
+   * ssh://, rdp://, tcp://, smb://, ipp:// are not openable in a browser —
+   * only http:// and https:// enable the "打开" button.
+   */
+  url?: string | null
   ports?: number[]
   protocol?: string
+  /** port | service | device | mdns | ssdp */
   source?: string
   confidence?: number
   reason?: string
@@ -500,6 +510,7 @@ export interface HealthSeriesPoint {
 }
 
 export interface HealthSeriesSummary {
+  /** RTT fields are null when there is no valid RTT sample in the range. */
   avg_ms?: number | null
   min_ms?: number | null
   max_ms?: number | null
@@ -617,6 +628,7 @@ export interface Ipv6Address {
 
 export interface Ipv6Listener {
   proto: string
+  /** "[::]" for wildcard, or "[addr]" for a specific address. */
   bind?: string
   port: number
   wildcard?: boolean
@@ -643,6 +655,19 @@ export interface Ipv6DeviceInfo {
 export interface Ipv6Neighbor {
   mac?: string
   addr: string
+}
+
+/** Optional `/api/system.metrics` summary (present when metrics.Service is wired). */
+export interface MetricsSystemStatus {
+  health_targets?: number
+  health_interval_sec?: number
+  dns_interval_sec?: number
+  dns_resolver?: string
+  speed_interval_sec?: number
+  speed_running?: boolean
+  ipv6_interval_sec?: number
+  ipv6_available?: boolean
+  ipv6_exposed_risk?: string
 }
 
 export type Ipv6Risk = 'none' | 'low' | 'medium' | 'high'

@@ -15,7 +15,7 @@ import { ApiError } from '../api/client'
 import type { Device, ServiceEntry } from '../api/types'
 import { useServicesQuery } from '../hooks/queries'
 import { deviceTitle } from '../lib/deviceMeta'
-import { SERVICE_KIND_META, SERVICE_KIND_ORDER, serviceKindMeta, sshCommand } from '../lib/phase2'
+import { SERVICE_KIND_META, SERVICE_KIND_ORDER, serviceAction, serviceKindMeta } from '../lib/phase2'
 import { useNav } from './NavContext'
 import { useToast } from './Toast'
 
@@ -88,7 +88,7 @@ export function ServicesView({ devices, demo }: ServicesViewProps) {
   }, [services, filter, net, search, deviceById])
 
   const openService = (s: ServiceEntry) => {
-    if (!s.url) return
+    if (!s.url || !serviceAction(s).canOpen) return
     window.open(s.url, '_blank', 'noopener,noreferrer')
   }
 
@@ -273,6 +273,7 @@ export function ServicesView({ devices, demo }: ServicesViewProps) {
                 const network = s.network ?? deviceById.get(s.device_id)?.network ?? 'lan'
                 const tailnet = network === 'tailnet'
                 const st = s.source ? sourceLabel(s.source) : null
+                const action = serviceAction(s)
                 return (
                   <motion.article
                     key={s.id}
@@ -375,32 +376,47 @@ export function ServicesView({ devices, demo }: ServicesViewProps) {
                       </p>
                     )}
 
-                    <div className="mt-auto flex items-center gap-2 pt-0.5">
+                    <div className="mt-auto flex flex-wrap items-center gap-2 pt-0.5">
                       <button
                         type="button"
                         onClick={() => openService(s)}
-                        disabled={!s.url}
-                        title={s.url || '该服务没有可直接打开的 URL'}
+                        disabled={!action.canOpen}
+                        title={
+                          action.canOpen
+                            ? s.url || '在新标签页打开'
+                            : action.hint || '该服务没有可直接打开的 URL'
+                        }
                         data-testid="service-open"
+                        aria-disabled={!action.canOpen}
                         className={[
                           'flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[12px] font-semibold transition-all',
-                          s.url
+                          action.canOpen
                             ? 'bg-gradient-to-r from-cyan-400 to-blue-500 text-slate-950 hover:opacity-90'
                             : 'cursor-not-allowed border border-white/8 bg-white/[0.03] text-slate-600',
                         ].join(' ')}
                       >
                         <ExternalLink size={12} /> 打开 ↗
                       </button>
-                      {s.kind === 'ssh' && s.ip && (
+                      {action.copyValue && action.copyLabel && (
                         <button
                           type="button"
-                          onClick={() => void copyText(sshCommand(s.ip, s.ports?.[0]))}
-                          className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-1.5 font-mono text-[11px] text-slate-300 hover:border-cyan-300/40 hover:text-cyan-100"
-                          title={`复制命令：${sshCommand(s.ip, s.ports?.[0])}`}
-                          data-testid="service-copy-ssh"
+                          onClick={() => void copyText(action.copyValue as string)}
+                          className="flex min-w-0 items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-1.5 font-mono text-[11px] text-slate-300 hover:border-cyan-300/40 hover:text-cyan-100"
+                          title={action.copyTitle}
+                          data-testid={s.kind === 'ssh' ? 'service-copy-ssh' : 'service-copy'}
                         >
-                          <Copy size={11} /> {sshCommand(s.ip, s.ports?.[0])}
+                          <Copy size={11} className="shrink-0" />
+                          <span className="truncate">{action.copyLabel}</span>
                         </button>
+                      )}
+                      {s.kind === 'rdp' && (
+                        <span
+                          className="text-[10px] text-slate-500"
+                          title={action.hint}
+                          data-testid="service-rdp-hint"
+                        >
+                          mstsc /v:{action.copyValue}
+                        </span>
                       )}
                     </div>
                   </motion.article>
@@ -460,6 +476,10 @@ function sourceLabel(source: string): string {
   switch (source) {
     case 'port':
       return '端口探测'
+    case 'service':
+      return '服务标签'
+    case 'device':
+      return '设备特征'
     case 'mdns':
       return 'mDNS'
     case 'ssdp':
