@@ -57,3 +57,35 @@ func TestUPnPIntervalClampAndDisabled(t *testing.T) {
 		t.Error("expected UPnPDisabled")
 	}
 }
+
+func TestTailscaleConfigDefaults(t *testing.T) {
+	t.Setenv("LANTERN_TAILSCALE", "")
+	t.Setenv("LANTERN_TAILSCALE_SOCKET", "")
+	t.Setenv("LANTERN_TAILSCALE_REFRESH", "")
+	cfg := Load()
+	if cfg.TailscaleMode != "auto" || cfg.TailscaleSocket != DefaultTailscaleSocket || cfg.TailscaleRefresh != 60*time.Second {
+		t.Fatalf("tailscale defaults: %+v", cfg)
+	}
+}
+
+func TestTailscaleConfigOverrides(t *testing.T) {
+	t.Setenv("LANTERN_TAILSCALE", "off")
+	t.Setenv("LANTERN_TAILSCALE_SOCKET", "/tmp/custom.sock")
+	t.Setenv("LANTERN_TAILSCALE_REFRESH", "30s")
+	cfg := Load()
+	if cfg.TailscaleMode != "off" || cfg.TailscaleSocket != "/tmp/custom.sock" || cfg.TailscaleRefresh != 30*time.Second {
+		t.Fatalf("tailscale overrides: %+v", cfg)
+	}
+	// Clamp small intervals and fall back on invalid values.
+	t.Setenv("LANTERN_TAILSCALE", "bogus")
+	t.Setenv("LANTERN_TAILSCALE_REFRESH", "2s")
+	cfg = Load()
+	if cfg.TailscaleMode != "auto" || cfg.TailscaleRefresh != 10*time.Second || len(cfg.Warnings) < 2 {
+		t.Fatalf("tailscale clamp/fallback: %+v warnings=%v", cfg, cfg.Warnings)
+	}
+	t.Setenv("LANTERN_TAILSCALE_REFRESH", "bogus")
+	cfg = Load()
+	if cfg.TailscaleRefresh != DefaultTailscaleRefresh {
+		t.Fatalf("invalid refresh fallback: %s", cfg.TailscaleRefresh)
+	}
+}

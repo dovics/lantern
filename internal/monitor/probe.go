@@ -106,6 +106,11 @@ func (s *Service) runProbeRound(ctx context.Context) {
 	confirmedViaNeighbor := map[int64]string{} // id -> reason
 
 	for _, d := range devices {
+		if d.IsTailnet() {
+			// Tailnet devices are never ARP/ICMP probed: their online state is
+			// maintained solely by the tailnet status sync (syncTailnet).
+			continue
+		}
 		if d.IP == "" {
 			// No IP: cannot probe; a device with a MAC may still be online
 			// but we cannot confirm it. Leave state as is.

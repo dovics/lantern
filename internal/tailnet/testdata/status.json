@@ -1,0 +1,77 @@
+{
+  "Version": "1.106.4-t88274021a-g0d21e28df",
+  "TUN": true,
+  "BackendState": "Running",
+  "MagicDNSSuffix": "example-tailnet.ts.net",
+  "TailscaleIPs": ["100.64.0.101", "fd7a:115c:a1e0::2"],
+  "Self": {
+    "ID": "nSelf00000000001",
+    "PublicKey": "nodekey:4444",
+    "HostName": "lantern-host",
+    "DNSName": "lantern-host.example-tailnet.ts.net.",
+    "OS": "linux",
+    "TailscaleIPs": ["100.64.0.101", "fd7a:115c:a1e0::2"],
+    "Online": true,
+    "Active": false,
+    "LastSeen": "0001-01-01T00:00:00Z"
+  },
+  "CurrentTailnet": {
+    "Name": "example@example.com",
+    "StableID": "STABLEID00000001",
+    "MagicDNSSuffix": "example-tailnet.ts.net",
+    "MagicDNSEnabled": true
+  },
+  "Peer": {
+    "nodekey:aaaa": {
+      "ID": "nPeer00000000001",
+      "PublicKey": "nodekey:aaaa",
+      "HostName": "cloud-host-1",
+      "DNSName": "cloud-host-1.example-tailnet.ts.net.",
+      "OS": "linux",
+      "TailscaleIPs": ["100.64.0.103", "fd7a:115c:a1e0::3"],
+      "Online": true,
+      "Active": false,
+      "LastSeen": "0001-01-01T00:00:00Z",
+      "CurAddr": "",
+      "Relay": "tok"
+    },
+    "nodekey:bbbb": {
+      "ID": "nPeer00000000002",
+      "PublicKey": "nodekey:bbbb",
+      "HostName": "我的MacBook Air",
+      "DNSName": "macbook-air.example-tailnet.ts.net.",
+      "OS": "macOS",
+      "TailscaleIPs": ["100.64.0.104", "fd7a:115c:a1e0::4"],
+      "Online": false,
+      "Active": false,
+      "LastSeen": "2026-12-25T06:20:00.1Z",
+      "Relay": "hkg"
+    },
+    "nodekey:cccc": {
+      "ID": "nPeer00000000003",
+      "PublicKey": "nodekey:cccc",
+      "HostName": "localhost",
+      "DNSName": "iphone-13-pro.example-tailnet.ts.net.",
+      "OS": "iOS",
+      "TailscaleIPs": ["100.64.0.105", "fd7a:115c:a1e0::7"],
+      "Online": true,
+      "Active": false,
+      "Relay": "hkg"
+    },
+    "nodekey:dddd": {
+      "ID": "nPeer00000000004",
+      "PublicKey": "nodekey:dddd",
+      "HostName": "workstation",
+      "DNSName": "workstation-desktop.example-tailnet.ts.net.",
+      "OS": "linux",
+      "TailscaleIPs": ["100.64.0.106", "fd7a:115c:a1e0::9"],
+      "Online": true,
+      "Active": true,
+      "LastHandshake": "2026-12-25T15:42:01.294705061+08:00",
+      "CurAddr": "203.0.113.11:2048",
+      "Relay": "sfo",
+      "Tags": ["tag:server"]
+    }
+  },
+  "User": {}
+}

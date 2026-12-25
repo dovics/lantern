@@ -54,3 +54,5 @@
 实现与实测记录见 `docs/phase1-core-notes.md`（设备发现/探活/历史/WOL/新设备告警）、`docs/phase1-upnp-notes.md`（UPnP 映射管理与公网 IP）。x99 上容器实测：host 网络 + NET_RAW 下能力自检全 ok，首轮发现 9–12 台并持续上下线感知；UPnP 现有 4 条非自有映射只读展示、自有映射增删/保活/对账重建均验证且基线恢复原状；公网 IP 读取与变化提醒已实现（不做 DDNS 更新）。
 
 **待完成出口**：连续运行 7 天稳定性观察（内存 < 100 MB、无崩溃、核心操作均可在界面完成）——待部署常驻后开始计时。
+
+**2026-12-25 增量**：Tailscale tailnet 节点发现（经 tailscaled LocalAPI 只读读取 peer 状态，`network="tailnet"` 设备、迁移 `0004_tailnet`、capabilities/system/SSE 契约）见 `docs/phase1-tailnet-notes.md`；x99 实测发现 7 个 tailnet 节点（6 在线 / 1 离线）。

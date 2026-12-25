@@ -579,7 +579,8 @@ func (s *Service) loadDevices(ctx context.Context) deviceLookup {
 		return l
 	}
 	for _, d := range devs {
-		if d.IP == "" {
+		if d.IP == "" || d.IsTailnet() {
+			// Port mappings target LAN hosts; tailnet devices are not mapped.
 			continue
 		}
 		if _, exists := l.byIP[d.IP]; !exists {

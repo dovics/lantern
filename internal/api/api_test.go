@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"net/http"
@@ -9,10 +10,13 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/dovics/lantern/internal/monitor"
 	"github.com/dovics/lantern/internal/notify"
 	"github.com/dovics/lantern/internal/scanner"
 	"github.com/dovics/lantern/internal/store"
+	"github.com/dovics/lantern/internal/tailnet"
 )
 
 func scannerDevice(mac, ip string, online bool) scanner.Device {
@@ -399,4 +403,270 @@ func TestSSEHelloAndBroadcast(t *testing.T) {
 
 func itoa(v int64) string {
 	return strconvItoa(v)
+}
+
+func TestTailnetDeviceFieldsWOLAndExport(t *testing.T) {
+	srv, st := newTestServer(t)
+	ctx := t.Context()
+	lan, err := st.UpsertDevice(ctx, scannerDevice("aa:bb:cc:00:00:02", "192.168.1.115", true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tn, _, err := st.InsertDeviceIfMissing(ctx, scanner.Device{
+		Network: scanner.NetworkTailnet, TailnetID: "nDev1", IP: "100.64.0.107",
+		Hostname: "dev-tm1604", TailnetDNSName: "dev-tm1604.tail.ts.net", OS: "linux",
+		Type: scanner.TypeComputer, Online: true, Services: []string{"tailscale"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.RecordIP(ctx, tn.ID, "100.64.0.107", 100); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := doJSON(t, srv.Handler(), "GET", "/api/devices", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list status = %d", rec.Code)
+	}
+	var list struct {
+		Devices []map[string]any `json:"devices"`
+		Count   int              `json:"count"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if list.Count != 2 {
+		t.Fatalf("count = %d, want 2 (lan + tailnet)", list.Count)
+	}
+	var lanRow, tnRow map[string]any
+	for _, d := range list.Devices {
+		switch d["network"] {
+		case "lan":
+			lanRow = d
+		case "tailnet":
+			tnRow = d
+		}
+	}
+	if lanRow == nil || tnRow == nil {
+		t.Fatalf("network field missing: %+v", list.Devices)
+	}
+	if lanRow["network"] != "lan" || lanRow["mac"] != "aa:bb:cc:00:00:02" {
+		t.Errorf("lan row = %+v", lanRow)
+	}
+	if tnRow["network"] != "tailnet" || tnRow["tailnet_id"] != "nDev1" || tnRow["os"] != "linux" ||
+		tnRow["tailnet_dns_name"] != "dev-tm1604.tail.ts.net" || tnRow["ip"] != "100.64.0.107" {
+		t.Errorf("tailnet row = %+v", tnRow)
+	}
+	if _, hasMAC := tnRow["mac"]; !hasMAC || tnRow["mac"] != "" {
+		t.Errorf("tailnet mac should be empty string, got %v", tnRow["mac"])
+	}
+	// Legacy fields stay present.
+	for _, k := range []string{"id", "ip", "hostname", "name", "note", "vendor", "type", "online", "is_gateway", "services", "first_seen", "last_seen", "online_since", "disconnects", "uptime_seconds", "current_uptime_seconds"} {
+		if _, ok := tnRow[k]; !ok {
+			t.Errorf("tailnet row missing legacy key %q", k)
+		}
+	}
+
+	// network filter.
+	rec = doJSON(t, srv.Handler(), "GET", "/api/devices?network=tailnet", "")
+	_ = json.Unmarshal(rec.Body.Bytes(), &list)
+	if list.Count != 1 || list.Devices[0]["id"].(float64) != float64(tn.ID) {
+		t.Errorf("filtered tailnet list = %+v", list)
+	}
+	rec = doJSON(t, srv.Handler(), "GET", "/api/devices?network=lan", "")
+	_ = json.Unmarshal(rec.Body.Bytes(), &list)
+	if list.Count != 1 || list.Devices[0]["id"].(float64) != float64(lan.ID) {
+		t.Errorf("filtered lan list = %+v", list)
+	}
+
+	// WOL for a tailnet device is rejected with a clear 400.
+	rec = doJSON(t, srv.Handler(), "POST", "/api/devices/"+itoa(tn.ID)+"/wol", "")
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("tailnet wol status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "Tailscale") && !strings.Contains(rec.Body.String(), "tailnet") {
+		t.Errorf("tailnet wol error not explicit: %s", rec.Body.String())
+	}
+
+	// CSV export carries network/os/tailnet columns for both rows.
+	rec = doJSON(t, srv.Handler(), "GET", "/api/devices/export?format=csv", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("csv export status = %d", rec.Code)
+	}
+	rows, err := csv.NewReader(strings.NewReader(rec.Body.String())).ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr := map[string]int{}
+	for i, c := range rows[0] {
+		hdr[c] = i
+	}
+	for _, col := range []string{"network", "tailnet_id", "tailnet_dns_name", "os", "exit_node", "tags"} {
+		if _, ok := hdr[col]; !ok {
+			t.Errorf("csv missing column %q", col)
+		}
+	}
+	if len(rows) != 3 {
+		t.Fatalf("csv rows = %d, want header + 2", len(rows))
+	}
+	sawTailnet := false
+	for _, row := range rows[1:] {
+		if row[hdr["network"]] == "tailnet" {
+			sawTailnet = true
+			if row[hdr["tailnet_id"]] != "nDev1" || row[hdr["os"]] != "linux" || row[hdr["mac"]] != "" {
+				t.Errorf("tailnet csv row = %v", row)
+			}
+		}
+	}
+	if !sawTailnet {
+		t.Error("csv export missing tailnet row")
+	}
+	// JSON export includes the tailnet fields and ip_history.
+	rec = doJSON(t, srv.Handler(), "GET", "/api/devices/export?format=json", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("json export status = %d", rec.Code)
+	}
+	var exp struct {
+		Devices []map[string]any `json:"devices"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &exp); err != nil {
+		t.Fatal(err)
+	}
+	foundTn := false
+	for _, d := range exp.Devices {
+		if d["network"] == "tailnet" {
+			foundTn = true
+			if d["os"] != "linux" || d["tailnet_id"] != "nDev1" {
+				t.Errorf("json export tailnet = %+v", d)
+			}
+			if ips, _ := d["ip_history"].([]any); len(ips) != 1 {
+				t.Errorf("json export tailnet ip_history = %v", d["ip_history"])
+			}
+		}
+	}
+	if !foundTn {
+		t.Error("json export missing tailnet device")
+	}
+}
+
+func TestHealthAndSystemTailscaleCapability(t *testing.T) {
+	srv, _ := newTestServer(t)
+	rec := doJSON(t, srv.Handler(), "GET", "/api/health", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("health status = %d", rec.Code)
+	}
+	var raw map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &raw)
+	caps := raw["capabilities"].(map[string]any)
+	ts, ok := caps["tailscale"].(map[string]any)
+	if !ok {
+		t.Fatalf("capabilities.tailscale missing: %v", caps)
+	}
+	for _, k := range []string{"available", "node_count"} {
+		if _, ok := ts[k]; !ok {
+			t.Errorf("capabilities.tailscale missing %q: %v", k, ts)
+		}
+	}
+	if ts["available"] != false {
+		t.Errorf("tailscale should be unavailable without monitor: %v", ts)
+	}
+	// Without a monitor the /api/system tailscale block is omitted (nil).
+	rec = doJSON(t, srv.Handler(), "GET", "/api/system", "")
+	var sys map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &sys)
+	if _, ok := sys["tailscale"]; ok {
+		t.Errorf("system tailscale should be omitted when monitor is nil: %v", sys["tailscale"])
+	}
+}
+
+// fakeTailnetStatuser is a tailnet provider for system API tests.
+type fakeTailnetStatuser struct {
+	st *tailnet.Status
+}
+
+func (f fakeTailnetStatuser) Status(context.Context) (*tailnet.Status, error) { return f.st, nil }
+
+func TestSystemTailscaleStatusWithMonitor(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "api-ts.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	center := notify.NewCenter(st)
+	ft := fakeTailnetStatuser{st: &tailnet.Status{
+		BackendState: tailnet.BackendStateRunning, MagicDNSSuffix: "tail.ts.net",
+		Self: tailnet.Node{ID: "self", HostName: "x99", IPv4: "100.64.0.101", Online: true, IsSelf: true},
+		Peers: []tailnet.Node{
+			{ID: "n1", HostName: "desktop", DNSName: "desktop.tail.ts.net", OS: "windows", IPv4: "100.64.0.109", Online: true},
+			{ID: "n2", HostName: "phone", DNSName: "phone.tail.ts.net", OS: "iOS", IPv4: "100.64.0.105", Online: false},
+		},
+	}}
+	mon, err := monitor.New(monitor.Options{
+		Store: st, Center: center, DisableActive: true, SkipFirstScan: true, BaselineHold: time.Millisecond,
+		Tailnet: ft, TailnetRefresh: 60 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Trigger one sync by starting and stopping the monitor.
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := mon.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Wait briefly for the initial tailnet sync to land.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if mon.TailscaleStatus().LastSyncAt > 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	mon.Stop()
+
+	srv, err := New(Options{Store: st, Center: center, Monitor: mon, Logger: nil})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := doJSON(t, srv.Handler(), "GET", "/api/system", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("system status = %d", rec.Code)
+	}
+	var resp systemResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Tailscale == nil || !resp.Tailscale.Available {
+		t.Fatalf("system tailscale = %+v", resp.Tailscale)
+	}
+	if resp.Tailscale.SelfIP != "100.64.0.101" || resp.Tailscale.PeerCount != 2 || resp.Tailscale.OnlineCount != 1 {
+		t.Errorf("system tailscale = %+v", resp.Tailscale)
+	}
+	if resp.DeviceCount != 2 || resp.OnlineCount != 1 {
+		t.Errorf("device counts = %d/%d, want 2/1", resp.DeviceCount, resp.OnlineCount)
+	}
+	if !resp.Capabilities.Tailscale.Available || resp.Capabilities.Tailscale.NodeCount != 2 ||
+		resp.Capabilities.Tailscale.Tailnet != "tail.ts.net" {
+		t.Errorf("capabilities.tailscale = %+v", resp.Capabilities.Tailscale)
+	}
+	// Tailscale being available must not affect degraded.
+	if resp.Degraded != resp.Capabilities.Degraded {
+		t.Errorf("degraded mismatch: %v vs %v", resp.Degraded, resp.Capabilities.Degraded)
+	}
+
+	// /api/devices includes the synced tailnet devices.
+	rec = doJSON(t, srv.Handler(), "GET", "/api/devices?network=tailnet", "")
+	var list struct {
+		Count   int              `json:"count"`
+		Devices []map[string]any `json:"devices"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &list)
+	if list.Count != 2 {
+		t.Fatalf("tailnet devices = %d, want 2", list.Count)
+	}
+	for _, d := range list.Devices {
+		if d["network"] != "tailnet" || d["os"] == "" {
+			t.Errorf("tailnet device = %+v", d)
+		}
+	}
 }

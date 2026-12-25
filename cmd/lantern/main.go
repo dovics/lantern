@@ -21,6 +21,7 @@ import (
 	"github.com/dovics/lantern/internal/notify"
 	"github.com/dovics/lantern/internal/scanner"
 	"github.com/dovics/lantern/internal/store"
+	"github.com/dovics/lantern/internal/tailnet"
 	"github.com/dovics/lantern/internal/upnp"
 	"github.com/dovics/lantern/internal/web"
 )
@@ -72,16 +73,48 @@ func run() error {
 	}
 
 	disableActive := os.Getenv("LANTERN_DEGRADED") == "1"
+
+	// Tailscale tailnet discovery: optional enhancement through the local
+	// tailscaled LocalAPI Unix socket (no network, no binary in the image).
+	// "auto" uses the socket when it exists; missing/unreadable socket just
+	// marks capabilities.tailscale unavailable with a reason.
+	var tsOpts struct {
+		client   monitor.TailnetStatuser
+		disabled bool
+		reason   string
+	}
+	if cfg.TailscaleMode == "off" {
+		tsOpts.disabled = true
+		tsOpts.reason = "Tailscale 已通过 LANTERN_TAILSCALE=off 禁用"
+		logger.Info("Tailscale integration disabled by configuration")
+	} else {
+		tsClient := tailnet.NewClient(cfg.TailscaleSocket)
+		if _, statErr := os.Stat(cfg.TailscaleSocket); statErr != nil {
+			// Keep the client anyway: syncTailnet records the precise reason
+			// (missing socket / permission / not running) in capabilities.
+			logger.Info("Tailscale socket not available; tailnet discovery skipped",
+				"socket", cfg.TailscaleSocket, "err", statErr)
+		} else {
+			logger.Info("Tailscale integration enabled",
+				"socket", cfg.TailscaleSocket, "refresh", cfg.TailscaleRefresh)
+		}
+		tsOpts.client = tsClient
+	}
+
 	mon, err := monitor.New(monitor.Options{
-		Store:         st,
-		Center:        center,
-		Logger:        logger,
-		Iface:         iface,
-		ProbeInterval: cfg.ProbeInterval,
-		ProbeTimeout:  cfg.ProbeTimeout,
-		TCPProbePorts: cfg.TCPProbePorts,
-		ScanWindow:    cfg.ScanWindow,
-		DisableActive: disableActive,
+		Store:                 st,
+		Center:                center,
+		Logger:                logger,
+		Iface:                 iface,
+		ProbeInterval:         cfg.ProbeInterval,
+		ProbeTimeout:          cfg.ProbeTimeout,
+		TCPProbePorts:         cfg.TCPProbePorts,
+		ScanWindow:            cfg.ScanWindow,
+		DisableActive:         disableActive,
+		Tailnet:               tsOpts.client,
+		TailnetRefresh:        cfg.TailscaleRefresh,
+		TailnetDisabled:       tsOpts.disabled,
+		TailnetDisabledReason: tsOpts.reason,
 	})
 	if err != nil {
 		return err

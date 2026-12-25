@@ -42,13 +42,24 @@ type Options struct {
 	// after the startup scan finishes, so late replies to the first discovery
 	// round after a restart do not raise false "new device" alerts. Default 15s.
 	BaselineHold time.Duration
+	// Tailnet, when non-nil, enables Tailscale tailnet node discovery by
+	// reading tailscaled's LocalAPI status. Nil disables tailnet sync (tests).
+	Tailnet TailnetStatuser
+	// TailnetRefresh is the tailnet status sync period (default 60s). A zero
+	// value uses the default; only Start's tailnetLoop uses it.
+	TailnetRefresh time.Duration
+	// TailnetDisabled, when true, disables tailnet sync and reports the
+	// capability as unavailable with TailnetDisabledReason even if Tailnet is
+	// set (LANTERN_TAILSCALE=off).
+	TailnetDisabled       bool
+	TailnetDisabledReason string
 }
 
 // ScanState describes the current/last discovery scan.
 type ScanState struct {
 	Running        bool       `json:"running"`
 	ScanID         int64      `json:"scan_id"`
-	Phase          string     `json:"phase,omitempty"` // arp|mdns|ssdp|done
+	Phase          string     `json:"phase,omitempty"` // neighbor|arp|mdns|ssdp|tailscale|done
 	Trigger        string     `json:"trigger"`         // startup|manual
 	StartedAt      *time.Time `json:"started_at,omitempty"`
 	FinishedAt     *time.Time `json:"finished_at,omitempty"`
@@ -131,6 +142,14 @@ type Service struct {
 	statusMu   sync.RWMutex
 	statusProv StatusProvider
 
+	// tailnet discovery state (Tailscale LocalAPI).
+	tailnet             TailnetStatuser
+	tailnetRefresh      time.Duration
+	tailnetSyncMu       sync.Mutex
+	tailnetBaselineDone bool
+	tailnetMu           sync.RWMutex
+	tailnetStatus       TailscaleStatus
+
 	// discoveredAtomic is a short-lived set of IPs seen in the current scan
 	// so passive multicast and neighbor observations new during the baseline
 	// window are recorded consistently.
@@ -166,6 +185,9 @@ func New(opts Options) (*Service, error) {
 	if opts.BaselineHold <= 0 {
 		opts.BaselineHold = 15 * time.Second
 	}
+	if opts.TailnetRefresh <= 0 {
+		opts.TailnetRefresh = defaultTailnetRefresh
+	}
 	s := &Service{
 		opts:     opts,
 		log:      opts.Logger,
@@ -179,6 +201,20 @@ func New(opts Options) (*Service, error) {
 		tracker:  NewTracker(TrackerConfig{OfflineThreshold: 2, Grace: 3 * opts.ProbeInterval}),
 		policy:   NewAlertPolicy(),
 		scanCh:   make(chan struct{}, 1),
+	}
+	s.tailnetRefresh = opts.TailnetRefresh
+	if opts.TailnetDisabled {
+		s.tailnet = nil
+		reason := opts.TailnetDisabledReason
+		if reason == "" {
+			reason = "Tailscale 已禁用"
+		}
+		s.tailnetStatus = TailscaleStatus{
+			Available: false, Reason: reason,
+			RefreshIntervalSec: int64(s.tailnetRefresh / time.Second),
+		}
+	} else {
+		s.tailnet = opts.Tailnet
 	}
 	s.icmp.Timeout = opts.ProbeTimeout
 	s.tcp.Timeout = opts.ProbeTimeout
@@ -229,6 +265,14 @@ func (s *Service) checkCapabilities() Capabilities {
 	caps.TCPProbe = Capability{Available: true}
 	// UPnP capability is owned by the UPnP worker; default to "not yet checked".
 	caps.UPnP = Capability{Available: false, Reason: "upnp 尚未初始化"}
+	// Tailscale is optional: unavailable never degrades the core capabilities.
+	if s.opts.TailnetDisabled {
+		caps.Tailscale = TailscaleCapability{Available: false, Reason: s.opts.TailnetDisabledReason}
+	} else if s.tailnet == nil {
+		caps.Tailscale = TailscaleCapability{Available: false, Reason: "tailscale 未配置"}
+	} else {
+		caps.Tailscale = TailscaleCapability{Available: false, Reason: "tailscale 尚未同步"}
+	}
 	caps.RawSocket = caps.ARP.Available || caps.ICMP.Available
 	reasons := []string{}
 	for _, c := range []struct {
@@ -323,6 +367,17 @@ func (s *Service) ForgetDevice(mac string) {
 	}
 }
 
+// ForgetDeviceKey clears the in-process new-device alert memory for a device
+// identity: a LAN MAC or a tailnet node id. It is called when a device is
+// deleted so a later rejoin can alert again.
+func (s *Service) ForgetDeviceKey(network, key string) {
+	if network == scanner.NetworkTailnet {
+		s.ForgetTailnetNode(key)
+		return
+	}
+	s.ForgetDevice(key)
+}
+
 // --- lifecycle ---
 
 // Start runs the capability self-check, binds multicast sockets, launches the
@@ -368,6 +423,23 @@ func (s *Service) Start(ctx context.Context) error {
 		defer s.wg.Done()
 		s.probeLoop(runCtx)
 	}()
+
+	// Tailscale tailnet sync (local LocalAPI only, no packets). Runs right
+	// away while the startup baseline is still active so the first sync
+	// never alerts, then periodically.
+	if s.tailnet != nil {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.tailnetLoop(runCtx)
+		}()
+	} else {
+		reason := s.opts.TailnetDisabledReason
+		if reason == "" {
+			reason = "tailscale 未配置"
+		}
+		s.setTailnetFailure(reason, "")
+	}
 
 	// Startup scan: enters the alert baseline first so nothing found during
 	// it raises a new_device notification.
@@ -635,6 +707,16 @@ func (s *Service) runScan(ctx context.Context, trigger string) (scanResult, erro
 		}
 	}
 
+	// Phase 5: Tailscale tailnet node sync (local LocalAPI only; no ARP/ICMP
+	// probing and no scanning of 100.64.0.0/10). Runs as a scan phase so a
+	// manual scan refreshes tailnet peers immediately.
+	if s.tailnet != nil {
+		s.setScanPhase("tailscale")
+		if terr := s.syncTailnet(ctx); terr != nil {
+			s.log.Debug("tailscale sync during scan failed", "err", terr)
+		}
+	}
+
 	// Resolve multicast-only IPs to MACs via the neighbor table (an SSDP
 	// response does not update the ARP table by itself; a single ICMP/ARP
 	// packet will). Best-effort and bounded.
@@ -745,6 +827,9 @@ func (s *Service) ipKnownWithMAC(ctx context.Context, ip string) bool {
 		return false
 	}
 	for _, d := range devices {
+		if d.IsTailnet() {
+			continue
+		}
 		if d.IP == ip && d.MAC != "" {
 			return true
 		}
@@ -778,6 +863,9 @@ func (s *Service) ingestIPServiceSighting(ctx context.Context, ip, hostname, ven
 	}
 	var match *scanner.Device
 	for i := range devices {
+		if devices[i].IsTailnet() {
+			continue
+		}
 		if devices[i].IP == ip {
 			match = &devices[i]
 			break

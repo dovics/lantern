@@ -175,15 +175,16 @@ func (s *Store) DeleteOwnedMappingByKey(ctx context.Context, protocol string, ex
 	return requireAffected(res, "owned mapping")
 }
 
-// FindDeviceIDByIP returns the id of the most recently seen device currently
-// using ip. It returns nil (and no error) when no device matches.
+// FindDeviceIDByIP returns the id of the most recently seen LAN device currently
+// using ip. Tailnet devices are excluded (port mappings target LAN hosts). It
+// returns nil (and no error) when no device matches.
 func (s *Store) FindDeviceIDByIP(ctx context.Context, ip string) (*int64, error) {
 	if ip == "" {
 		return nil, nil
 	}
 	var id int64
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id FROM devices WHERE ip = ? ORDER BY last_seen DESC, id ASC LIMIT 1`, ip).Scan(&id)
+		`SELECT id FROM devices WHERE ip = ? AND network = 'lan' ORDER BY last_seen DESC, id ASC LIMIT 1`, ip).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
