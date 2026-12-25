@@ -118,7 +118,7 @@ export function formatLease(seconds: number | undefined | null): string {
 /** Remaining lease: uses lease_remaining when the backend provides it. */
 export function formatLeaseRemaining(
   leaseDuration: number | undefined,
-  leaseRemaining: number | undefined,
+  leaseRemaining: number | null | undefined,
   updatedAt: number | undefined,
 ): string {
   if (leaseRemaining != null && Number.isFinite(leaseRemaining)) {

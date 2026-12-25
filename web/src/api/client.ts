@@ -238,13 +238,13 @@ export async function deletePortMapping(id: number, force = false): Promise<void
   await request(`/api/port-mappings/${encodeURIComponent(String(id))}${qs}`, { method: 'DELETE' })
 }
 
-/** Re-discover + reconcile mappings on the router. */
-export async function syncPortMappings(): Promise<void> {
-  await request('/api/port-mappings/sync', { method: 'POST' })
+/** Re-discover + reconcile mappings on the router. Returns the fresh list. */
+export async function syncPortMappings(): Promise<PortMappingsResponse> {
+  return request<PortMappingsResponse>('/api/port-mappings/sync', { method: 'POST' })
 }
 
-export async function renewPortMapping(id: number): Promise<void> {
-  await request(`/api/port-mappings/${encodeURIComponent(String(id))}/renew`, { method: 'POST' })
+export async function renewPortMapping(id: number): Promise<PortMapping> {
+  return request<PortMapping>(`/api/port-mappings/${encodeURIComponent(String(id))}/renew`, { method: 'POST' })
 }
 
 export type { NotificationItem }

@@ -11,6 +11,7 @@ import type {
   PublicIpEventPayload,
   ScanEventPayload,
   ScanStatus,
+  UpnpEventPayload,
 } from './api/types'
 import { ApiError, downloadDevicesExport, triggerScan, updateDevice, wakeOnLan } from './api/client'
 import { DeviceListView } from './components/DeviceListView'
@@ -261,6 +262,20 @@ function AppInner({
         void queryClient.invalidateQueries({ queryKey: queryKeys.notifications })
         return
       }
+      if (ev.type === 'upnp') {
+        // Backend broadcasts on mapping create/update/overwrite/delete/rebuild.
+        // The backend also writes a `upnp` notification for user-visible events;
+        // here we only refresh caches and toast for automatic rebuilds (which
+        // may happen while the user is not on the UPnP page).
+        const p = (ev.payload ?? {}) as UpnpEventPayload
+        void queryClient.invalidateQueries({ queryKey: queryKeys.portMappings })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.system })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.health })
+        if (p.action === 'rebuilt' && (p.count ?? 0) > 0 && readBoolSetting(settings, 'notify.upnp')) {
+          toast.push(`UPnP 已自动重建 ${p.count} 条端口映射`, 'success')
+        }
+        return
+      }
       if (ev.type === 'hello') {
         // After a (re)connect, re-sync everything the stream may have missed.
         void queryClient.invalidateQueries({ queryKey: queryKeys.devices })
@@ -268,6 +283,7 @@ function AppInner({
         void queryClient.invalidateQueries({ queryKey: queryKeys.system })
         void queryClient.invalidateQueries({ queryKey: queryKeys.notifications })
         void queryClient.invalidateQueries({ queryKey: queryKeys.health })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.portMappings })
       }
     },
     [queryClient, settings, toast],

@@ -54,23 +54,36 @@ export interface DevicesResponse {
 }
 
 export interface PortMapping {
+  /**
+   * Mapping id: >0 = LANtern ledger id (owned); <0 = deterministic synthesized
+   * id for a non-owned router entry (decodes to protocol + external_port).
+   * Pass it straight to DELETE /api/port-mappings/{id}.
+   */
   id: number
   device_id?: number | null
+  /** Display name: owned = ledger name without the "lantern: " prefix; non-owned = raw router description. */
   name: string
+  /** Full router description, e.g. "lantern: nas-web" for owned mappings. */
+  description?: string
   protocol: 'TCP' | 'UDP'
   external_port: number
   internal_port: number
   internal_ip: string
   enabled: boolean
+  /** 0 = permanent; max 604800 (7 days). */
   lease_duration: number
+  /** "lantern" (owned by LANtern) | "upnp" (discovered on router, not owned). */
   source: string
   created_at: number
   updated_at: number
-  /** false for mappings created outside LANtern (Tailscale / ZeroTier / other apps). */
+  /** Whether LANtern owns this mapping (the authoritative flag for UI). */
   owned?: boolean
-  /** optional router-side remaining seconds when the backend knows it. */
-  lease_remaining?: number
-  [key: string]: unknown
+  /** Seconds left for leased owned mappings. */
+  lease_remaining?: number | null
+  /** "router" = currently on the router; "ledger" = owned ledger row missing from the router. */
+  owner?: string
+  /** Whether the mapping is currently present on the router. */
+  present?: boolean
 }
 
 export interface RouterStatus {
@@ -78,16 +91,21 @@ export interface RouterStatus {
   capacity?: number
   used?: number
   control_url?: string
-  last_sync_at?: string
+  /** IGD friendlyName, e.g. "Huawei IGD". */
+  name?: string
+  udn?: string
+  /** Unix seconds (the backend returns a number; string accepted for compatibility). */
+  last_sync_at?: number | string
   last_error?: string
+  /** True when the mapping table is full / writes fail: read-only + keep-alive only. */
+  degraded?: boolean
+  degraded_reason?: string
 }
 
 export interface PortMappingsResponse {
   mappings: PortMapping[]
   count: number
   router?: RouterStatus
-  /** present on degraded/placeholder backends that only know the DB table */
-  degraded?: boolean
 }
 
 export interface PortMappingCreateInput {
@@ -153,13 +171,25 @@ export interface NetworkStatus {
 
 export interface UpnpSystemStatus {
   available?: boolean
+  reason?: string
   control_url?: string
   capacity_estimate?: number
   used?: number
-  last_sync_at?: string
+  /** Unix seconds (or RFC3339 string from older builds). */
+  last_sync_at?: number | string
   last_error?: string
   public_ip?: string
   public_ip_since?: number
+  public_ip_checked_at?: number
+  public_ip_ok?: boolean
+  public_ip_error?: string
+  owned_count?: number
+  degraded?: boolean
+  degraded_reason?: string
+  reconcile_interval_sec?: number
+  public_ip_interval_sec?: number
+  last_rebuild_count?: number
+  last_rebuild_at?: number
 }
 
 export interface HealthResponse {
@@ -237,7 +267,7 @@ export interface WolResult {
 }
 
 export interface LanternEvent {
-  type: 'notification' | 'device' | 'scan' | 'public_ip' | 'heartbeat' | 'hello' | string
+  type: 'notification' | 'device' | 'scan' | 'public_ip' | 'upnp' | 'heartbeat' | 'hello' | string
   payload?: unknown
   at: number
 }
@@ -267,6 +297,22 @@ export interface PublicIpEventPayload {
   ip?: string
   prev_ip?: string
   changed_at?: number
+}
+
+/** Payload of the SSE `upnp` event (created/updated/overwritten/deleted/rebuilt). */
+export interface UpnpEventPayload {
+  action?: 'created' | 'updated' | 'overwritten' | 'deleted' | 'rebuilt' | string
+  /** Present for created/updated/overwritten. */
+  mapping?: PortMapping
+  /** Present for deleted. */
+  protocol?: string
+  external_port?: number
+  owned?: boolean
+  force?: boolean
+  /** Present for rebuilt. */
+  count?: number
+  mappings?: PortMapping[]
+  reason?: string
 }
 
 /** SSE notification event payload: either a notification or a read marker. */

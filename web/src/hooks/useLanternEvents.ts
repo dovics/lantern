@@ -64,6 +64,12 @@ export function useLanternEvents({ onEvent, onStatus }: UseLanternEventsOptions 
           void queryClient.invalidateQueries({ queryKey: queryKeys.system })
           void queryClient.invalidateQueries({ queryKey: queryKeys.health })
           break
+        case 'upnp':
+          // Backend broadcasts on create/update/overwrite/delete/rebuild.
+          void queryClient.invalidateQueries({ queryKey: queryKeys.portMappings })
+          void queryClient.invalidateQueries({ queryKey: queryKeys.system })
+          void queryClient.invalidateQueries({ queryKey: queryKeys.health })
+          break
         default:
           break
       }
@@ -75,7 +81,7 @@ export function useLanternEvents({ onEvent, onStatus }: UseLanternEventsOptions 
       onStatusRef.current?.(everOpened ? 'connecting' : 'connecting')
       source = new EventSource('/api/events')
 
-      const named = ['notification', 'device', 'scan', 'public_ip', 'heartbeat', 'hello'] as const
+      const named = ['notification', 'device', 'scan', 'public_ip', 'upnp', 'heartbeat', 'hello'] as const
       for (const name of named) {
         source.addEventListener(name, handle as EventListener)
       }

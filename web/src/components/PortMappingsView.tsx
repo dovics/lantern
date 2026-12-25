@@ -49,31 +49,56 @@ interface PortMappingsViewProps {
 
 type ConflictState = { kind: 'conflict'; existing?: PortMapping; message: string } | null
 
+/** Backend validation limit: lease_duration max 604800 s (7 days); 0 = permanent. */
+const MAX_LEASE_SECONDS = 604800
+
 const LEASE_PRESETS: { value: string; label: string }[] = [
   { value: '0', label: '永久' },
   { value: '60', label: '60 秒（1 分钟）' },
   { value: '120', label: '120 秒（2 分钟）' },
   { value: '600', label: '600 秒（10 分钟）' },
   { value: '7200', label: '7200 秒（2 小时）' },
+  { value: '86400', label: '86400 秒（1 天）' },
   { value: 'custom', label: '自定义…' },
 ]
 
+function apiErrorCode(err: unknown): string | undefined {
+  if (!(err instanceof ApiError)) return undefined
+  const body = err.body as { code?: unknown } | undefined
+  return body && typeof body.code === 'string' ? body.code : undefined
+}
+
+function apiErrorDetail(err: ApiError): string {
+  const body = err.body as { detail?: unknown } | undefined
+  return body && typeof body.detail === 'string' && body.detail ? `${err.message}（${body.detail}）` : err.message
+}
+
+/**
+ * Whether a mapping is NOT owned by LANtern. The backend's `owned` flag is
+ * authoritative; `source` ("lantern" | "upnp") is a fallback for older payloads.
+ */
 function isExternal(m: PortMapping): boolean {
-  return m.owned === false || m.source === 'external'
+  if (typeof m.owned === 'boolean') return !m.owned
+  return !(m.source === 'lantern' || m.source === 'manual')
 }
 
-function isConflictError(err: unknown): boolean {
+/** 409 with code=table_full (or table-full wording from older backends). */
+function isTableFullError(err: unknown): boolean {
   if (!(err instanceof ApiError) || err.status !== 409) return false
-  const msg = err.message.toLowerCase()
-  // 409 may mean "port already mapped" or "table full". Table-full messages
-  // mention 满 / full / capacity / limit.
-  return !msg.includes('满') && !msg.includes('full') && !msg.includes('capacity') && !msg.includes('limit')
-}
-
-function isCapacityError(err: unknown): boolean {
-  if (!(err instanceof ApiError) || err.status !== 409) return false
+  const code = apiErrorCode(err)
+  if (code === 'table_full') return true
+  if (code) return false
   const msg = err.message.toLowerCase()
   return msg.includes('满') || msg.includes('full') || msg.includes('capacity') || msg.includes('limit')
+}
+
+/** 409 with code=conflict: port already mapped by a non-owned entry, can overwrite. */
+function isConflictError(err: unknown): boolean {
+  if (!(err instanceof ApiError) || err.status !== 409) return false
+  const code = apiErrorCode(err)
+  if (code === 'conflict') return true
+  if (code) return false
+  return !isTableFullError(err)
 }
 
 function existingFromError(err: ApiError): PortMapping | undefined {
@@ -104,7 +129,9 @@ export function PortMappingsView({
         used: systemUpnp.used,
         control_url: systemUpnp.control_url,
         last_sync_at: systemUpnp.last_sync_at,
-        last_error: systemUpnp.last_error,
+        last_error: systemUpnp.last_error || (systemUpnp.available === false ? systemUpnp.reason : undefined),
+        degraded: systemUpnp.degraded,
+        degraded_reason: systemUpnp.degraded_reason,
       }
     : upnpCapability
       ? { available: upnpCapability.available, last_error: upnpCapability.available ? undefined : upnpCapability.reason }
@@ -116,6 +143,14 @@ export function PortMappingsView({
   const upnpReason =
     router?.last_error ||
     (router?.available === false ? router?.last_error || (upnpCapability?.available === false ? upnpCapability.reason : '路由器 UPnP 不可达') : upnpCapability?.reason)
+  // Router-level read-only degraded mode (table full / write failures).
+  const routerDegraded = router?.degraded === true
+  const degradedReason = router?.degraded_reason || ''
+  // --- degraded / unsupported states ---
+  const notFound = isError && error instanceof ApiError && error.status === 404
+  const serverError = isError && (!(error instanceof ApiError) || error.status >= 500 || error.status === 0)
+  // Writes are blocked when UPnP is unavailable or the table is in read-only degraded mode.
+  const canWrite = upnpAvailable && !routerDegraded && !demo && !notFound
   const capacity = router?.capacity && router.capacity > 0 ? router.capacity : 64
   const used = router?.used ?? mappings.length
 
@@ -152,13 +187,22 @@ export function PortMappingsView({
     return Number(leaseChoice) || 0
   }, [leaseChoice, customLease])
 
+  // Client-side guard mirroring the backend validation (max 7 days).
+  const leaseTooLong = leaseSeconds > MAX_LEASE_SECONDS
+  const leaseError = leaseTooLong
+    ? `租约最长 ${MAX_LEASE_SECONDS} 秒（7 天）；0 表示永久`
+    : leaseChoice === 'custom' && customLease !== '' && Number(customLease) === 0
+      ? '自定义租约必须大于 0；需要永久请选择「永久」'
+      : null
+
   const canSubmit =
     internalIP.trim() !== '' &&
     Number(externalPort) > 0 &&
     Number(externalPort) <= 65535 &&
     Number(internalPort) > 0 &&
     Number(internalPort) <= 65535 &&
-    !demo
+    !leaseError &&
+    canWrite
 
   const create = useMutation({
     mutationFn: (input: PortMappingCreateInput) => createPortMapping(input),
@@ -178,16 +222,31 @@ export function PortMappingsView({
         setConflict({ kind: 'conflict', existing: existingFromError(apiErr), message: apiErr.message })
         return
       }
-      if (isCapacityError(err)) {
-        setFormError('映射表已满：路由器端口映射条目已达上限，请先删除不用的映射后再试。')
+      if (isTableFullError(err)) {
+        // Prefer the backend's own wording (e.g. "映射表已满（64 条），请先删除已有映射").
+        setFormError(
+          err instanceof Error && err.message
+            ? `映射表已满：${err.message}`
+            : '映射表已满：路由器端口映射条目已达上限，请先删除不用的映射后再试。',
+        )
+        void queryClient.invalidateQueries({ queryKey: queryKeys.portMappings })
         return
       }
       if (err instanceof ApiError && err.status === 502) {
-        setFormError(`路由器错误：${err.message}`)
+        setFormError(`路由器错误：${apiErrorDetail(err)}`)
+        return
+      }
+      if (err instanceof ApiError && err.status === 503) {
+        setFormError('UPnP 服务已禁用或未就绪（503）：无法下发端口映射。请检查后端 UPnP 模块是否启动，或是否设置了 LANTERN_UPNP_DISABLED=1。')
+        return
+      }
+      if (err instanceof ApiError && err.status === 400) {
+        // Backend validation message (e.g. lease_duration too large, invalid IPv4).
+        setFormError(`参数校验失败：${err.message}`)
         return
       }
       if (err instanceof ApiError && err.status === 404) {
-        setFormError('当前后端不支持 UPnP 下发（接口不可用），无法创建映射。')
+        setFormError('当前后端不支持 UPnP 下发（接口不可用，404），无法创建映射。')
         return
       }
       // Unknown / network errors
@@ -198,9 +257,12 @@ export function PortMappingsView({
 
   const sync = useMutation({
     mutationFn: syncPortMappings,
-    onSuccess: () => {
-      onToast('已请求与路由器重新对账', 'success')
+    onSuccess: (fresh) => {
+      onToast('已与路由器重新对账并刷新列表', 'success')
+      if (fresh) queryClient.setQueryData(queryKeys.portMappings, fresh)
       void queryClient.invalidateQueries({ queryKey: queryKeys.portMappings })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.system })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.health })
     },
     onError: (err: unknown) => {
       // Endpoint may not exist yet / router unavailable: fall back to GET refresh.
@@ -208,6 +270,8 @@ export function PortMappingsView({
       if (status === 404 || status === 405) {
         void refetch()
         onToast('同步接口暂不可用，已刷新列表', 'info')
+      } else if (status === 503) {
+        onToast('UPnP 服务已禁用或未就绪（503），无法同步', 'warn')
       } else {
         onToast(`同步失败：${err instanceof Error ? err.message : '未知错误'}`, 'warn')
       }
@@ -220,8 +284,18 @@ export function PortMappingsView({
       onToast('映射已删除', 'success')
       void queryClient.invalidateQueries({ queryKey: queryKeys.portMappings })
       void queryClient.invalidateQueries({ queryKey: queryKeys.system })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.health })
     },
-    onError: (err: unknown) => onToast(`删除失败：${err instanceof Error ? err.message : '未知错误'}`, 'warn'),
+    onError: (err: unknown) => {
+      const code = apiErrorCode(err)
+      if (code === 'not_owned' || (err instanceof ApiError && err.status === 409)) {
+        onToast(`删除被拒绝：${err instanceof Error ? err.message : '该映射不是 LANtern 创建的'}`, 'warn')
+      } else if (err instanceof ApiError && err.status === 503) {
+        onToast('UPnP 服务已禁用或未就绪（503），无法删除映射', 'warn')
+      } else {
+        onToast(`删除失败：${err instanceof Error ? err.message : '未知错误'}`, 'warn')
+      }
+    },
   })
 
   const renew = useMutation({
@@ -229,11 +303,16 @@ export function PortMappingsView({
     onSuccess: () => {
       onToast('映射已续期', 'success')
       void queryClient.invalidateQueries({ queryKey: queryKeys.portMappings })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.system })
     },
     onError: (err: unknown) => {
       const status = err instanceof ApiError ? err.status : 0
       if (status === 404 || status === 405) {
         onToast('续期接口暂不可用', 'info')
+      } else if (status === 503) {
+        onToast('UPnP 服务已禁用或未就绪（503），无法续期', 'warn')
+      } else if (isTableFullError(err)) {
+        onToast(`续期失败：${err instanceof Error ? err.message : '映射表已满'}`, 'warn')
       } else {
         onToast(`续期失败：${err instanceof Error ? err.message : '未知错误'}`, 'warn')
       }
@@ -284,10 +363,6 @@ export function PortMappingsView({
 
   const lastSyncDate = parseServerTime(router?.last_sync_at)
 
-  // --- degraded / unsupported states ---
-  const notFound = isError && error instanceof ApiError && error.status === 404
-  const serverError = isError && (!(error instanceof ApiError) || error.status >= 500 || error.status === 0)
-
   return (
     <div className="glass flex h-full flex-col overflow-hidden rounded-2xl">
       {/* Header */}
@@ -301,7 +376,9 @@ export function PortMappingsView({
                 ? '后端尚未提供 UPnP 接口（只读降级）'
                 : !upnpAvailable
                   ? `UPnP 不可用${upnpReason ? `（${upnpReason}）` : ''}：只读展示已缓存的映射记录`
-                  : '通过 UPnP IGD 读写路由器端口映射；自有映射可增删，外部映射需确认后强制删除'}
+                  : routerDegraded
+                    ? '映射表已满或写入失败：当前只读展示，仍对自有映射保活（不会淘汰任何条目）'
+                    : '通过 UPnP IGD 读写路由器端口映射；自有映射可增删，外部映射需确认后强制删除'}
           </div>
         </div>
         <div className="flex-1" />
@@ -328,10 +405,14 @@ export function PortMappingsView({
         <button
           type="button"
           onClick={() => setFormOpen((v) => !v)}
-          disabled={demo || notFound || !upnpAvailable}
+          disabled={!canWrite}
           className="flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-cyan-400 to-blue-500 px-3.5 py-2 text-[12px] font-semibold text-slate-950 hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
           title={
-            demo || notFound || !upnpAvailable ? 'UPnP 接口不可用，无法创建映射' : '新建端口映射'
+            demo || notFound || !upnpAvailable
+              ? 'UPnP 接口不可用，无法创建映射'
+              : routerDegraded
+                ? '映射表已满 / 写入失败，当前为只读降级状态，无法创建映射'
+                : '新建端口映射'
           }
         >
           <Plus size={14} />
@@ -347,11 +428,32 @@ export function PortMappingsView({
         lastSyncDate={lastSyncDate}
         upnpAvailable={upnpAvailable}
         upnpReason={upnpReason}
+        routerDegraded={routerDegraded}
+        degradedReason={degradedReason}
         notFound={notFound}
         serverError={serverError}
         demo={demo}
         errorMessage={error instanceof Error ? error.message : undefined}
       />
+
+      {/* Router-level read-only degraded notice (table full / write failures) */}
+      {!demo && !notFound && !serverError && routerDegraded && (
+        <div
+          className="mx-5 mt-3 flex items-start gap-2.5 rounded-xl border border-amber-300/30 bg-amber-400/10 px-3.5 py-2.5 text-[11.5px] leading-relaxed text-amber-100"
+          role="status"
+        >
+          <AlertTriangle size={15} className="mt-0.5 shrink-0 text-amber-300" />
+          <div>
+            <div className="font-medium">映射表只读降级（表满 / 写入失败）</div>
+            <div className="text-amber-200/80">
+              {degradedReason || '路由器端口映射表已满或写入被拒绝；LANtern 不会淘汰任何现有条目，仅对自有映射保活。请先删除不用的映射后重试。'}
+              <span className="mt-0.5 block text-amber-200/70">
+                已用 {used} / {capacity} 条；创建、覆盖与续期暂不可用，删除映射以释放空间后会自动恢复。
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Degraded notice */}
       {(notFound || serverError) && (
@@ -444,13 +546,17 @@ export function PortMappingsView({
             </select>
           </Field>
           {leaseChoice === 'custom' && (
-            <Field label="自定义租约（秒）" className="md:col-span-2">
+            <Field label="自定义租约（秒，最大 604800）" className="md:col-span-2">
               <input
                 value={customLease}
                 onChange={(e) => setCustomLease(e.target.value.replace(/\D/g, '').slice(0, 7))}
                 inputMode="numeric"
                 placeholder="3600"
-                className="w-full rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-2 font-mono text-[12.5px] text-slate-200 outline-none placeholder:text-slate-600 focus:border-cyan-300/40"
+                aria-invalid={Boolean(leaseError)}
+                className={[
+                  'w-full rounded-xl border bg-white/[0.04] px-2.5 py-2 font-mono text-[12.5px] text-slate-200 outline-none placeholder:text-slate-600',
+                  leaseError ? 'border-rose-400/50 focus:border-rose-300/60' : 'border-white/10 focus:border-cyan-300/40',
+                ].join(' ')}
               />
             </Field>
           )}
@@ -490,6 +596,12 @@ export function PortMappingsView({
               {create.isPending ? '提交中…' : '创建映射'}
             </button>
           </div>
+
+          {leaseError && (
+            <div className="col-span-2 text-[11px] text-rose-300 md:col-span-12" role="alert">
+              {leaseError}
+            </div>
+          )}
 
           {formError && (
             <div
@@ -604,14 +716,28 @@ export function PortMappingsView({
                       {m.internal_ip}:{m.internal_port}
                     </td>
                     <td className="px-3 py-3 text-slate-300">
-                      <div className="truncate">{m.name || '—'}</div>
-                      {device && <div className="truncate text-[10.5px] text-slate-500">{deviceTitle(device)}</div>}
+                      <div className="truncate" title={m.description || m.name || undefined}>
+                        {m.name || m.description || '—'}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-2 truncate text-[10.5px] text-slate-500">
+                        {device && <span className="truncate">{deviceTitle(device)}</span>}
+                        {m.present === false && (
+                          <span
+                            className="rounded bg-amber-400/12 px-1.5 py-px text-[9.5px] text-amber-200"
+                            title="自有台账中存在，但路由器上当前缺失（等待自动重建 / 表满时无法重建）"
+                          >
+                            路由器上缺失
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-3 py-3 text-[11.5px] text-slate-400">
                       <div>{formatLease(m.lease_duration)}</div>
-                      <div className="text-[10.5px] text-slate-600">
-                        {formatLeaseRemaining(m.lease_duration, m.lease_remaining, m.updated_at)}
-                      </div>
+                      {(m.lease_remaining != null || (m.lease_duration > 0 && m.updated_at > 0)) && (
+                        <div className="text-[10.5px] text-slate-600">
+                          {formatLeaseRemaining(m.lease_duration, m.lease_remaining, m.updated_at)}
+                        </div>
+                      )}
                     </td>
                     <td className="px-3 py-3">
                       {external ? (
@@ -626,7 +752,10 @@ export function PortMappingsView({
                           <CheckCircle2 size={10} /> 自有
                         </span>
                       )}
-                      <div className="mt-1 text-[10px] text-slate-600">来源 {m.source || '—'}</div>
+                      <div className="mt-1 font-mono text-[10px] text-slate-600" title={`id ${m.id}${m.description ? ` · 描述 ${m.description}` : ''}`}>
+                        来源 {m.source || '—'}
+                        {typeof m.owned === 'boolean' && m.source && m.owned !== (m.source === 'lantern') ? ` · ${m.owned ? 'owned' : 'external'}` : ''}
+                      </div>
                     </td>
                     <td className="px-5 py-3">
                       <div className="flex items-center justify-end gap-1">
@@ -634,9 +763,15 @@ export function PortMappingsView({
                           <button
                             type="button"
                             onClick={() => renew.mutate(m.id)}
-                            disabled={busy || demo}
-                            className="rounded-lg p-1.5 text-slate-500 transition-colors hover:bg-cyan-400/12 hover:text-cyan-200 disabled:opacity-40"
-                            title="续期（重置租约）"
+                            disabled={busy || demo || routerDegraded || m.present === false}
+                            className="rounded-lg p-1.5 text-slate-500 transition-colors hover:bg-cyan-400/12 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-40"
+                            title={
+                              routerDegraded
+                                ? '映射表已满 / 写入失败，无法续期'
+                                : m.present === false
+                                  ? '路由器上不存在该映射，无法续期'
+                                  : '续期（重置租约）'
+                            }
                             aria-label="续期"
                           >
                             <RotateCw size={14} className={renew.isPending ? 'animate-spin' : ''} />
@@ -652,7 +787,9 @@ export function PortMappingsView({
                               ? 'UPnP 不可用，无法删除'
                               : external
                                 ? '强制删除外部映射（需二次确认）'
-                                : '删除映射'
+                                : m.present === false
+                                  ? '路由器上已缺失，删除可清理台账记录'
+                                  : '删除映射'
                           }
                           aria-label={external ? '强制删除外部映射' : '删除映射'}
                         >
@@ -689,6 +826,8 @@ function RouterStrip({
   lastSyncDate,
   upnpAvailable,
   upnpReason,
+  routerDegraded,
+  degradedReason,
   notFound,
   serverError,
   demo,
@@ -700,6 +839,8 @@ function RouterStrip({
   lastSyncDate: Date | null
   upnpAvailable: boolean
   upnpReason?: string
+  routerDegraded: boolean
+  degradedReason: string
   notFound: boolean
   serverError: boolean
   demo: boolean
@@ -729,9 +870,16 @@ function RouterStrip({
     <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 border-b border-white/8 bg-white/[0.015] px-5 py-2.5 text-[11.5px]">
       <span className="flex items-center gap-1.5 text-slate-300">
         <Router size={13} className={upnpAvailable ? 'text-cyan-300' : 'text-amber-300'} />
+        {router?.name ? <span className="font-medium text-slate-200">{router.name}</span> : null}
         路由器：
         {upnpAvailable ? (
-          <span className="text-emerald-300">UPnP 可用</span>
+          routerDegraded ? (
+            <span className="text-amber-300" title={degradedReason}>
+              只读降级{degradedReason ? `（${degradedReason}）` : ''}
+            </span>
+          ) : (
+            <span className="text-emerald-300">UPnP 可用</span>
+          )
         ) : (
           <span className="text-amber-300" title={upnpReason}>
             不可用{upnpReason ? `（${upnpReason}）` : ''}
@@ -748,12 +896,23 @@ function RouterStrip({
         已用 <span className="font-mono text-slate-200">{used}</span> / {capacity}
         <span className="relative h-1.5 w-20 overflow-hidden rounded-full bg-white/10">
           <span
-            className={`absolute inset-y-0 left-0 rounded-full ${pct >= 90 ? 'bg-rose-400' : pct >= 70 ? 'bg-amber-400' : 'bg-cyan-400'}`}
+            className={`absolute inset-y-0 left-0 rounded-full ${routerDegraded || pct >= 90 ? 'bg-rose-400' : pct >= 70 ? 'bg-amber-400' : 'bg-cyan-400'}`}
             style={{ width: `${pct}%` }}
           />
         </span>
+        {routerDegraded && (
+          <span
+            className="inline-flex items-center gap-1 rounded-full border border-amber-300/35 bg-amber-400/12 px-2 py-0.5 text-[10px] text-amber-200"
+            title={degradedReason || '映射表已满 / 写入失败：只读展示 + 自有映射保活'}
+          >
+            <AlertTriangle size={10} /> 表满只读降级
+          </span>
+        )}
       </span>
-      <span className="flex items-center gap-1.5 text-slate-500">
+      <span
+        className="flex items-center gap-1.5 text-slate-500"
+        title={lastSyncDate ? lastSyncDate.toLocaleString('zh-CN', { hour12: false }) : undefined}
+      >
         <Clock size={12} />
         {lastSyncDate ? `最近同步 ${relativeFromDate(lastSyncDate)}` : '尚未同步'}
       </span>
