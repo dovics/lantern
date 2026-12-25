@@ -265,8 +265,8 @@ func TestMigration0006UpgradesV5DBWithData(t *testing.T) {
 	if err := st2.DB().QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 6 {
-		t.Fatalf("schema version = %d, want 6", version)
+	if version != 7 {
+		t.Fatalf("schema version = %d, want 7", version)
 	}
 	gotGW, err := st2.GetDevice(ctx, gw.ID)
 	if err != nil {

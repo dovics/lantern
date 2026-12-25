@@ -48,6 +48,10 @@ type Options struct {
 	// TailnetRefresh is the tailnet status sync period (default 60s). A zero
 	// value uses the default; only Start's tailnetLoop uses it.
 	TailnetRefresh time.Duration
+	// Security, when non-nil, receives passive observations (neighbor table
+	// entries and IP↔MAC pairs from ARP/multicast/probe paths) for Phase 3
+	// ARP security detection. It never sends packets.
+	Security SecurityObserver
 	// TailnetDisabled, when true, disables tailnet sync and reports the
 	// capability as unavailable with TailnetDisabledReason even if Tailnet is
 	// set (LANTERN_TAILSCALE=off).
@@ -100,6 +104,13 @@ type NetworkStatus struct {
 // UPnP worker can implement this and register it with SetStatusProvider.
 type StatusProvider interface {
 	PublicIP(ctx context.Context) (ip string, since int64, ok bool)
+}
+
+// SecurityObserver receives passive IP↔MAC observations for ARP security
+// detection (satisfied by *security.Service).
+type SecurityObserver interface {
+	ObserveNeighbors(entries []scanner.NeighborEntry)
+	ObserveIPMAC(ip, mac, source string)
 }
 
 // Monitor schedules discovery and probes and emits online/offline transitions.
@@ -635,6 +646,7 @@ func (s *Service) runScan(ctx context.Context, trigger string) (scanResult, erro
 	if nerr != nil {
 		s.log.Warn("neighbor table read failed", "err", nerr)
 	}
+	s.observeSecurityNeighbors(entries)
 	// Use the gateway hint from the interface info even when the neighbor
 	// table is empty.
 	if s.opts.Iface.Gateway != "" {
@@ -675,6 +687,7 @@ func (s *Service) runScan(ctx context.Context, trigger string) (scanResult, erro
 			}
 		} else {
 			for _, obs := range obsList {
+				s.observeSecurityIPMAC(obs.IP, obs.MAC, "arp")
 				if rerr := s.ingestObservation(ctx, obs, &res, seenMAC); rerr != nil {
 					s.log.Warn("ingest arp observation", "err", rerr)
 				} else {
@@ -797,6 +810,7 @@ func (s *Service) resolveIPsToMACs(ctx context.Context, seenIP, seenMAC map[stri
 	// populated it).
 	entries, err := s.neighbor.Read(s.opts.Iface.Name)
 	if err == nil {
+		s.observeSecurityNeighbors(entries)
 		for _, e := range entries {
 			if !e.Valid() || e.State == "INCOMPLETE" || e.State == "FAILED" {
 				continue
@@ -857,6 +871,7 @@ func (s *Service) resolveIPsToMACs(ctx context.Context, seenIP, seenMAC map[stri
 	// Re-read the neighbor table after probing.
 	entries, err = s.neighbor.Read(s.opts.Iface.Name)
 	if err == nil {
+		s.observeSecurityNeighbors(entries)
 		for _, e := range entries {
 			if !e.Valid() || e.State == "INCOMPLETE" || e.State == "FAILED" {
 				continue
@@ -1002,6 +1017,7 @@ func (s *Service) ingest(ctx context.Context, obs scanner.Observation, res *scan
 	}
 	obs.Source = defaultSource(obs.Source)
 	isGateway := obs.IsGateway || obs.IP == s.opts.Iface.Gateway
+	s.observeSecurityIPMAC(obs.IP, mac, obs.Source)
 
 	s.ingestMu.Lock()
 	defer s.ingestMu.Unlock()
@@ -1161,7 +1177,11 @@ func (s *Service) ingest(ctx context.Context, obs scanner.Observation, res *scan
 	if created || ipChanged || onlineFlipped || !exists {
 		updated, gerr := s.opts.Store.GetDevice(ctx, dev.ID)
 		if gerr == nil {
-			s.broadcastDeviceEvent(updated, "")
+			reason := ""
+			if !created && !onlineFlipped && ipChanged {
+				reason = "ip_change"
+			}
+			s.broadcastDeviceEvent(updated, reason)
 		}
 	}
 	return nil
@@ -1179,6 +1199,18 @@ func (s *Service) emitNewDeviceAlert(ctx context.Context, dev scanner.Device) {
 		return
 	}
 	s.log.Info("new device alert sent", "mac", dev.MAC, "ip", dev.IP)
+}
+
+func (s *Service) observeSecurityNeighbors(entries []scanner.NeighborEntry) {
+	if s.opts.Security != nil && len(entries) > 0 {
+		s.opts.Security.ObserveNeighbors(entries)
+	}
+}
+
+func (s *Service) observeSecurityIPMAC(ip, mac, source string) {
+	if s.opts.Security != nil && ip != "" && mac != "" {
+		s.opts.Security.ObserveIPMAC(ip, mac, source)
+	}
 }
 
 func (s *Service) broadcastDeviceEvent(dev scanner.Device, reason string) {

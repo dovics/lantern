@@ -1148,6 +1148,7 @@ func (s *Service) reconcileLocked(ctx context.Context, reason string) (int, erro
 	// state is handled in setRouterOK once used < capacity on a later pass.
 	s.mu.Lock()
 	s.used = len(entries)
+	wasDegraded := s.degraded
 	if tableFull || writeFailed {
 		s.degraded = true
 		if tableFull {
@@ -1156,7 +1157,12 @@ func (s *Service) reconcileLocked(ctx context.Context, reason string) (int, erro
 			s.degradedReason = "写入路由器失败；降级为只读展示 + 自有映射保活"
 		}
 	}
+	degradedNow := s.degraded
+	degradedReason := s.degradedReason
 	s.mu.Unlock()
+	if !wasDegraded && degradedNow {
+		s.broadcast("degraded", map[string]any{"used": len(entries), "capacity": s.opts.Capacity, "reason": degradedReason})
+	}
 
 	if len(failedRebuilds) > 0 {
 		s.notifyCooldown(ctx, "table-full", NotifyCooldown, "upnp",
@@ -1647,10 +1653,15 @@ func (s *Service) readbackConfirm(ctx context.Context, rm RouterMapping) (bool, 
 // markTableFull enters the read-only degraded mode and warns the user.
 func (s *Service) markTableFull(ctx context.Context, used, _ int) {
 	s.mu.Lock()
+	wasDegraded := s.degraded
 	s.degraded = true
 	s.used = used
 	s.degradedReason = fmt.Sprintf("映射表已满（%d/%d）；已降级为只读展示 + 自有映射保活，不会自动淘汰任何条目", used, s.opts.Capacity)
+	reason := s.degradedReason
 	s.mu.Unlock()
+	if !wasDegraded {
+		s.broadcast("degraded", map[string]any{"used": used, "capacity": s.opts.Capacity, "reason": reason})
+	}
 	s.notifyCooldown(ctx, "table-full", NotifyCooldown, "upnp",
 		"端口映射表已满",
 		fmt.Sprintf("路由器映射表已满（%d/%d），无法新增映射；已降级为只读展示 + 自有映射保活，不会淘汰现有条目（Tailscale / ZeroTier 等不受影响）。", used, s.opts.Capacity), nil)

@@ -67,6 +67,14 @@ services:
       # IPv6 exposure snapshots:
       LANTERN_IPV6_INTERVAL: "600s"
       LANTERN_IPV6_RETENTION: "720h"
+      # --- Phase 3 security / webhooks (defaults are fine) ---
+      # Per-delivery HTTP timeout / async queue capacity / retry backoff:
+      LANTERN_WEBHOOK_TIMEOUT: "5s"
+      LANTERN_WEBHOOK_QUEUE: "256"
+      # LANTERN_WEBHOOK_RETRY: "10s,60s,300s"   # "0" disables retries
+      # Optional external echo/probe URL for the exposure self-check (default
+      # empty: the self-check makes no outbound request):
+      # LANTERN_EXPOSURE_PROBE_URL: "http://192.168.1.18:8080/echo"
       # Force degraded mode (neighbor table + multicast + TCP fallback only):
       # LANTERN_DEGRADED: "1"
       # Optional demo helpers for local evaluation:

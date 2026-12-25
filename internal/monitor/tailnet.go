@@ -321,7 +321,11 @@ func (s *Service) syncTailnetNode(ctx context.Context, n tailnet.Node, baseline 
 	// Broadcast create / IP change so the UI refreshes.
 	if created || ipChanged {
 		if updated, gerr := s.opts.Store.GetDevice(ctx, existing.ID); gerr == nil {
-			s.broadcastDeviceEvent(updated, "")
+			reason := ""
+			if ipChanged && !created {
+				reason = "ip_change"
+			}
+			s.broadcastDeviceEvent(updated, reason)
 		}
 	}
 	return nil
