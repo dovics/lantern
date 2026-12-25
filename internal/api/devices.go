@@ -344,8 +344,8 @@ type exportDevice struct {
 // handleExportDevices exports all devices as CSV (?format=csv, default) or
 // JSON (?format=json). CSV columns: mac,ip,hostname,name,note,vendor,type,
 // online,is_gateway,services,first_seen,last_seen,online_since,disconnects,
-// uptime_seconds,current_uptime_seconds,type_source,network,tailnet_id,
-// tailnet_dns_name,os,exit_node,tags.
+// uptime_seconds,current_uptime_seconds,type_source,type_reason,model,open_ports,
+// network,tailnet_id,tailnet_dns_name,os,exit_node,tags.
 func (s *Server) handleExportDevices(w http.ResponseWriter, r *http.Request) {
 	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
 	if format == "" {
@@ -382,10 +382,15 @@ func (s *Server) handleExportDevices(w http.ResponseWriter, r *http.Request) {
 			"mac", "ip", "hostname", "name", "note", "vendor", "type", "online", "is_gateway",
 			"services", "first_seen", "last_seen", "online_since", "disconnects",
 			"uptime_seconds", "current_uptime_seconds", "type_source",
+			"type_reason", "model", "open_ports",
 			"network", "tailnet_id", "tailnet_dns_name", "os", "exit_node", "tags",
 		})
 		for _, d := range devices {
 			svcs, _ := json.Marshal(d.Services)
+			ports, _ := json.Marshal(d.OpenPorts)
+			if len(d.OpenPorts) == 0 {
+				ports = []byte("[]")
+			}
 			tags, _ := json.Marshal(nonNilStrings(d.Tags))
 			_ = cw.Write([]string{
 				d.MAC, d.IP, d.Hostname, d.Name, d.Note, d.Vendor, string(d.Type),
@@ -393,7 +398,8 @@ func (s *Server) handleExportDevices(w http.ResponseWriter, r *http.Request) {
 				string(svcs), strconv.FormatInt(d.FirstSeen, 10), strconv.FormatInt(d.LastSeen, 10),
 				strconv.FormatInt(d.OnlineSince, 10), strconv.Itoa(d.Disconnects),
 				strconv.FormatInt(d.UptimeSeconds, 10), strconv.FormatInt(d.CurrentUptimeSeconds, 10),
-				d.TypeSource, d.Network, d.TailnetID, d.TailnetDNSName, d.OS,
+				d.TypeSource, d.TypeReason, d.Model, string(ports),
+				d.Network, d.TailnetID, d.TailnetDNSName, d.OS,
 				strconv.FormatBool(d.ExitNode), string(tags),
 			})
 		}

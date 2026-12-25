@@ -59,7 +59,7 @@ type Options struct {
 type ScanState struct {
 	Running        bool       `json:"running"`
 	ScanID         int64      `json:"scan_id"`
-	Phase          string     `json:"phase,omitempty"` // neighbor|arp|mdns|ssdp|tailscale|done
+	Phase          string     `json:"phase,omitempty"` // neighbor|arp|mdns|ssdp|tailscale|classify|done
 	Trigger        string     `json:"trigger"`         // startup|manual
 	StartedAt      *time.Time `json:"started_at,omitempty"`
 	FinishedAt     *time.Time `json:"finished_at,omitempty"`
@@ -121,6 +121,8 @@ type Service struct {
 	mdns     *scanner.MDNS
 	ssdp     *scanner.SSDP
 	wol      *scanner.WOLSender
+	fp       *scanner.Fingerprinter
+	rdns     *scanner.ReverseDNSResolver
 
 	capsMu sync.RWMutex
 	caps   Capabilities
@@ -198,6 +200,7 @@ func New(opts Options) (*Service, error) {
 		mdns:     scanner.NewMDNS(opts.Iface),
 		ssdp:     scanner.NewSSDP(opts.Iface),
 		wol:      scanner.NewWOLSender(opts.Iface),
+		fp:       scanner.NewFingerprinter(),
 		tracker:  NewTracker(TrackerConfig{OfflineThreshold: 2, Grace: 3 * opts.ProbeInterval}),
 		policy:   NewAlertPolicy(),
 		scanCh:   make(chan struct{}, 1),
@@ -222,6 +225,11 @@ func New(opts Options) (*Service, error) {
 	if opts.DisableActive {
 		s.multi = &scanner.MultiProber{TCP: s.tcp}
 	}
+	servers := []string{}
+	if opts.Iface.Gateway != "" {
+		servers = append(servers, opts.Iface.Gateway)
+	}
+	s.rdns = &scanner.ReverseDNSResolver{Servers: servers, Timeout: 500 * time.Millisecond, UseSystem: true}
 	logf := func(format string, args ...any) { s.log.Debug("mdns: "+format, args...) }
 	s.mdns.Logf = logf
 	s.ssdp.Logf = logf
@@ -403,7 +411,10 @@ func (s *Service) Start(ctx context.Context) error {
 		go func() {
 			defer s.wg.Done()
 			s.mdns.Listen(runCtx, func(sit scanner.MDNSSighting) {
-				s.onMulticastSighting(runCtx, sit.IP, sit.Hostname, sit.Vendor, sit.Services, sit.Source)
+				s.onMulticastSighting(runCtx, scanner.Observation{
+					IP: sit.IP, Hostname: sit.Hostname, HostnameHint: sit.HostnameHint,
+					Vendor: sit.Vendor, Model: sit.Model, Services: sit.Services, Source: sit.Source,
+				})
 			})
 		}()
 	}
@@ -412,7 +423,10 @@ func (s *Service) Start(ctx context.Context) error {
 		go func() {
 			defer s.wg.Done()
 			s.ssdp.Listen(runCtx, func(sit scanner.SSDPSighting) {
-				s.onMulticastSighting(runCtx, sit.IP, sit.Hostname, sit.Vendor, sit.Services, sit.Source)
+				s.onMulticastSighting(runCtx, scanner.Observation{
+					IP: sit.IP, Hostname: sit.Hostname, Vendor: sit.Vendor, Model: sit.Model,
+					Services: sit.Services, Source: sit.Source,
+				})
 			})
 		}()
 	}
@@ -673,18 +687,45 @@ func (s *Service) runScan(ctx context.Context, trigger string) (scanResult, erro
 		}
 	}
 
-	// Phase 3: active mDNS query window.
+	// Phase 3: active mDNS query window (including reverse PTR queries for
+	// the IPs discovered so far).
+	reverseIPs := ipList(seenIP)
 	if s.Capabilities().MDNS.Available {
 		s.setScanPhase("mdns")
-		qctx, cancel := context.WithTimeout(ctx, s.opts.ScanWindow)
-		sights, qerr := s.mdns.Query(qctx, s.opts.ScanWindow)
+		qctx, cancel := context.WithTimeout(ctx, s.opts.ScanWindow+2*time.Second)
+		sights, qerr := s.mdns.QueryWithReverse(qctx, s.opts.ScanWindow, reverseIPs)
 		cancel()
 		if qerr != nil {
 			s.log.Debug("mDNS query failed", "err", qerr)
 		}
+		if sights == nil && qerr == nil {
+			sights = []scanner.MDNSSighting{}
+		}
 		for _, sit := range sights {
-			if rerr := s.ingestIPServiceSighting(ctx, sit.IP, sit.Hostname, "", sit.Services, sit.Source, &res, seenMAC); rerr != nil {
+			obs := scanner.Observation{
+				IP: sit.IP, Hostname: sit.Hostname, HostnameHint: sit.HostnameHint,
+				Vendor: sit.Vendor, Model: sit.Model, Services: sit.Services, Source: sit.Source,
+			}
+			if rerr := s.ingestIPServiceSighting(ctx, obs, &res, seenMAC); rerr != nil {
 				s.log.Warn("ingest mdns sighting", "err", rerr)
+			}
+			seenIP[sit.IP] = true
+		}
+	}
+	// Phase 3b: unicast QU mDNS fallback directly to known device IPs. This
+	// recovers answers the shared multicast socket may miss (multiple mDNS
+	// listeners, devices that only answer direct QU queries).
+	if len(reverseIPs) > 0 {
+		uctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		usights := s.mdns.UnicastQuery(uctx, reverseIPs, 1500*time.Millisecond)
+		cancel()
+		for _, sit := range usights {
+			obs := scanner.Observation{
+				IP: sit.IP, Hostname: sit.Hostname, HostnameHint: sit.HostnameHint,
+				Vendor: sit.Vendor, Model: sit.Model, Services: sit.Services, Source: sit.Source,
+			}
+			if rerr := s.ingestIPServiceSighting(ctx, obs, &res, seenMAC); rerr != nil {
+				s.log.Warn("ingest mdns unicast sighting", "err", rerr)
 			}
 			seenIP[sit.IP] = true
 		}
@@ -693,14 +734,18 @@ func (s *Service) runScan(ctx context.Context, trigger string) (scanResult, erro
 	// Phase 4: active SSDP M-SEARCH window.
 	if s.Capabilities().SSDP.Available {
 		s.setScanPhase("ssdp")
-		qctx, cancel := context.WithTimeout(ctx, s.opts.ScanWindow)
+		qctx, cancel := context.WithTimeout(ctx, s.opts.ScanWindow+2*time.Second)
 		sights, qerr := s.ssdp.Query(qctx, s.opts.ScanWindow)
 		cancel()
 		if qerr != nil {
 			s.log.Debug("SSDP query failed", "err", qerr)
 		}
 		for _, sit := range sights {
-			if rerr := s.ingestIPServiceSighting(ctx, sit.IP, sit.Hostname, sit.Vendor, sit.Services, sit.Source, &res, seenMAC); rerr != nil {
+			obs := scanner.Observation{
+				IP: sit.IP, Hostname: sit.Hostname, Vendor: sit.Vendor, Model: sit.Model,
+				Services: sit.Services, Source: sit.Source,
+			}
+			if rerr := s.ingestIPServiceSighting(ctx, obs, &res, seenMAC); rerr != nil {
 				s.log.Warn("ingest ssdp sighting", "err", rerr)
 			}
 			seenIP[sit.IP] = true
@@ -709,7 +754,8 @@ func (s *Service) runScan(ctx context.Context, trigger string) (scanResult, erro
 
 	// Phase 5: Tailscale tailnet node sync (local LocalAPI only; no ARP/ICMP
 	// probing and no scanning of 100.64.0.0/10). Runs as a scan phase so a
-	// manual scan refreshes tailnet peers immediately.
+	// manual scan refreshes tailnet peers immediately. Phase order overall:
+	// neighbor -> arp -> mdns -> ssdp -> tailscale -> classify -> done.
 	if s.tailnet != nil {
 		s.setScanPhase("tailscale")
 		if terr := s.syncTailnet(ctx); terr != nil {
@@ -721,6 +767,12 @@ func (s *Service) runScan(ctx context.Context, trigger string) (scanResult, erro
 	// response does not update the ARP table by itself; a single ICMP/ARP
 	// packet will). Best-effort and bounded.
 	s.resolveIPsToMACs(ctx, seenIP, seenMAC, &res)
+
+	// Phase 6: identity enrichment (rename hints, fingerprinting, re-classify).
+	// LAN devices only: tailnet devices are skipped inside enrichDevices.
+	// Only runs during discovery scans (startup / manual), never per probe round.
+	s.setScanPhase("classify")
+	s.enrichDevices(ctx)
 
 	if recordings == 0 {
 		s.log.Info("scan finished with no observations", "trigger", trigger, "duration_ms", res.Duration.Milliseconds())
@@ -849,7 +901,8 @@ func (s *Service) ingestObservation(ctx context.Context, obs scanner.Observation
 // ingestIPServiceSighting applies an IP-only sighting (mDNS/SSDP): if a device
 // with that IP exists, it enriches it; otherwise the sighting is kept in a
 // small pending map until the neighbor table reveals the MAC.
-func (s *Service) ingestIPServiceSighting(ctx context.Context, ip, hostname, vendor string, services []string, source string, res *scanResult, seenMAC map[string]bool) error {
+func (s *Service) ingestIPServiceSighting(ctx context.Context, obs scanner.Observation, res *scanResult, seenMAC map[string]bool) error {
+	ip := obs.IP
 	if ip == "" {
 		return nil
 	}
@@ -874,13 +927,11 @@ func (s *Service) ingestIPServiceSighting(ctx context.Context, ip, hostname, ven
 	if match == nil {
 		// Remember IP-only info so when the MAC is learned (neighbor/ARP)
 		// the services are attached. Stored in-memory only; it is a hint.
-		s.rememberPending(ip, hostname, vendor, services)
+		s.rememberPending(obs)
 		return nil
 	}
-	obs := scanner.Observation{
-		MAC: match.MAC, IP: ip, Hostname: hostname, Vendor: vendor, Services: services,
-		Source: source, Confirmed: true,
-	}
+	obs.MAC = match.MAC
+	obs.Confirmed = true
 	if match.IsGateway || ip == s.opts.Iface.Gateway {
 		obs.IsGateway = true
 	}
@@ -889,27 +940,35 @@ func (s *Service) ingestIPServiceSighting(ctx context.Context, ip, hostname, ven
 
 type pendingHint struct {
 	hostname string
+	hint     string
 	vendor   string
+	model    string
 	services []string
 	at       time.Time
 }
 
-func (s *Service) rememberPending(ip, hostname, vendor string, services []string) {
+func (s *Service) rememberPending(obs scanner.Observation) {
 	s.pendingMu.Lock()
 	defer s.pendingMu.Unlock()
 	if s.pending == nil {
 		s.pending = map[string]pendingHint{}
 	}
-	h := s.pending[ip]
-	if hostname != "" {
-		h.hostname = hostname
+	h := s.pending[obs.IP]
+	if obs.Hostname != "" {
+		h.hostname = obs.Hostname
 	}
-	if vendor != "" {
-		h.vendor = vendor
+	if obs.HostnameHint != "" {
+		h.hint = obs.HostnameHint
 	}
-	h.services = scanner.MergeServices(h.services, services)
+	if obs.Vendor != "" {
+		h.vendor = obs.Vendor
+	}
+	if obs.Model != "" {
+		h.model = obs.Model
+	}
+	h.services = scanner.MergeServices(h.services, obs.Services)
 	h.at = time.Now()
-	s.pending[ip] = h
+	s.pending[obs.IP] = h
 }
 
 func (s *Service) takePending(ip string) (pendingHint, bool) {
@@ -963,8 +1022,14 @@ func (s *Service) ingest(ctx context.Context, obs scanner.Observation, res *scan
 		if obs.Hostname == "" {
 			obs.Hostname = hint.hostname
 		}
+		if obs.HostnameHint == "" {
+			obs.HostnameHint = hint.hint
+		}
 		if obs.Vendor == "" {
 			obs.Vendor = hint.vendor
+		}
+		if obs.Model == "" {
+			obs.Model = hint.model
 		}
 		obs.Services = scanner.MergeServices(obs.Services, hint.services)
 	}
@@ -977,17 +1042,32 @@ func (s *Service) ingest(ctx context.Context, obs scanner.Observation, res *scan
 		vendor = existing.Vendor
 	}
 
+	var cls scanner.Classification
 	devType := obs.Type
 	if devType == "" || devType == scanner.TypeUnknown {
 		hostname := obs.Hostname
 		if hostname == "" && exists {
 			hostname = existing.Hostname
 		}
+		hintName := obs.HostnameHint
 		services := obs.Services
+		model := obs.Model
+		var openPorts []int
 		if exists {
 			services = scanner.MergeServices(existing.Services, services)
+			if model == "" {
+				model = existing.Model
+			}
+			openPorts = existing.OpenPorts
 		}
-		devType = scanner.InferType(isGateway, hostname, vendor, services)
+		cls = scanner.Classify(scanner.ClassifyInput{
+			MAC: mac, Gateway: isGateway, Hostname: hostname, HostnameHint: hintName,
+			Vendor: vendor, Model: model, Services: services, OpenPorts: openPorts,
+		})
+		devType = cls.Type
+	} else if obs.Type == scanner.TypeUnknown {
+		// Source explicitly said unknown: keep the explanation (e.g. random MAC).
+		cls = scanner.Classify(scanner.ClassifyInput{MAC: mac, Gateway: isGateway})
 	}
 
 	// Create or enrich the device.
@@ -998,6 +1078,7 @@ func (s *Service) ingest(ctx context.Context, obs scanner.Observation, res *scan
 		dev, created, err = s.opts.Store.InsertDeviceIfMissing(ctx, scanner.Device{
 			MAC: mac, IP: obs.IP, Hostname: obs.Hostname, Vendor: vendor, Type: devType,
 			Online: false, IsGateway: isGateway, Services: obs.Services,
+			Model: obs.Model, TypeReason: cls.Reason, TypeConfidence: cls.Confidence,
 			FirstSeen: now, LastSeen: now,
 		})
 		if err != nil {
@@ -1038,7 +1119,8 @@ func (s *Service) ingest(ctx context.Context, obs scanner.Observation, res *scan
 	isGW := isGateway
 	if err := s.opts.Store.UpdateDeviceIdentity(ctx, dev.ID, store.DeviceIdentity{
 		IP: obs.IP, Hostname: obs.Hostname, Vendor: vendor, Type: devType,
-		Services: obs.Services, IsGateway: &isGW, SeenAt: now,
+		Services: obs.Services, IsGateway: &isGW, Model: obs.Model,
+		TypeReason: cls.Reason, TypeConfidence: cls.Confidence, SeenAt: now,
 	}); err != nil {
 		return err
 	}
@@ -1117,16 +1199,19 @@ func (s *Service) broadcast(eventType string, payload any) {
 // onMulticastSighting handles a passive mDNS/SSDP sighting: it confirms the
 // device is alive (creating it if a MAC can be resolved from the neighbor
 // table) and enriches hostname/vendor/services.
-func (s *Service) onMulticastSighting(ctx context.Context, ip, hostname, vendor string, services []string, source string) {
+func (s *Service) onMulticastSighting(ctx context.Context, sight scanner.Observation) {
+	ip, hostname, vendor, model := sight.IP, sight.Hostname, sight.Vendor, sight.Model
+	hintName, services, source := sight.HostnameHint, sight.Services, sight.Source
 	if ip == "" || ip == s.opts.Iface.IP {
 		return
 	}
+	sight.IP = ip
 	// It is a live sighting: feed the probe-loop online evidence through the
 	// normal ingest path if a device exists for this IP, else remember a hint
 	// and try a single ARP/ICMP probe to learn its MAC (cheap, one packet,
 	// only for IPs we don't know yet).
 	st := &scanResult{}
-	if err := s.ingestIPServiceSighting(ctx, ip, hostname, vendor, services, source, st, nil); err == nil && st.Found > 0 {
+	if err := s.ingestIPServiceSighting(ctx, sight, st, nil); err == nil && st.Found > 0 {
 		return
 	}
 	// Known IP without device is a candidate for MAC resolution via the
@@ -1136,8 +1221,9 @@ func (s *Service) onMulticastSighting(ctx context.Context, ip, hostname, vendor 
 		for _, e := range entries {
 			if e.IP == ip && e.Valid() && e.State != "INCOMPLETE" && e.State != "FAILED" {
 				obs := scanner.Observation{
-					MAC: e.MAC, IP: ip, Hostname: hostname, Vendor: vendor, Services: services,
-					Source: source, Confirmed: true, IsGateway: ip == s.opts.Iface.Gateway,
+					MAC: e.MAC, IP: ip, Hostname: hostname, HostnameHint: hintName, Vendor: vendor,
+					Model: model, Services: services, Source: source, Confirmed: true,
+					IsGateway: ip == s.opts.Iface.Gateway,
 				}
 				if ierr := s.ingest(ctx, obs, st, nil); ierr == nil {
 					return
@@ -1145,7 +1231,7 @@ func (s *Service) onMulticastSighting(ctx context.Context, ip, hostname, vendor 
 			}
 		}
 	}
-	s.rememberPending(ip, hostname, vendor, services)
+	s.rememberPending(sight)
 }
 
 func normalizeMAC(raw string) string {

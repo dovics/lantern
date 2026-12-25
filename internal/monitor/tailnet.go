@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/dovics/lantern/internal/scanner"
@@ -232,6 +233,8 @@ func (s *Service) syncTailnetNode(ctx context.Context, n tailnet.Node, baseline 
 			TailnetDNSName: n.DNSName,
 			OS:             n.OS,
 			Type:           scanner.InferTailnetType(n.OS, n.HostName),
+			TypeReason:     tailnetTypeReason(n.OS, n.HostName),
+			TypeConfidence: tailnetTypeConfidence(n.OS),
 			Online:         false,
 			ExitNode:       n.ExitNode,
 			Tags:           n.Tags,
@@ -276,6 +279,8 @@ func (s *Service) syncTailnetNode(ctx context.Context, n tailnet.Node, baseline 
 		IP:             ip,
 		Hostname:       n.HostName,
 		Type:           scanner.InferTailnetType(n.OS, n.HostName),
+		TypeReason:     tailnetTypeReason(n.OS, n.HostName),
+		TypeConfidence: tailnetTypeConfidence(n.OS),
 		Services:       []string{"tailscale"},
 		TailnetDNSName: n.DNSName,
 		OS:             n.OS,
@@ -341,4 +346,25 @@ func (s *Service) ForgetTailnetNode(tailnetID string) {
 		return
 	}
 	s.policy.Forget("tailscale:" + tailnetID)
+}
+
+// tailnetTypeReason explains how a tailnet node's type was inferred. Tailnet
+// peers are not fingerprinted (they are outside the LAN), so the Tailscale
+// reported OS and hostname are the only evidence.
+func tailnetTypeReason(osName, hostname string) string {
+	osName = strings.TrimSpace(osName)
+	if osName != "" {
+		return "Tailscale 节点 OS=" + osName
+	}
+	if strings.TrimSpace(hostname) != "" {
+		return "Tailscale 节点（按主机名推断）"
+	}
+	return "Tailscale 节点（默认按电脑处理）"
+}
+
+func tailnetTypeConfidence(osName string) float64 {
+	if strings.TrimSpace(osName) != "" {
+		return 0.9
+	}
+	return 0.6
 }

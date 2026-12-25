@@ -32,26 +32,33 @@ var MDNSServiceTypes = []string{
 	"_raop._tcp.local",
 	"_ipp._tcp.local",
 	"_printer._tcp.local",
+	"_pdl-datastream._tcp.local",
 	"_smb._tcp.local",
 	"_googlecast._tcp.local",
 	"_ssh._tcp.local",
 	"_sftp-ssh._tcp.local",
 	"_homekit._tcp.local",
+	"_hap._tcp.local",
 	"_spotify-connect._tcp.local",
 	"_androidtvremote2._tcp.local",
 	"_rdlink._tcp.local",
 	"_afpovertcp._tcp.local",
 	"_device-info._tcp.local",
+	"_touch-able._tcp.local",
+	"_appletv-v2._tcp.local",
+	"_sleep-proxy._udp.local",
 }
 
 // MDNSSighting is one device-level finding derived from mDNS traffic.
 type MDNSSighting struct {
-	IP       string     `json:"ip"`
-	Hostname string     `json:"hostname,omitempty"`
-	Vendor   string     `json:"vendor,omitempty"`
-	Services []string   `json:"services,omitempty"`
-	Type     DeviceType `json:"type,omitempty"`
-	Source   string     `json:"source"` // "mdns-passive" | "mdns-query"
+	IP           string     `json:"ip"`
+	Hostname     string     `json:"hostname,omitempty"`
+	HostnameHint string     `json:"hostname_hint,omitempty"`
+	Vendor       string     `json:"vendor,omitempty"`
+	Model        string     `json:"model,omitempty"`
+	Services     []string   `json:"services,omitempty"`
+	Type         DeviceType `json:"type,omitempty"`
+	Source       string     `json:"source"` // "mdns-passive" | "mdns-query"
 }
 
 // MDNS implements passive mDNS listening and active DNS-SD queries on the LAN
@@ -73,6 +80,10 @@ type MDNS struct {
 	instance     map[string]srvCache // lower-case instance name -> SRV
 	hostIPv4     map[string]string   // lower-case host name -> IPv4
 	hostServices map[string][]string // lower-case host name -> service labels
+	hostModel    map[string]string   // lower-case host name -> model from TXT/service
+	hostVendor   map[string]string   // lower-case host name -> vendor from TXT (e.g. "Apple")
+	instModel    map[string]string   // lower-case instance name -> model from TXT (before SRV)
+	instVendor   map[string]string   // lower-case instance name -> vendor from TXT
 }
 
 type srvCache struct {
@@ -87,6 +98,10 @@ func NewMDNS(info InterfaceInfo) *MDNS {
 		instance:     map[string]srvCache{},
 		hostIPv4:     map[string]string{},
 		hostServices: map[string][]string{},
+		hostModel:    map[string]string{},
+		hostVendor:   map[string]string{},
+		instModel:    map[string]string{},
+		instVendor:   map[string]string{},
 	}
 }
 
@@ -221,6 +236,9 @@ func isServiceHostName(name string) bool {
 func (m *MDNS) ingest(msg *MDNSMessage, srcIP, source string) []MDNSSighting {
 	type agg struct {
 		hostname string
+		hint     string
+		model    string
+		vendor   string
 		services []string
 	}
 	byIP := map[string]*agg{}
@@ -265,16 +283,40 @@ func (m *MDNS) ingest(msg *MDNSMessage, srcIP, source string) []MDNSSighting {
 				continue
 			}
 			m.instance[rec.Name] = srvCache{Target: rec.SRV.Target, Port: rec.SRV.Port}
+			if mdl := m.instModel[rec.Name]; mdl != "" && m.hostModel[rec.SRV.Target] == "" {
+				m.hostModel[rec.SRV.Target] = mdl
+			}
+			if vnd := m.instVendor[rec.Name]; vnd != "" && m.hostVendor[rec.SRV.Target] == "" {
+				m.hostVendor[rec.SRV.Target] = vnd
+			}
 			svcLabel := ServiceLabel(ServiceTypeFromInstance(rec.Name))
 			if svcLabel != "" {
 				m.hostServices[rec.SRV.Target] = MergeServices(m.hostServices[rec.SRV.Target], []string{svcLabel})
 				if ip := m.hostIPv4[rec.SRV.Target]; ip != "" {
 					addSvc(ip, svcLabel)
 					setHost(ip, rec.SRV.Target)
+					if mdl := m.hostModel[rec.SRV.Target]; mdl != "" {
+						a := get(ip)
+						if a.model == "" {
+							a.model = mdl
+						}
+					}
 				}
 			}
 		case RecordPTR:
 			if rec.PTR == "" || rec.Name == "_services._dns-sd._udp.local" {
+				continue
+			}
+			// Reverse PTR: x.x.x.x.in-addr.arpa -> hostname hint. Kept as a
+			// hint so it never fights an SRV-target hostname for the primary
+			// display name.
+			if ip := ipFromReverseName(rec.Name); ip != "" {
+				host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rec.PTR)), ".")
+				if host != "" {
+					if a := get(ip); a.hint == "" {
+						a.hint = strings.TrimSuffix(host, ".local")
+					}
+				}
 				continue
 			}
 			svcLabel := ServiceLabel(rec.Name)
@@ -283,6 +325,12 @@ func (m *MDNS) ingest(msg *MDNSMessage, srcIP, source string) []MDNSSighting {
 				if ip := m.hostIPv4[c.Target]; ip != "" {
 					addSvc(ip, svcLabel)
 					setHost(ip, c.Target)
+					if mdl := m.hostModel[c.Target]; mdl != "" {
+						a := get(ip)
+						if a.model == "" {
+							a.model = mdl
+						}
+					}
 				}
 			}
 		case RecordA:
@@ -293,16 +341,66 @@ func (m *MDNS) ingest(msg *MDNSMessage, srcIP, source string) []MDNSSighting {
 			for _, s := range m.hostServices[rec.Name] {
 				addSvc(rec.A, s)
 			}
+			if mdl := m.hostModel[rec.Name]; mdl != "" {
+				a := get(rec.A)
+				if a.model == "" {
+					a.model = mdl
+				}
+			}
+			if vnd := m.hostVendor[rec.Name]; vnd != "" {
+				a := get(rec.A)
+				if a.vendor == "" {
+					a.vendor = vnd
+				}
+			}
 			if rec.A == srcIP {
 				setHost(rec.A, rec.Name)
 			}
 		case RecordTXT:
 			svcLabel := ServiceLabel(ServiceTypeFromInstance(rec.Name))
+			model, vendor := txtModelVendor(rec.Name, rec.TXT)
+			if rec.Name != "" {
+				if model != "" && m.instModel[rec.Name] == "" {
+					m.instModel[rec.Name] = model
+				}
+				if vendor != "" && m.instVendor[rec.Name] == "" {
+					m.instVendor[rec.Name] = vendor
+				}
+			}
+			// A responder's TXT record describes itself: credit the source IP
+			// directly (handles _device-info TXT that has no SRV record).
+			if srcIP != "" && (model != "" || vendor != "") {
+				a := get(srcIP)
+				if a.model == "" && model != "" {
+					a.model = model
+				}
+				if a.vendor == "" && vendor != "" {
+					a.vendor = vendor
+				}
+			}
+			if model != "" && rec.Name != "" {
+				// TXT owner is normally the service instance name; map its SRV
+				// target to the model when known.
+				if c, ok := m.instance[rec.Name]; ok {
+					if m.hostModel[c.Target] == "" {
+						m.hostModel[c.Target] = model
+					}
+					if vendor != "" && m.hostVendor[c.Target] == "" {
+						m.hostVendor[c.Target] = vendor
+					}
+				}
+			}
 			if c, ok := m.instance[rec.Name]; ok && svcLabel != "" {
 				m.hostServices[c.Target] = MergeServices(m.hostServices[c.Target], []string{svcLabel})
 				if ip := m.hostIPv4[c.Target]; ip != "" {
 					addSvc(ip, svcLabel)
 					setHost(ip, c.Target)
+					if model != "" {
+						a := get(ip)
+						if a.model == "" {
+							a.model = model
+						}
+					}
 				}
 			}
 		}
@@ -323,10 +421,10 @@ func (m *MDNS) ingest(msg *MDNSMessage, srcIP, source string) []MDNSSighting {
 
 	out := make([]MDNSSighting, 0, len(byIP))
 	for ip, a := range byIP {
-		if ip == "" || (a.hostname == "" && len(a.services) == 0 && ip != srcIP) {
+		if ip == "" || (a.hostname == "" && a.hint == "" && a.model == "" && a.vendor == "" && len(a.services) == 0 && ip != srcIP) {
 			continue
 		}
-		out = append(out, MDNSSighting{IP: ip, Hostname: a.hostname, Services: a.services, Source: source})
+		out = append(out, MDNSSighting{IP: ip, Hostname: a.hostname, HostnameHint: a.hint, Vendor: a.vendor, Model: a.model, Services: a.services, Source: source})
 	}
 	return out
 }
@@ -355,6 +453,14 @@ func (m *MDNS) hostIPv4ToName(ip string) string {
 // collects sightings from all responses during the window. It returns an error
 // only if the socket is not open.
 func (m *MDNS) Query(ctx context.Context, window time.Duration) ([]MDNSSighting, error) {
+	return m.QueryWithReverse(ctx, window, nil)
+}
+
+// QueryWithReverse is Query plus reverse PTR queries for the given IPv4
+// addresses (device IPs discovered from ARP/neighbor) and a second sweep of
+// the service-type PTR queries one second after the first, which raises the
+// answer rate on devices that drop the first multicast round.
+func (m *MDNS) QueryWithReverse(ctx context.Context, window time.Duration, reverseIPs []string) ([]MDNSSighting, error) {
 	m.mu.Lock()
 	conn, p := m.conn, m.pconn
 	m.mu.Unlock()
@@ -380,6 +486,15 @@ func (m *MDNS) Query(ctx context.Context, window time.Duration) ([]MDNSSighting,
 		if s.Hostname != "" && cur.Hostname == "" {
 			cur.Hostname = s.Hostname
 		}
+		if s.HostnameHint != "" && cur.HostnameHint == "" {
+			cur.HostnameHint = s.HostnameHint
+		}
+		if s.Model != "" && cur.Model == "" {
+			cur.Model = s.Model
+		}
+		if s.Vendor != "" && cur.Vendor == "" {
+			cur.Vendor = s.Vendor
+		}
 		cur.Services = MergeServices(cur.Services, s.Services)
 	}
 
@@ -391,6 +506,18 @@ func (m *MDNS) Query(ctx context.Context, window time.Duration) ([]MDNSSighting,
 			send(pkt)
 		}
 	}
+	sendReverse := func() {
+		for _, ip := range reverseIPs {
+			if rev := ReverseNameForIP(ip); rev != "" {
+				if pkt, err := BuildMDNSQuery(0, []string{rev}, dnsmessage.TypePTR, false); err == nil {
+					send(pkt)
+				}
+			}
+		}
+	}
+	sendReverse()
+	secondSweepDone := false
+	secondSweepAt := time.Now().Add(time.Second)
 
 	followedUp := map[string]bool{}
 	readCtx, cancel := context.WithDeadline(ctx, deadline)
@@ -407,6 +534,15 @@ func (m *MDNS) Query(ctx context.Context, window time.Duration) ([]MDNSSighting,
 		if err != nil {
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() {
+				if !secondSweepDone && time.Now().After(secondSweepAt) {
+					secondSweepDone = true
+					for _, svc := range MDNSServiceTypes {
+						if pkt, err := BuildMDNSQuery(0, []string{svc}, dnsmessage.TypePTR, false); err == nil {
+							send(pkt)
+						}
+					}
+					sendReverse()
+				}
 				if time.Since(lastFollowup) > 400*time.Millisecond {
 					lastFollowup = time.Now()
 					m.sendFollowups(send, coll, followedUp)
@@ -451,7 +587,7 @@ func (m *MDNS) Query(ctx context.Context, window time.Duration) ([]MDNSSighting,
 
 	out := make([]MDNSSighting, 0, len(coll.byIP))
 	for _, s := range coll.byIP {
-		if s.Hostname == "" && len(s.Services) == 0 {
+		if s.Hostname == "" && s.HostnameHint == "" && s.Model == "" && s.Vendor == "" && len(s.Services) == 0 {
 			continue
 		}
 		out = append(out, *s)
@@ -504,4 +640,166 @@ func (m *MDNS) sendFollowups(send func([]byte), coll *queryCollector, followedUp
 			send(pkt)
 		}
 	}
+}
+
+// UnicastQuery sends QU (unicast-response) mDNS queries directly to each IP in
+// ips for the standard service types plus the reverse PTR name of each IP, and
+// collects responses for window (two rounds: immediately and after 1s). It is
+// a fallback for environments where the shared multicast :5353 socket does not
+// receive every reply (e.g. multiple mDNS listeners with SO_REUSEPORT, or
+// devices that only answer direct queries). Responses are ingested into the
+// same resolver caches as Query.
+func (m *MDNS) UnicastQuery(ctx context.Context, ips []string, window time.Duration) []MDNSSighting {
+	if len(ips) == 0 {
+		return nil
+	}
+	if window <= 0 {
+		window = 3 * time.Second
+	}
+	bindIP := "0.0.0.0"
+	if m.Info.IP != "" {
+		bindIP = m.Info.IP
+	}
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(bindIP), Port: 0})
+	if err != nil {
+		conn, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("0.0.0.0"), Port: 0})
+		if err != nil {
+			return nil
+		}
+	}
+	defer conn.Close()
+
+	// Prebuild packets: one per service type (QU), plus reverse PTR per IP.
+	var svcPkts [][]byte
+	for _, svc := range MDNSServiceTypes {
+		if pkt, err := BuildMDNSQueryQU([]string{svc}, dnsmessage.TypePTR); err == nil {
+			svcPkts = append(svcPkts, pkt)
+		}
+	}
+	type target struct {
+		ip   string
+		addr *net.UDPAddr
+		rev  []byte
+	}
+	targets := make([]target, 0, len(ips))
+	for _, ip := range ips {
+		addr, err := net.ResolveUDPAddr("udp4", net.JoinHostPort(ip, "5353"))
+		if err != nil {
+			continue
+		}
+		t := target{ip: ip, addr: addr}
+		if rev := ReverseNameForIP(ip); rev != "" {
+			if pkt, err := BuildMDNSQueryQU([]string{rev}, dnsmessage.TypePTR); err == nil {
+				t.rev = pkt
+			}
+		}
+		targets = append(targets, t)
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	sendRound := func() {
+		for _, t := range targets {
+			for _, pkt := range svcPkts {
+				_, _ = conn.WriteToUDP(pkt, t.addr)
+			}
+			if t.rev != nil {
+				_, _ = conn.WriteToUDP(t.rev, t.addr)
+			}
+		}
+	}
+	sendRound()
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.SetReadDeadline(time.Now())
+		case <-time.After(time.Second):
+			sendRound()
+		}
+	}()
+
+	coll := &queryCollector{byIP: map[string]*MDNSSighting{}, srcSeen: map[string]bool{}}
+	coll.add = func(s MDNSSighting) {
+		cur := coll.byIP[s.IP]
+		if cur == nil {
+			cur = &MDNSSighting{IP: s.IP, Source: s.Source}
+			coll.byIP[s.IP] = cur
+		}
+		if s.Hostname != "" && cur.Hostname == "" {
+			cur.Hostname = s.Hostname
+		}
+		if s.HostnameHint != "" && cur.HostnameHint == "" {
+			cur.HostnameHint = s.HostnameHint
+		}
+		if s.Model != "" && cur.Model == "" {
+			cur.Model = s.Model
+		}
+		if s.Vendor != "" && cur.Vendor == "" {
+			cur.Vendor = s.Vendor
+		}
+		cur.Services = MergeServices(cur.Services, s.Services)
+	}
+
+	deadline := time.Now().Add(window)
+	buf := make([]byte, 9000)
+	// Follow-up SRV/TXT/A queries for instances learned so far, sent to the
+	// responder that announced them.
+	instanceIP := map[string]string{}
+	followedUp := map[string]bool{}
+	sendFollowups := func() {
+		for inst, ip := range instanceIP {
+			if followedUp[inst] {
+				continue
+			}
+			followedUp[inst] = true
+			addr, err := net.ResolveUDPAddr("udp4", net.JoinHostPort(ip, "5353"))
+			if err != nil {
+				continue
+			}
+			for _, qt := range []dnsmessage.Type{dnsmessage.TypeSRV, dnsmessage.TypeTXT} {
+				if pkt, err := BuildMDNSQueryQU([]string{inst}, qt); err == nil {
+					_, _ = conn.WriteToUDP(pkt, addr)
+				}
+			}
+		}
+	}
+	lastFollowup := time.Now()
+	for ctx.Err() == nil && time.Now().Before(deadline) {
+		_ = conn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+		n, addr, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				if time.Since(lastFollowup) > 350*time.Millisecond {
+					lastFollowup = time.Now()
+					sendFollowups()
+				}
+				continue
+			}
+			break
+		}
+		srcIP := srcIPv4(addr)
+		msg, perr := ParseMDNS(buf[:n])
+		if perr != nil || msg == nil {
+			continue
+		}
+		for _, s := range m.ingest(msg, srcIP, "mdns-unicast") {
+			coll.add(s)
+		}
+		for _, rec := range msg.Records {
+			if rec.Type == RecordPTR && rec.PTR != "" && rec.Name != "_services._dns-sd._udp.local" && ipFromReverseName(rec.Name) == "" {
+				if _, ok := instanceIP[rec.PTR]; !ok && srcIP != "" {
+					instanceIP[rec.PTR] = srcIP
+				}
+			}
+		}
+	}
+	out := make([]MDNSSighting, 0, len(coll.byIP))
+	for _, s := range coll.byIP {
+		if s.Hostname == "" && s.HostnameHint == "" && s.Model == "" && s.Vendor == "" && len(s.Services) == 0 {
+			continue
+		}
+		out = append(out, *s)
+	}
+	return out
 }

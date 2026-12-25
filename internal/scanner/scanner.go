@@ -82,6 +82,18 @@ type Device struct {
 	ExitNode bool `json:"exit_node,omitempty"`
 	// Tags are the Tailscale ACL tags of the node.
 	Tags []string `json:"tags,omitempty"`
+
+	// TypeReason is a short Chinese explanation of the current type (e.g.
+	// "62078 端口（苹果设备同步服务）"). Empty when no evidence exists.
+	TypeReason string `json:"type_reason,omitempty"`
+	// TypeConfidence is a coarse 0..1 confidence for the current type
+	// (0 when unknown, 1 when manually pinned).
+	TypeConfidence float64 `json:"type_confidence,omitempty"`
+	// OpenPorts is the sorted list of TCP ports found open during the last
+	// fingerprint pass (discovery scan only; never probed per probe round).
+	OpenPorts []int `json:"open_ports"`
+	// Model is the model name reported via UPnP or mDNS TXT, when available.
+	Model string `json:"model,omitempty"`
 }
 
 // Device network values.
@@ -118,13 +130,15 @@ func (d Device) DisplayName() string {
 // Observation is a single sighting reported by a scanner component (ARP,
 // neighbor table, mDNS, SSDP) or by a manual/startup scan.
 type Observation struct {
-	MAC       string
-	IP        string
-	Hostname  string
-	Vendor    string
-	Services  []string
-	Type      DeviceType // optional type hint from the source
-	IsGateway bool       // hint: this device is the gateway
+	MAC          string
+	IP           string
+	Hostname     string
+	HostnameHint string // classification hint not stored as the primary hostname (reverse PTR, NetBIOS)
+	Vendor       string
+	Model        string
+	Services     []string
+	Type         DeviceType // optional type hint from the source
+	IsGateway    bool       // hint: this device is the gateway
 	// Confirmed means the observation is positive proof that the device is
 	// reachable right now (ARP reply, multicast packet, reachable neighbor
 	// entry). A stale neighbor-table entry is not confirmed.

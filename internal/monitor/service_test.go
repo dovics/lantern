@@ -654,3 +654,34 @@ func TestTailnetPeerDisappearsMarksOffline(t *testing.T) {
 		t.Errorf("devices = %d, want 2", len(devs))
 	}
 }
+
+func TestTailnetTypeReasonAndEnrichSkipsTailnet(t *testing.T) {
+	ft := &fakeTailnet{}
+	ft.set(tailnetStatus(
+		tailnet.Node{ID: "n1", HostName: "iphone-13-pro", OS: "iOS", IPv4: "100.64.0.105", Online: true},
+		tailnet.Node{ID: "n2", HostName: "weird", IPv4: "100.64.0.2", Online: false},
+	), nil)
+	svc, st, _ := newTailnetTestService(t, ft)
+	ctx := context.Background()
+	if err := svc.syncTailnet(ctx); err != nil {
+		t.Fatal(err)
+	}
+	n1, _ := st.GetDeviceByTailnetID(ctx, "n1")
+	if n1.Type != scanner.TypePhone || !strings.Contains(n1.TypeReason, "iOS") || n1.TypeConfidence < 0.8 {
+		t.Errorf("tailnet iOS node: type=%q reason=%q conf=%v", n1.Type, n1.TypeReason, n1.TypeConfidence)
+	}
+	n2, _ := st.GetDeviceByTailnetID(ctx, "n2")
+	if n2.Type != scanner.TypeComputer || !strings.Contains(n2.TypeReason, "Tailscale") || n2.TypeConfidence <= 0 {
+		t.Errorf("tailnet no-OS node: type=%q reason=%q conf=%v", n2.Type, n2.TypeReason, n2.TypeConfidence)
+	}
+
+	// enrichDevices must never touch tailnet devices (they are outside the
+	// LAN and must not be port-scanned/fingerprinted).
+	n1Before := n1
+	svc.enrichDevices(ctx)
+	n1After, _ := st.GetDeviceByTailnetID(ctx, "n1")
+	if n1After.TypeReason != n1Before.TypeReason || n1After.TypeConfidence != n1Before.TypeConfidence ||
+		n1After.Type != n1Before.Type || n1After.Online != n1Before.Online || len(n1After.OpenPorts) != 0 {
+		t.Errorf("tailnet device changed by enrich: before=%+v after=%+v", n1Before, n1After)
+	}
+}

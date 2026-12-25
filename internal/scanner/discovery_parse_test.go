@@ -150,9 +150,13 @@ func TestBuildMDNSQueryRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clsb := binary.BigEndian.Uint16(uraw[len(uraw)-4 : len(uraw)-2])
+	clsb := binary.BigEndian.Uint16(uraw[len(uraw)-2:])
 	if clsb&0x8000 == 0 {
-		t.Errorf("QU bit not set in %x", uraw)
+		t.Errorf("QU bit not set in QCLASS: %x", uraw)
+	}
+	qtype := binary.BigEndian.Uint16(uraw[len(uraw)-4 : len(uraw)-2])
+	if qtype != uint16(dnsmessage.TypePTR) {
+		t.Errorf("QTYPE corrupted by QU bit: %d, want PTR(12)", qtype)
 	}
 }
 
@@ -342,4 +346,43 @@ func indexOf(s, sub string) int {
 		}
 	}
 	return -1
+}
+
+func TestBuildMDNSQueryQUAllQuestions(t *testing.T) {
+	raw, err := BuildMDNSQueryQU([]string{"_http._tcp.local", "_ipp._tcp.local"}, dnsmessage.TypePTR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, err := ParseMDNS(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.Questions) != 2 || msg.Questions[0].Name != "_http._tcp.local" || msg.Questions[1].Type != "PTR" {
+		t.Fatalf("questions = %+v", msg.Questions)
+	}
+	// Walk both questions and confirm QCLASS has the QU bit and QTYPE stays PTR.
+	off := 12
+	for i := 0; i < 2; i++ {
+		for off < len(raw) {
+			l := int(raw[off])
+			if l == 0 {
+				off++
+				break
+			}
+			if l&0xc0 == 0xc0 {
+				off += 2
+				break
+			}
+			off += 1 + l
+		}
+		qtype := binary.BigEndian.Uint16(raw[off : off+2])
+		qclass := binary.BigEndian.Uint16(raw[off+2 : off+4])
+		if qtype != uint16(dnsmessage.TypePTR) {
+			t.Errorf("question %d qtype = %d", i, qtype)
+		}
+		if qclass&0x8000 == 0 || qclass&0x7fff != 1 {
+			t.Errorf("question %d qclass = %#x, want QU|IN", i, qclass)
+		}
+		off += 4
+	}
 }

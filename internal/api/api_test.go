@@ -167,10 +167,13 @@ func TestDevicesCRUDAndPartialPatch(t *testing.T) {
 	if list.Count != 1 {
 		t.Fatalf("list count = %d", list.Count)
 	}
-	for _, k := range []string{"online_since", "disconnects", "uptime_seconds", "current_uptime_seconds"} {
+	for _, k := range []string{"online_since", "disconnects", "uptime_seconds", "current_uptime_seconds", "open_ports"} {
 		if _, ok := list.Devices[0][k]; !ok {
 			t.Errorf("device missing stat field %q", k)
 		}
+	}
+	if list.Devices[0]["type_reason"] != "手动指定" {
+		t.Errorf("type_reason after manual pin = %v", list.Devices[0]["type_reason"])
 	}
 
 	// GET single device.
@@ -288,7 +291,7 @@ func TestExportDevices(t *testing.T) {
 	for i, c := range rows[0] {
 		hdr[c] = i
 	}
-	for _, col := range []string{"mac", "ip", "hostname", "name", "note", "vendor", "type", "online", "is_gateway", "services", "first_seen", "last_seen", "online_since", "disconnects", "uptime_seconds", "current_uptime_seconds"} {
+	for _, col := range []string{"mac", "ip", "hostname", "name", "note", "vendor", "type", "online", "is_gateway", "services", "first_seen", "last_seen", "online_since", "disconnects", "uptime_seconds", "current_uptime_seconds", "type_reason", "model", "open_ports"} {
 		if _, ok := hdr[col]; !ok {
 			t.Errorf("csv missing column %q", col)
 		}

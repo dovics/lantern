@@ -37,6 +37,7 @@ type SSDPSighting struct {
 	IP       string     `json:"ip"`
 	Hostname string     `json:"hostname,omitempty"`
 	Vendor   string     `json:"vendor,omitempty"`
+	Model    string     `json:"model,omitempty"`
 	Services []string   `json:"services,omitempty"`
 	Type     DeviceType `json:"type,omitempty"`
 	Source   string     `json:"source"` // "ssdp-passive" | "ssdp-query"
@@ -186,6 +187,11 @@ func (s *SSDP) sighting(ctx context.Context, ip string, resp SSDPResponse, sourc
 			if desc.Manufacturer != "" {
 				sit.Vendor = desc.Manufacturer
 			}
+			if desc.ModelName != "" {
+				sit.Model = desc.ModelName
+			} else if desc.ModelDescription != "" {
+				sit.Model = desc.ModelDescription
+			}
 			// Derive services from the device description's service list.
 			for _, svc := range desc.Services {
 				if label := SSDPURNLabel(svc); label != "" {
@@ -197,7 +203,7 @@ func (s *SSDP) sighting(ctx context.Context, ip string, resp SSDPResponse, sourc
 			}
 		}
 	}
-	if sit.Hostname == "" && sit.Vendor == "" && len(sit.Services) == 0 {
+	if sit.Hostname == "" && sit.Vendor == "" && sit.Model == "" && len(sit.Services) == 0 {
 		return nil
 	}
 	return sit
@@ -284,6 +290,7 @@ func (s *SSDP) Query(ctx context.Context, window time.Duration) ([]SSDPSighting,
 	type agg struct {
 		hostname string
 		vendor   string
+		model    string
 		services []string
 	}
 	byIP := map[string]*agg{}
@@ -340,6 +347,9 @@ func (s *SSDP) Query(ctx context.Context, window time.Duration) ([]SSDPSighting,
 		if a.vendor == "" && sit.Vendor != "" {
 			a.vendor = sit.Vendor
 		}
+		if a.model == "" && sit.Model != "" {
+			a.model = sit.Model
+		}
 		a.services = MergeServices(a.services, sit.Services)
 		mu.Unlock()
 	}
@@ -349,11 +359,11 @@ func (s *SSDP) Query(ctx context.Context, window time.Duration) ([]SSDPSighting,
 	out := make([]SSDPSighting, 0, len(order))
 	for _, ip := range order {
 		a := byIP[ip]
-		if a.hostname == "" && a.vendor == "" && len(a.services) == 0 {
+		if a.hostname == "" && a.vendor == "" && a.model == "" && len(a.services) == 0 {
 			continue
 		}
 		out = append(out, SSDPSighting{
-			IP: ip, Hostname: a.hostname, Vendor: a.vendor, Services: a.services, Source: "ssdp-query",
+			IP: ip, Hostname: a.hostname, Vendor: a.vendor, Model: a.model, Services: a.services, Source: "ssdp-query",
 		})
 	}
 	return out, nil

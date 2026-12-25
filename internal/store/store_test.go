@@ -513,7 +513,7 @@ func TestMigration0004PreservesExistingData(t *testing.T) {
 	if _, err := st.DB().Exec(`DROP INDEX idx_devices_network`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.DB().Exec(`DELETE FROM schema_migrations WHERE version = 4`); err != nil {
+	if _, err := st.DB().Exec(`DELETE FROM schema_migrations WHERE version IN (4, 5)`); err != nil {
 		t.Fatal(err)
 	}
 	// Simulate a v3 devices table: rebuild without the 0004 columns.
@@ -560,7 +560,7 @@ func TestMigration0004PreservesExistingData(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Reopen: migration 0004 runs.
+	// Reopen: migrations 0004 (tailnet) and 0005 (device fingerprint) run.
 	st2, err := Open(path)
 	if err != nil {
 		t.Fatalf("reopen v3 db: %v", err)
@@ -570,8 +570,8 @@ func TestMigration0004PreservesExistingData(t *testing.T) {
 	if err := st2.DB().QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 4 {
-		t.Fatalf("schema version = %d, want 4", version)
+	if version != 5 {
+		t.Fatalf("schema version = %d, want 5", version)
 	}
 	got, err := st2.GetDevice(ctx, lan.ID)
 	if err != nil {
@@ -585,6 +585,10 @@ func TestMigration0004PreservesExistingData(t *testing.T) {
 	}
 	if got.FirstSeen == 0 || got.OnlineSince == 0 || len(got.Services) != 1 {
 		t.Errorf("migrated device stats lost: %+v", got)
+	}
+	// 0005 columns exist with zero defaults on pre-existing rows.
+	if got.TypeReason != "" || got.TypeConfidence != 0 || len(got.OpenPorts) != 0 || got.Model != "" {
+		t.Errorf("0005 columns on migrated device = %+v", got)
 	}
 	// Child rows intact with foreign keys still pointing at devices.
 	var events, ips, notifs int
@@ -627,6 +631,9 @@ func TestMigration0004PreservesExistingData(t *testing.T) {
 	defer st3.Close()
 	if err := st3.DB().QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = 4`).Scan(&version); err != nil || version != 1 {
 		t.Fatalf("migration 4 rows = %d err=%v", version, err)
+	}
+	if err := st3.DB().QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = 5`).Scan(&version); err != nil || version != 1 {
+		t.Fatalf("migration 5 rows = %d err=%v", version, err)
 	}
 }
 
@@ -710,5 +717,230 @@ func TestTailnetDevicesStore(t *testing.T) {
 	})
 	if err != nil || created {
 		t.Errorf("InsertDeviceIfMissing existing tailnet: created=%v err=%v", created, err)
+	}
+}
+
+func TestMigration0005UpgradesTailnet0004DB(t *testing.T) {
+	// A database that already has 0001..0004_tailnet applied (e.g. the running
+	// x99 container after the tailnet release) with LAN + tailnet devices,
+	// events and IP history must upgrade to 0005 in place: existing rows and
+	// child tables survive, new columns get defaults, and tailnet rows stay
+	// intact.
+	path := filepath.Join(t.TempDir(), "v4.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	lan, err := st.UpsertDevice(ctx, scanner.Device{
+		MAC: "00:fa:00:00:00:03", IP: "192.168.1.18", Hostname: "win-desktop-01",
+		Type: scanner.TypeComputer, Online: true, Services: []string{"win-desktop"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PatchDeviceMeta(ctx, lan.ID, DeviceMetaPatch{Name: strptr("书房主机"), Note: strptr("Everything")}); err != nil {
+		t.Fatal(err)
+	}
+	tn, err := st.UpsertDevice(ctx, scanner.Device{
+		Network: scanner.NetworkTailnet, TailnetID: "nDev1", IP: "100.64.0.107",
+		Hostname: "dev-tm1604", TailnetDNSName: "dev-tm1604.tail.ts.net", OS: "linux",
+		Type: scanner.TypeComputer, Online: true, Services: []string{"tailscale"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.RecordIP(ctx, lan.ID, "192.168.1.18", 1000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddDeviceEventAt(ctx, lan.ID, "seen", "首次发现", "", 1000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddDeviceEventAt(ctx, tn.ID, "online", "上线 · 100.64.0.107", "", 1000); err != nil {
+		t.Fatal(err)
+	}
+	// Roll the database back to schema 0004_tailnet: drop the 0005 columns by
+	// rebuilding devices with exactly the 0004 column list, then delete the
+	// 0005 migration row.
+	if _, err := st.DB().Exec(`PRAGMA foreign_keys = OFF`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`CREATE TABLE devices_v4 (
+		id INTEGER PRIMARY KEY AUTOINCREMENT, mac TEXT NOT NULL DEFAULT '', ip TEXT NOT NULL DEFAULT '',
+		hostname TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
+		vendor TEXT NOT NULL DEFAULT '', type TEXT NOT NULL DEFAULT 'unknown', online INTEGER NOT NULL DEFAULT 0,
+		is_gateway INTEGER NOT NULL DEFAULT 0, services TEXT NOT NULL DEFAULT '[]', first_seen INTEGER NOT NULL DEFAULT 0,
+		last_seen INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0,
+		online_since INTEGER NOT NULL DEFAULT 0, uptime_seconds INTEGER NOT NULL DEFAULT 0, disconnects INTEGER NOT NULL DEFAULT 0,
+		type_source TEXT NOT NULL DEFAULT '', network TEXT NOT NULL DEFAULT 'lan', tailnet_id TEXT NOT NULL DEFAULT '',
+		tailnet_dns_name TEXT NOT NULL DEFAULT '', os TEXT NOT NULL DEFAULT '', exit_node INTEGER NOT NULL DEFAULT 0,
+		tags TEXT NOT NULL DEFAULT '[]')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`INSERT INTO devices_v4 SELECT id, mac, ip, hostname, name, note, vendor, type, online, is_gateway, services, first_seen, last_seen, created_at, updated_at, online_since, uptime_seconds, disconnects, type_source, network, tailnet_id, tailnet_dns_name, os, exit_node, tags FROM devices`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`DROP TABLE devices`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`ALTER TABLE devices_v4 RENAME TO devices`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_lan_mac ON devices(mac) WHERE network = 'lan'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_tailnet_id ON devices(tailnet_id) WHERE network = 'tailnet'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`PRAGMA foreign_keys = ON`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`DELETE FROM schema_migrations WHERE version = 5`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen: only 0005 runs.
+	st2, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen v4 db: %v", err)
+	}
+	defer st2.Close()
+	var version int
+	if err := st2.DB().QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 5 {
+		t.Fatalf("schema version = %d, want 5", version)
+	}
+	gotLAN, err := st2.GetDevice(ctx, lan.ID)
+	if err != nil {
+		t.Fatalf("get lan device: %v", err)
+	}
+	if gotLAN.MAC != "00:fa:00:00:00:03" || gotLAN.Name != "书房主机" || gotLAN.Note != "Everything" ||
+		gotLAN.Type != scanner.TypeComputer || !gotLAN.Online || gotLAN.IsGateway {
+		t.Errorf("lan device lost after 0005: %+v", gotLAN)
+	}
+	gotTN, err := st2.GetDeviceByTailnetID(ctx, "nDev1")
+	if err != nil {
+		t.Fatalf("get tailnet device: %v", err)
+	}
+	if gotTN.ID != tn.ID || gotTN.Network != scanner.NetworkTailnet || gotTN.OS != "linux" ||
+		gotTN.TailnetDNSName != "dev-tm1604.tail.ts.net" || gotTN.MAC != "" {
+		t.Errorf("tailnet device lost after 0005: %+v", gotTN)
+	}
+	if gotLAN.TypeReason != "" || gotLAN.TypeConfidence != 0 || len(gotLAN.OpenPorts) != 0 || gotTN.Model != "" {
+		t.Errorf("0005 defaults wrong: lan=%+v tailnet=%+v", gotLAN, gotTN)
+	}
+	// Child rows intact.
+	var events, ips int
+	_ = st2.DB().QueryRow(`SELECT COUNT(*) FROM device_events WHERE device_id = ?`, lan.ID).Scan(&events)
+	_ = st2.DB().QueryRow(`SELECT COUNT(*) FROM device_events WHERE device_id = ?`, tn.ID).Scan(&ips)
+	if events != 1 || ips != 1 {
+		t.Errorf("child events after 0005: lan=%d tailnet=%d", events, ips)
+	}
+	// New fingerprint fields can be written and read on both devices.
+	if err := st2.UpdateDeviceIdentity(ctx, lan.ID, DeviceIdentity{
+		Type: scanner.TypeComputer, TypeReason: "开放远程管理端口 22/3389", TypeConfidence: 0.85,
+		OpenPorts: []int{22, 80, 3389}, Model: "Desktop",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gotLAN, _ = st2.GetDevice(ctx, lan.ID)
+	if gotLAN.TypeReason != "开放远程管理端口 22/3389" || gotLAN.TypeConfidence != 0.85 ||
+		len(gotLAN.OpenPorts) != 3 || gotLAN.Model != "Desktop" {
+		t.Errorf("0005 fields not writable: %+v", gotLAN)
+	}
+	// Cascade delete through the tailnet partial indexes still works.
+	if err := st2.DeleteDevice(ctx, tn.ID); err != nil {
+		t.Fatal(err)
+	}
+	_ = st2.DB().QueryRow(`SELECT COUNT(*) FROM device_events WHERE device_id = ?`, tn.ID).Scan(&ips)
+	if ips != 0 {
+		t.Errorf("tailnet events not cascaded after 0005: %d", ips)
+	}
+	rows, err := st2.DB().Query(`PRAGMA foreign_key_check`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows.Next() {
+		t.Error("foreign_key_check reported a violation after 0005")
+	}
+	rows.Close()
+	// Reopen again: idempotent.
+	if err := st2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st3, err := Open(path)
+	if err != nil {
+		t.Fatalf("second reopen: %v", err)
+	}
+	defer st3.Close()
+	if err := st3.DB().QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = 5`).Scan(&version); err != nil || version != 1 {
+		t.Fatalf("migration 5 rows = %d err=%v", version, err)
+	}
+}
+
+func TestDeviceFingerprintFields(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	d, created, err := st.InsertDeviceIfMissing(ctx, scanner.Device{
+		MAC: "aa:bb:cc:00:00:40", IP: "192.168.1.94", Model: "EchoLife",
+		Type: scanner.TypePhone, TypeReason: "Apple 厂商", TypeConfidence: 0.5,
+		OpenPorts: []int{80, 62078},
+	})
+	if err != nil || !created {
+		t.Fatalf("insert: created=%v err=%v", created, err)
+	}
+	got, _ := st.GetDevice(ctx, d.ID)
+	if got.Model != "EchoLife" || got.TypeReason != "Apple 厂商" || got.TypeConfidence != 0.5 {
+		t.Errorf("inserted fingerprint fields: %+v", got)
+	}
+	if len(got.OpenPorts) != 2 || got.OpenPorts[0] != 80 || got.OpenPorts[1] != 62078 {
+		t.Errorf("open ports = %v", got.OpenPorts)
+	}
+	// Update identity: new reason/ports replace; empty model keeps old value.
+	if err := st.UpdateDeviceIdentity(ctx, d.ID, DeviceIdentity{
+		Type: scanner.TypeComputer, TypeReason: "开放远程管理端口 22", TypeConfidence: 0.85,
+		OpenPorts: []int{22}, Model: "",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = st.GetDevice(ctx, d.ID)
+	if got.Type != scanner.TypeComputer || got.TypeReason != "开放远程管理端口 22" || got.TypeConfidence != 0.85 {
+		t.Errorf("updated classification: %+v", got)
+	}
+	if len(got.OpenPorts) != 1 || got.OpenPorts[0] != 22 {
+		t.Errorf("updated open ports = %v", got.OpenPorts)
+	}
+	if got.Model != "EchoLife" {
+		t.Errorf("empty model should keep old value, got %q", got.Model)
+	}
+	// A weaker unknown observation does not erase the inferred type/reason.
+	if err := st.UpdateDeviceIdentity(ctx, d.ID, DeviceIdentity{Type: scanner.TypeUnknown, TypeReason: "随机 MAC（手机/物联网设备常见），证据不足"}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = st.GetDevice(ctx, d.ID)
+	if got.Type != scanner.TypeComputer {
+		t.Errorf("type overwritten by weaker observation: %q", got.Type)
+	}
+	if got.TypeReason != "开放远程管理端口 22" {
+		t.Errorf("reason overwritten by weaker observation: %q", got.TypeReason)
+	}
+	// Manual pin sets explanation and confidence 1 and is never overridden.
+	manual := scanner.TypeNAS
+	if err := st.PatchDeviceMeta(ctx, d.ID, DeviceMetaPatch{Type: &manual}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateDeviceIdentity(ctx, d.ID, DeviceIdentity{
+		Type: scanner.TypePhone, TypeReason: "62078 端口", TypeConfidence: 0.95,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = st.GetDevice(ctx, d.ID)
+	if got.Type != scanner.TypeNAS || got.TypeSource != "manual" || got.TypeReason != "手动指定" || got.TypeConfidence != 1 {
+		t.Errorf("manual pin: %+v", got)
 	}
 }

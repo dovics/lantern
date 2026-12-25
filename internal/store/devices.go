@@ -17,6 +17,7 @@ var ErrNotFound = errors.New("store: not found")
 
 const deviceColumns = `id, mac, ip, hostname, name, note, vendor, type, online, is_gateway, services,
 	first_seen, last_seen, online_since, uptime_seconds, disconnects, type_source,
+	type_reason, type_confidence, open_ports, model,
 	network, tailnet_id, tailnet_dns_name, os, exit_node, tags`
 
 // ListDevices returns all known devices (LAN and tailnet), gateway first,
@@ -137,6 +138,10 @@ func (s *Store) UpsertDevice(ctx context.Context, d scanner.Device) (scanner.Dev
 	if err != nil {
 		return scanner.Device{}, fmt.Errorf("store: marshal tags: %w", err)
 	}
+	openPorts, err := json.Marshal(nonNilInts(d.OpenPorts))
+	if err != nil {
+		return scanner.Device{}, fmt.Errorf("store: marshal open_ports: %w", err)
+	}
 	onlineSince := int64(0)
 	if d.Online {
 		onlineSince = now
@@ -151,9 +156,10 @@ func (s *Store) UpsertDevice(ctx context.Context, d scanner.Device) (scanner.Dev
 	}
 	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO devices (mac, ip, hostname, name, note, vendor, type, online, is_gateway, services,
-			first_seen, last_seen, online_since, uptime_seconds, disconnects, type_source, created_at, updated_at,
+			first_seen, last_seen, online_since, uptime_seconds, disconnects, type_source,
+			type_reason, type_confidence, open_ports, model, created_at, updated_at,
 			network, tailnet_id, tailnet_dns_name, os, exit_node, tags)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`+conflict+` DO UPDATE SET
 			ip         = CASE WHEN excluded.ip <> '' THEN excluded.ip ELSE devices.ip END,
 			hostname   = CASE WHEN excluded.hostname <> '' THEN excluded.hostname ELSE devices.hostname END,
@@ -173,13 +179,18 @@ func (s *Store) UpsertDevice(ctx context.Context, d scanner.Device) (scanner.Dev
 			is_gateway = excluded.is_gateway,
 			services   = excluded.services,
 			last_seen  = MAX(devices.last_seen, excluded.last_seen),
+			type_reason = CASE WHEN excluded.type_reason <> '' THEN excluded.type_reason ELSE devices.type_reason END,
+			type_confidence = CASE WHEN excluded.type_confidence > 0 THEN excluded.type_confidence ELSE devices.type_confidence END,
+			open_ports = CASE WHEN excluded.open_ports <> '[]' THEN excluded.open_ports ELSE devices.open_ports END,
+			model      = CASE WHEN excluded.model <> '' THEN excluded.model ELSE devices.model END,
 			tailnet_dns_name = CASE WHEN excluded.tailnet_dns_name <> '' THEN excluded.tailnet_dns_name ELSE devices.tailnet_dns_name END,
 			os         = CASE WHEN excluded.os <> '' THEN excluded.os ELSE devices.os END,
 			exit_node  = excluded.exit_node,
 			tags       = excluded.tags,
 			updated_at = excluded.updated_at
 	`, d.MAC, d.IP, d.Hostname, d.Name, d.Note, d.Vendor, d.Type, d.Online, d.IsGateway,
-		string(services), d.FirstSeen, d.LastSeen, onlineSince, typeSource, now, now,
+		string(services), d.FirstSeen, d.LastSeen, onlineSince, typeSource,
+		d.TypeReason, d.TypeConfidence, string(openPorts), d.Model, now, now,
 		network, d.TailnetID, d.TailnetDNSName, d.OS, d.ExitNode, string(tags))
 	if err != nil {
 		return scanner.Device{}, fmt.Errorf("store: upsert device: %w", err)
@@ -232,6 +243,10 @@ func (s *Store) InsertDeviceIfMissing(ctx context.Context, d scanner.Device) (de
 	if err != nil {
 		return scanner.Device{}, false, fmt.Errorf("store: marshal tags: %w", err)
 	}
+	openPorts, err := json.Marshal(nonNilInts(d.OpenPorts))
+	if err != nil {
+		return scanner.Device{}, false, fmt.Errorf("store: marshal open_ports: %w", err)
+	}
 	online := 0
 	onlineSince := int64(0)
 	if d.Online {
@@ -248,12 +263,14 @@ func (s *Store) InsertDeviceIfMissing(ctx context.Context, d scanner.Device) (de
 	}
 	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO devices (mac, ip, hostname, name, note, vendor, type, online, is_gateway, services,
-			first_seen, last_seen, online_since, uptime_seconds, disconnects, type_source, created_at, updated_at,
+			first_seen, last_seen, online_since, uptime_seconds, disconnects, type_source,
+			type_reason, type_confidence, open_ports, model, created_at, updated_at,
 			network, tailnet_id, tailnet_dns_name, os, exit_node, tags)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`+conflict+` DO NOTHING
 	`, d.MAC, d.IP, d.Hostname, d.Name, d.Note, d.Vendor, d.Type, online, d.IsGateway,
-		string(services), d.FirstSeen, d.LastSeen, onlineSince, typeSource, now, now,
+		string(services), d.FirstSeen, d.LastSeen, onlineSince, typeSource,
+		d.TypeReason, d.TypeConfidence, string(openPorts), d.Model, now, now,
 		network, d.TailnetID, d.TailnetDNSName, d.OS, d.ExitNode, string(tags))
 	if err != nil {
 		return scanner.Device{}, false, fmt.Errorf("store: insert device: %w", err)
@@ -292,6 +309,16 @@ type DeviceIdentity struct {
 	OS             string
 	ExitNode       *bool
 	Tags           []string
+	// Model is the UPnP/mDNS model name (empty leaves the existing value).
+	Model string
+	// TypeReason / TypeConfidence describe the inferred Type. They are applied
+	// when the device is not manually pinned; a weaker unknown observation
+	// never erases an existing inferred type.
+	TypeReason     string
+	TypeConfidence float64
+	// OpenPorts replaces the stored port fingerprint when non-nil (an empty
+	// non-nil slice clears it).
+	OpenPorts []int
 }
 
 // UpdateDeviceIdentity applies discovery-derived metadata to a device.
@@ -313,8 +340,23 @@ func (s *Store) UpdateDeviceIdentity(ctx context.Context, id int64, in DeviceIde
 		vendor = in.Vendor
 	}
 	devType := d.Type
-	if in.Type != "" && in.Type != scanner.TypeUnknown && d.TypeSource != "manual" {
-		devType = in.Type
+	typeReason := d.TypeReason
+	typeConfidence := d.TypeConfidence
+	if d.TypeSource != "manual" && in.Type != "" {
+		if in.Type != scanner.TypeUnknown {
+			devType = in.Type
+		} else if d.Type != scanner.TypeUnknown {
+			// A weaker observation (e.g. bare ARP) must not erase a previously
+			// inferred type or its explanation.
+			in.TypeReason = ""
+		}
+		if in.TypeReason != "" {
+			typeReason = in.TypeReason
+			typeConfidence = in.TypeConfidence
+			if in.Type == scanner.TypeUnknown {
+				typeConfidence = 0
+			}
+		}
 	}
 	services := scanner.MergeServices(d.Services, in.Services)
 	if services == nil {
@@ -344,6 +386,14 @@ func (s *Store) UpdateDeviceIdentity(ctx context.Context, id int64, in DeviceIde
 	if in.Tags != nil {
 		tags = in.Tags
 	}
+	model := d.Model
+	if in.Model != "" {
+		model = in.Model
+	}
+	openPorts := d.OpenPorts
+	if in.OpenPorts != nil {
+		openPorts = in.OpenPorts
+	}
 	svcJSON, err := json.Marshal(services)
 	if err != nil {
 		return fmt.Errorf("store: marshal services: %w", err)
@@ -352,10 +402,16 @@ func (s *Store) UpdateDeviceIdentity(ctx context.Context, id int64, in DeviceIde
 	if err != nil {
 		return fmt.Errorf("store: marshal tags: %w", err)
 	}
+	portsJSON, err := json.Marshal(nonNilInts(openPorts))
+	if err != nil {
+		return fmt.Errorf("store: marshal open_ports: %w", err)
+	}
 	_, err = s.db.ExecContext(ctx, `
-		UPDATE devices SET ip = ?, hostname = ?, vendor = ?, type = ?, services = ?, is_gateway = ?,
+		UPDATE devices SET ip = ?, hostname = ?, vendor = ?, type = ?, type_reason = ?, type_confidence = ?,
+			services = ?, open_ports = ?, model = ?, is_gateway = ?,
 			last_seen = ?, updated_at = ?, tailnet_dns_name = ?, os = ?, exit_node = ?, tags = ? WHERE id = ?`,
-		ip, hostname, vendor, devType, string(svcJSON), isGateway, lastSeen, time.Now().Unix(),
+		ip, hostname, vendor, devType, typeReason, typeConfidence, string(svcJSON), string(portsJSON),
+		model, isGateway, lastSeen, time.Now().Unix(),
 		tailnetDNSName, osName, exitNode, string(tagsJSON), id)
 	if err != nil {
 		return fmt.Errorf("store: update device identity: %w", err)
@@ -512,6 +568,7 @@ func (s *Store) PatchDeviceMeta(ctx context.Context, id int64, p DeviceMetaPatch
 		return err
 	}
 	name, note, devType, typeSource := d.Name, d.Note, d.Type, d.TypeSource
+	typeReason, typeConfidence := d.TypeReason, d.TypeConfidence
 	if p.Name != nil {
 		name = *p.Name
 	}
@@ -524,10 +581,12 @@ func (s *Store) PatchDeviceMeta(ctx context.Context, id int64, p DeviceMetaPatch
 		}
 		devType = *p.Type
 		typeSource = "manual"
+		typeReason = "手动指定"
+		typeConfidence = 1
 	}
 	_, err = s.db.ExecContext(ctx,
-		`UPDATE devices SET name = ?, note = ?, type = ?, type_source = ?, updated_at = ? WHERE id = ?`,
-		name, note, devType, typeSource, time.Now().Unix(), id)
+		`UPDATE devices SET name = ?, note = ?, type = ?, type_source = ?, type_reason = ?, type_confidence = ?, updated_at = ? WHERE id = ?`,
+		name, note, devType, typeSource, typeReason, typeConfidence, time.Now().Unix(), id)
 	if err != nil {
 		return fmt.Errorf("store: patch device meta: %w", err)
 	}
@@ -592,10 +651,12 @@ func scanDevice(r rowScanner) (scanner.Device, error) {
 		osName              string
 		exitNode            int
 		tags                string
+		openPorts           string
 	)
 	err := r.Scan(&d.ID, &d.MAC, &d.IP, &d.Hostname, &d.Name, &d.Note, &d.Vendor, &d.Type,
 		&online, &gateway, &services, &firstSeen, &lastSeen,
 		&onlineSince, &uptime, &disconnects, &typeSource,
+		&d.TypeReason, &d.TypeConfidence, &openPorts, &d.Model,
 		&network, &tailnetID, &tailnetDNSName, &osName, &exitNode, &tags)
 	if err != nil {
 		return scanner.Device{}, err
@@ -620,6 +681,10 @@ func scanDevice(r rowScanner) (scanner.Device, error) {
 		_ = json.Unmarshal([]byte(services), &d.Services)
 	}
 	d.Services = nonNil(d.Services)
+	if openPorts != "" {
+		_ = json.Unmarshal([]byte(openPorts), &d.OpenPorts)
+	}
+	d.OpenPorts = nonNilInts(d.OpenPorts)
 	return d, nil
 }
 
@@ -641,6 +706,13 @@ func scanDevices(rows *sql.Rows) ([]scanner.Device, error) {
 func nonNil(s []string) []string {
 	if s == nil {
 		return []string{}
+	}
+	return s
+}
+
+func nonNilInts(s []int) []int {
+	if s == nil {
+		return []int{}
 	}
 	return s
 }

@@ -189,6 +189,48 @@ func BuildMDNSQuery(id uint16, names []string, qtype dnsmessage.Type, unicast bo
 	return raw, nil
 }
 
+// BuildMDNSQueryQU constructs a query with the QU (unicast-response) bit set
+// on every question, so responders reply directly to the querying socket's
+// address instead of the multicast group.
+func BuildMDNSQueryQU(names []string, qtype dnsmessage.Type) ([]byte, error) {
+	raw, err := BuildMDNSQuery(0, names, qtype, false)
+	if err != nil || len(raw) == 0 {
+		return raw, err
+	}
+	return setAllQuestionUnicastBits(raw), nil
+}
+
+// setAllQuestionUnicastBits ORs 0x8000 into the QCLASS of every question.
+func setAllQuestionUnicastBits(raw []byte) []byte {
+	if len(raw) < 12 {
+		return raw
+	}
+	qd := int(binary.BigEndian.Uint16(raw[4:6]))
+	off := 12
+	for q := 0; q < qd && off < len(raw); q++ {
+		for off < len(raw) {
+			l := int(raw[off])
+			if l == 0 {
+				off++
+				break
+			}
+			if l&0xc0 == 0xc0 {
+				off += 2
+				break
+			}
+			off += 1 + l
+		}
+		// off points at QTYPE; QCLASS is the next 2 bytes.
+		if off+4 > len(raw) {
+			break
+		}
+		cls := binary.BigEndian.Uint16(raw[off+2 : off+4])
+		binary.BigEndian.PutUint16(raw[off+2:off+4], cls|0x8000)
+		off += 4 // QTYPE + QCLASS
+	}
+	return raw
+}
+
 func fqdn(name string) string {
 	name = strings.TrimSpace(name)
 	if name == "" || name == "." {
@@ -216,11 +258,12 @@ func setFirstQuestionUnicastBit(raw []byte) []byte {
 		}
 		off += 1 + l
 	}
-	if off+2 > len(raw) {
+	// off points at QTYPE; QCLASS follows it.
+	if off+4 > len(raw) {
 		return raw
 	}
-	cls := binary.BigEndian.Uint16(raw[off : off+2])
-	binary.BigEndian.PutUint16(raw[off:off+2], cls|0x8000)
+	cls := binary.BigEndian.Uint16(raw[off+2 : off+4])
+	binary.BigEndian.PutUint16(raw[off+2:off+4], cls|0x8000)
 	return raw
 }
 
@@ -272,4 +315,81 @@ func TXTMap(txt []string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+// ReverseNameForIP returns the mDNS reverse PTR name for an IPv4 address:
+// "192.168.1.110" -> "110.1.168.192.in-addr.arpa".
+func ReverseNameForIP(ip string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil || !addr.Is4() {
+		return ""
+	}
+	a := addr.As4()
+	return fmt.Sprintf("%d.%d.%d.%d.in-addr.arpa", a[3], a[2], a[1], a[0])
+}
+
+// ipFromReverseName parses "110.1.168.192.in-addr.arpa" back to "192.168.1.110".
+func ipFromReverseName(name string) string {
+	n := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), "."))
+	if !strings.HasSuffix(n, ".in-addr.arpa") {
+		return ""
+	}
+	parts := strings.Split(strings.TrimSuffix(n, ".in-addr.arpa"), ".")
+	if len(parts) != 4 {
+		return ""
+	}
+	for i := 0; i < 2; i++ {
+		parts[i], parts[3-i] = parts[3-i], parts[i]
+	}
+	ip := strings.Join(parts, ".")
+	if _, err := netip.ParseAddr(ip); err != nil {
+		return ""
+	}
+	return ip
+}
+
+// txtModelVendor extracts a device model and manufacturer hint from mDNS TXT
+// records. Common keys: model/md (Apple device-info), am (Apple model),
+// modelName, manufacturer, vendor; sy/mfg suffix matches.
+func txtModelVendor(owner string, txt []string) (model, vendor string) {
+	if len(txt) == 0 {
+		return "", ""
+	}
+	m := map[string]string{}
+	for k, v := range TXTMap(txt) {
+		if v != "" {
+			m[k] = v
+		}
+	}
+	ownerLower := strings.ToLower(owner)
+	for _, key := range []string{"model", "md", "modelname", "model_name", "product", "am"} {
+		if v, ok := m[key]; ok && v != "" {
+			// "am" on Apple device-info is Apple's internal model code; skip
+			// unless no other model key exists.
+			if key == "am" && model != "" {
+				continue
+			}
+			model = v
+		}
+	}
+	if strings.Contains(ownerLower, "_device-info") && model == "" {
+		if v := m["model"]; v != "" {
+			model = v
+		}
+	}
+	for _, key := range []string{"manufacturer", "vendor", "mfg", "mn", "sy"} {
+		if v, ok := m[key]; ok && v != "" {
+			vendor = v
+			break
+		}
+	}
+	// Apple device-info records do not carry a vendor TXT; infer it from the
+	// service type.
+	if vendor == "" && (strings.Contains(ownerLower, "_device-info") || strings.Contains(ownerLower, "_companion-link") || strings.Contains(ownerLower, "_airplay") || strings.Contains(ownerLower, "_raop")) && model != "" {
+		if strings.HasPrefix(strings.ToLower(model), "ipad") || strings.HasPrefix(strings.ToLower(model), "iphone") || strings.HasPrefix(strings.ToLower(model), "mac") || strings.HasPrefix(strings.ToLower(model), "apple") || strings.HasPrefix(strings.ToLower(model), "j") || strings.HasPrefix(strings.ToLower(model), "d") {
+			// Apple model codes are like J407AP, iPad16,1, MacBookPro...
+			vendor = "Apple"
+		}
+	}
+	return strings.TrimSpace(model), strings.TrimSpace(vendor)
 }

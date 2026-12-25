@@ -48,7 +48,7 @@
 - `docker-compose.yml`：环境变量 `LANTERN_TAILSCALE=auto`、`LANTERN_TAILSCALE_SOCKET`、`LANTERN_TAILSCALE_REFRESH=60s`；卷挂载 `/var/run/tailscale:/var/run/tailscale:ro`（挂目录，未安装 Tailscale 时不会在目标处建目录；可删掉或改用 `LANTERN_TAILSCALE=off`）。
 - `Dockerfile`：仅补充上述 ENV 默认值（不需要 tailscale 二进制）。
 
-## 3. 数据模型与迁移 `0004_tailnet.sql`
+## 3. 数据模型与迁移 `0004_tailnet.sql`（后续 `0005_device_fingerprint.sql` 追加识别字段）
 
 未修改 0001–0003。迁移重建 `devices` 表：
 
@@ -57,6 +57,7 @@
 - 唯一约束：`UNIQUE INDEX idx_devices_lan_mac ON devices(mac) WHERE network='lan'`（LAN 设备仍然 MAC 唯一）；`UNIQUE INDEX idx_devices_tailnet_id ON devices(tailnet_id) WHERE network='tailnet'`（tailnet 设备按稳定节点 ID 唯一，mac 为空串，多个 tailnet 设备可共享 `mac=''`）；`idx_devices_ip`、`idx_devices_online`、`idx_devices_network`。
 - **不使用合成 MAC**：tailnet 设备 `mac` 恒为 `""`（API/CSV 可读），身份用 `tailnet_id`（Peer.ID，如 `nPeer00000000006`）；前端/调用方需以 `network` 区分。
 - 迁移幂等：`schema_migrations` 记录 version 4，重开不会重跑；单测覆盖「v3 带数据+子事件/子 IP 历史/通知 → 升级 → 数据完整、FK 无违规、级联正常 → 重开幂等」。
+- 设备识别整合：`0005_device_fingerprint.sql` 在 0004 之后追加 `type_reason/type_confidence/open_ports/model`（ALTER TABLE ADD COLUMN，不改 0004）；已应用 0001-0003 的库依次跑 0004→0005，已应用 0004 的库只跑 0005；单测 `TestMigration0005UpgradesTailnet0004DB` 覆盖带 LAN+tailnet 设备及子事件的 0004 库升级。
 - 对已有数据卷平滑：实测用运行中容器 DB 快照（见 §5）验证升级后 9 台既有设备完整保留并新增 7 台 tailnet 设备。
 
 ## 4. 最终 API 契约（给前端 worker）
@@ -118,7 +119,7 @@
 
 ### 4.4 扫描阶段与 SSE
 
-- `GET /api/scan/status` 的 `phase` 新增值 `"tailscale"`，顺序：`neighbor → arp → mdns → ssdp → tailscale → done`。SSE `scan` 事件 `payload.phase` 同步出现 `"tailscale"`（`{scan_id, running:true, trigger, phase:"tailscale"}`）。前端 `SCAN_PHASE_LABELS` / `SCAN_PHASES` 建议加 `tailscale: 'Tailscale 同步'`。
+- `GET /api/scan/status` 的 `phase` 新增值 `"tailscale"`（与设备识别整合后完整顺序：`neighbor → arp → mdns → ssdp → tailscale → classify → done`；`classify` 是 LAN 设备识别/fingerprint 阶段，会跳过 tailnet 设备）。SSE `scan` 事件 `payload.phase` 同步出现 `"tailscale"`（`{scan_id, running:true, trigger, phase:"tailscale"}`）。前端 `SCAN_PHASE_LABELS` / `SCAN_PHASES` 建议加 `tailscale: 'Tailscale 同步'`。
 - SSE `device` 事件沿用既有结构 `{id, online, device:<完整 Device>, reason?}`：
   - tailnet 新节点首次出现且在线：reason=`online`（同时写 `seen` 与 `online` 设备历史事件）；新建但离线：无 reason 的 device 事件（created）。
   - tailnet 节点上线/下线：reason=`online`/`offline`；IP 变更后发 device 事件；用 `device.network === "tailnet"` 区分。
@@ -149,7 +150,7 @@
 - `GET /api/devices` 总 16 台 = LAN 9 + tailnet 7（同一宿主 dev-tm1604 两条：LAN `192.168.1.115` 与 tailnet `100.64.0.107`）。
 - `GET /api/system`（容器）：`degraded:false`；`capabilities.tailscale = {"available":true,"node_count":7,"tailnet":"example-tailnet.ts.net"}`；`tailscale = {available:true, backend_state:"Running", self_ip:"100.64.0.101", self_hostname:"lantern-host", self_dns_name:"lantern-host.example-tailnet.ts.net", tailnet:"example-tailnet.ts.net", tailnet_name:"example@example.com", magic_dns_suffix:"example-tailnet.ts.net", peer_count:7, online_count:6, last_sync_at:..., refresh_interval_sec:60}`。
 - 启动基线：首轮启动扫描发现的 9 台 LAN + 7 台 tailnet 均入库，`/api/notifications` 为空（无告警风暴）。
-- 手动扫描：`POST /api/scan` → SSE `scan` 阶段依次 `neighbor → arp → mdns → ssdp → tailscale → done`。
+- 手动扫描：`POST /api/scan` → SSE `scan` 阶段依次 `neighbor → arp → mdns → ssdp → tailscale → classify → done`。
 - WOL：对 tailnet 设备 `POST /api/devices/{id}/wol` → 400 `{"error":"Wake-on-LAN 不支持 Tailscale / tailnet 设备（仅支持局域网设备）"}`；LAN 设备 → 200 `{ok:true, ...}`。
 - CSV 导出：表头含 `...,type_source,network,tailnet_id,tailnet_dns_name,os,exit_node,tags`，tailnet 行 `network=tailnet`、`mac` 空。
 - 迁移兼容：只读 `docker cp` 运行中容器（18080，`lantern:latest`）的 `/data/lantern.db` 快照到临时目录，用新二进制在 18082 启动：迁移成功，9 台既有 LAN 设备及统计完整保留，新增 7 台 tailnet 设备（总 16）；原 18080 实例未停止/重启/修改，始终 HTTP 200。
