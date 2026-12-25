@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import type { LanternEvent } from '../api/types'
+import type { LanternEvent, MetricsEventPayload } from '../api/types'
 import { queryKeys } from './queries'
 
 export type SseStatus = 'connecting' | 'open' | 'closed'
@@ -70,6 +70,27 @@ export function useLanternEvents({ onEvent, onStatus }: UseLanternEventsOptions 
           void queryClient.invalidateQueries({ queryKey: queryKeys.system })
           void queryClient.invalidateQueries({ queryKey: queryKeys.health })
           break
+        case 'metrics': {
+          // Phase 2 metrics tick: payload { kind: "health|dns|speed|ipv6", at }.
+          const kind = (parsed.payload as MetricsEventPayload | undefined)?.kind
+          if (kind === 'health' || !kind) {
+            void queryClient.invalidateQueries({ queryKey: queryKeys.healthTargets })
+            void queryClient.invalidateQueries({ queryKey: ['health-summary'] })
+            void queryClient.invalidateQueries({ queryKey: ['health-series'] })
+          }
+          if (kind === 'dns' || !kind) {
+            void queryClient.invalidateQueries({ queryKey: ['dns-metrics'] })
+          }
+          if (kind === 'speed' || !kind) {
+            void queryClient.invalidateQueries({ queryKey: ['speed-metrics'] })
+          }
+          if (kind === 'ipv6' || !kind) {
+            void queryClient.invalidateQueries({ queryKey: queryKeys.ipv6 })
+          }
+          // Service catalog is derived from device data; refresh alongside metrics.
+          void queryClient.invalidateQueries({ queryKey: queryKeys.services })
+          break
+        }
         default:
           break
       }
@@ -81,7 +102,7 @@ export function useLanternEvents({ onEvent, onStatus }: UseLanternEventsOptions 
       onStatusRef.current?.(everOpened ? 'connecting' : 'connecting')
       source = new EventSource('/api/events')
 
-      const named = ['notification', 'device', 'scan', 'public_ip', 'upnp', 'heartbeat', 'hello'] as const
+      const named = ['notification', 'device', 'scan', 'public_ip', 'upnp', 'metrics', 'heartbeat', 'hello'] as const
       for (const name of named) {
         source.addEventListener(name, handle as EventListener)
       }

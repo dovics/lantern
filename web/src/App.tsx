@@ -17,6 +17,9 @@ import { ApiError, downloadDevicesExport, triggerScan, updateDevice, wakeOnLan }
 import { DeviceListView } from './components/DeviceListView'
 import { DegradedBanner } from './components/DegradedBanner'
 import { HistoryDrawer } from './components/HistoryDrawer'
+import { HealthView } from './components/HealthView'
+import { Ipv6View } from './components/Ipv6View'
+import { ServicesView } from './components/ServicesView'
 import { NavProvider, type NotificationTarget, useNav } from './components/NavContext'
 import { NotificationBell } from './components/NotificationBell'
 import { PortMappingsView } from './components/PortMappingsView'
@@ -284,6 +287,13 @@ function AppInner({
         void queryClient.invalidateQueries({ queryKey: queryKeys.notifications })
         void queryClient.invalidateQueries({ queryKey: queryKeys.health })
         void queryClient.invalidateQueries({ queryKey: queryKeys.portMappings })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.services })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.healthTargets })
+        void queryClient.invalidateQueries({ queryKey: ['health-summary'] })
+        void queryClient.invalidateQueries({ queryKey: ['health-series'] })
+        void queryClient.invalidateQueries({ queryKey: ['dns-metrics'] })
+        void queryClient.invalidateQueries({ queryKey: ['speed-metrics'] })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.ipv6 })
       }
     },
     [queryClient, settings, toast],
@@ -573,6 +583,12 @@ function AppInner({
               onExport={(f) => void handleExport(f)}
             />
           )}
+
+          {view === 'services' && <ServicesView devices={devices} demo={demo} />}
+
+          {view === 'health' && <HealthView devices={devices} demo={demo} />}
+
+          {view === 'ipv6' && <Ipv6View />}
 
           {view === 'upnp' && (
             <PortMappingsView

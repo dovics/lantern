@@ -1,0 +1,545 @@
+import { useMemo, useState } from 'react'
+import { AnimatePresence, motion } from 'framer-motion'
+import {
+  ArrowUpRight,
+  Copy,
+  ExternalLink,
+  Info,
+  Network,
+  RefreshCw,
+  Search,
+  Waypoints,
+  X,
+} from 'lucide-react'
+import { ApiError } from '../api/client'
+import type { Device, ServiceEntry } from '../api/types'
+import { useServicesQuery } from '../hooks/queries'
+import { deviceTitle } from '../lib/deviceMeta'
+import { SERVICE_KIND_META, SERVICE_KIND_ORDER, serviceKindMeta, sshCommand } from '../lib/phase2'
+import { useNav } from './NavContext'
+import { useToast } from './Toast'
+
+type NetFilter = 'all' | 'lan' | 'tailnet'
+
+interface ServicesViewProps {
+  devices: Device[]
+  demo: boolean
+}
+
+/** True when a failed request means "this backend does not implement Phase 2". */
+export function isBackendNotReady(err: unknown): boolean {
+  return err instanceof ApiError && (err.status === 404 || err.status === 501)
+}
+
+export function backendNotReadyText(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.status === 404) return '后端尚未提供该接口（404）——Phase 2 后端尚未就绪，更新后端后此处会自动出现数据。'
+    if (err.status === 503) return `后端接口暂不可用（503）：${err.message || '服务未启用'}`
+    if (err.status === 0) return '无法连接后端服务（当前可能为演示模式）。'
+  }
+  return 'Phase 2 后端尚未就绪。'
+}
+
+type CatalogFilter = 'all' | (typeof SERVICE_KIND_ORDER)[number]
+
+export function ServicesView({ devices, demo }: ServicesViewProps) {
+  const toast = useToast()
+  const nav = useNav()
+  const [filter, setFilter] = useState<CatalogFilter>('all')
+  const [net, setNet] = useState<NetFilter>('all')
+  const [search, setSearch] = useState('')
+
+  const query = useServicesQuery()
+  const services = useMemo(() => query.data?.services ?? [], [query.data])
+  const notReady = query.isError && (isBackendNotReady(query.error) || (query.error instanceof ApiError && query.error.status === 503))
+  const hardError = query.isError && !notReady
+
+  // Kind counts from the full list (backend by_kind first, computed fallback).
+  const kindCounts = useMemo(() => {
+    const counts: Record<string, number> = {}
+    for (const s of services) {
+      const k = s.kind && s.kind in SERVICE_KIND_META ? s.kind : 'other'
+      counts[k] = (counts[k] ?? 0) + 1
+    }
+    return counts
+  }, [services])
+
+  const deviceById = useMemo(() => {
+    const m = new Map<number, Device>()
+    for (const d of devices) m.set(d.id, d)
+    return m
+  }, [devices])
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return services.filter((s) => {
+      if (filter !== 'all' && (s.kind ?? 'other') !== filter) return false
+      if (net !== 'all') {
+        const network = s.network ?? deviceById.get(s.device_id)?.network ?? 'lan'
+        if (network !== net) return false
+      }
+      if (!q) return true
+      const hay = [s.label, s.device_name, s.ip, s.reason, s.kind, ...(s.ports ?? []).map(String)]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase()
+      return hay.includes(q)
+    })
+  }, [services, filter, net, search, deviceById])
+
+  const openService = (s: ServiceEntry) => {
+    if (!s.url) return
+    window.open(s.url, '_blank', 'noopener,noreferrer')
+  }
+
+  const copyText = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      toast.push(`已复制：${text}`, 'success')
+    } catch {
+      toast.push(`${text}（浏览器禁止访问剪贴板，请手动复制）`, 'warn')
+    }
+  }
+
+  const openDevice = (s: ServiceEntry) => {
+    const d = deviceById.get(s.device_id)
+    if (!d) return
+    nav.openDevice({ view: 'topology', deviceId: d.id, deviceName: deviceTitle(d) })
+  }
+
+  const total = services.length
+  const updated = query.data?.updated_at
+
+  return (
+    <div className="flex h-full min-h-0 flex-col gap-3" data-testid="services-view">
+      {/* Header */}
+      <div className="glass flex shrink-0 flex-wrap items-center gap-3 rounded-2xl px-4 py-3">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <span className="flex h-9 w-9 items-center justify-center rounded-xl border border-cyan-300/25 bg-cyan-400/10 text-cyan-200">
+            <Network size={17} />
+          </span>
+          <div className="min-w-0">
+            <div className="text-[14px] font-semibold text-slate-100">服务目录</div>
+            <div className="truncate text-[11px] text-slate-500">
+              发现 LAN / Tailscale 设备上提供 HTTP、SSH、NAS、打印机等服务的入口
+            </div>
+          </div>
+        </div>
+        <div className="ml-auto flex items-center gap-2">
+          {updated != null && (
+            <span className="hidden text-[10.5px] text-slate-600 sm:inline">
+              更新于 {new Date((updated > 1e12 ? updated : updated * 1000)).toLocaleTimeString()}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => void query.refetch()}
+            disabled={query.isFetching}
+            className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-1.5 text-[12px] text-slate-200 transition-colors hover:border-cyan-300/40 hover:text-cyan-100 disabled:opacity-50"
+            data-testid="services-refresh"
+          >
+            <RefreshCw size={13} className={query.isFetching ? 'animate-spin' : ''} />
+            刷新
+          </button>
+        </div>
+      </div>
+
+      {/* Filters */}
+      <div className="glass flex shrink-0 flex-col gap-2.5 rounded-2xl px-4 py-3">
+        <div className="flex flex-wrap items-center gap-1.5" data-testid="services-kind-filter">
+          <FilterPill active={filter === 'all'} onClick={() => setFilter('all')} label="全部" count={total} />
+          {SERVICE_KIND_ORDER.map((k) => {
+            const meta = SERVICE_KIND_META[k]
+            const Icon = meta.icon
+            const count = kindCounts[k] ?? 0
+            if (count === 0 && filter !== k) return null
+            return (
+              <FilterPill
+                key={k}
+                active={filter === k}
+                onClick={() => setFilter(k)}
+                label={meta.label}
+                count={count}
+                icon={<Icon size={12} style={{ color: meta.color }} />}
+                testId={`service-kind-${k}`}
+              />
+            )
+          })}
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1 rounded-xl border border-white/8 bg-white/[0.03] p-1">
+            {(
+              [
+                ['all', '全部网络', null],
+                ['lan', 'LAN', null],
+                ['tailnet', 'Tailscale', Waypoints],
+              ] as const
+            ).map(([key, label, Icon]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setNet(key)}
+                data-testid={`service-net-${key}`}
+                aria-pressed={net === key}
+                className={[
+                  'flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] transition-colors',
+                  net === key
+                    ? key === 'tailnet'
+                      ? 'bg-teal-400/18 text-teal-100 ring-1 ring-teal-300/35'
+                      : 'bg-cyan-400/16 text-cyan-100 ring-1 ring-cyan-300/35'
+                    : 'text-slate-400 hover:text-slate-200',
+                ].join(' ')}
+              >
+                {Icon && <Icon size={11} />}
+                {label}
+              </button>
+            ))}
+          </div>
+          <div className="relative ml-auto w-full max-w-[280px] min-w-[180px] flex-1 sm:flex-none">
+            <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-slate-500" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="搜索服务、设备、端口…"
+              data-testid="services-search"
+              className="w-full rounded-xl border border-white/10 bg-white/[0.04] py-1.5 pr-7 pl-8 text-[12px] text-slate-100 outline-none placeholder:text-slate-600 focus:border-cyan-300/50"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                className="absolute top-1/2 right-2 -translate-y-1/2 text-slate-500 hover:text-slate-200"
+                aria-label="清除搜索"
+              >
+                <X size={12} />
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Body */}
+      <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
+        {query.isLoading ? (
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {Array.from({ length: 6 }).map((_, i) => (
+              <div key={i} className="glass h-[150px] animate-pulse rounded-2xl opacity-60" />
+            ))}
+          </div>
+        ) : notReady ? (
+          <NotReadyCard
+            title={demo ? '后端不可达' : 'Phase 2 后端尚未就绪'}
+            text={demo ? '无法连接后端服务，服务目录在连接后端后可用。' : backendNotReadyText(query.error)}
+            onRetry={() => void query.refetch()}
+          />
+        ) : hardError ? (
+          <NotReadyCard
+            title="读取服务目录失败"
+            text={query.error instanceof Error ? query.error.message : '未知错误'}
+            onRetry={() => void query.refetch()}
+            tone="error"
+          />
+        ) : total === 0 ? (
+          <EmptyCard
+            title="尚未发现服务"
+            text="后端已连接，但暂未识别到可访问的服务。可在「设置」中开启 Web/SSH 探测，或稍后刷新扫描。"
+            onRetry={() => void query.refetch()}
+          />
+        ) : filtered.length === 0 ? (
+          <EmptyCard
+            title="没有符合条件的服务"
+            text="尝试清除搜索关键词或切换类型 / 网络过滤。"
+            onRetry={
+              filter !== 'all' || net !== 'all' || search
+                ? () => {
+                    setFilter('all')
+                    setNet('all')
+                    setSearch('')
+                  }
+                : undefined
+            }
+            retryLabel="清除过滤"
+          />
+        ) : (
+          <motion.div
+            layout
+            className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3"
+            data-testid="services-grid"
+          >
+            <AnimatePresence initial={false}>
+              {filtered.map((s) => {
+                const meta = serviceKindMeta(s.kind)
+                const Icon = meta.icon
+                const network = s.network ?? deviceById.get(s.device_id)?.network ?? 'lan'
+                const tailnet = network === 'tailnet'
+                const st = s.source ? sourceLabel(s.source) : null
+                return (
+                  <motion.article
+                    key={s.id}
+                    layout
+                    initial={{ opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, scale: 0.97 }}
+                    transition={{ duration: 0.18 }}
+                    data-service-id={s.id}
+                    data-service-kind={s.kind}
+                    data-service-network={network}
+                    className="glass group flex flex-col gap-2.5 rounded-2xl p-3.5 transition-colors hover:border-cyan-300/25"
+                  >
+                    <div className="flex items-start gap-3">
+                      <span
+                        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border"
+                        style={{
+                          borderColor: `${meta.color}40`,
+                          background: `${meta.color}18`,
+                          color: meta.color,
+                        }}
+                      >
+                        <Icon size={18} />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className="truncate text-[13px] font-semibold text-slate-100"
+                            title={s.label}
+                            data-testid="service-label"
+                          >
+                            {s.label || s.id}
+                          </span>
+                          <span
+                            className="shrink-0 rounded-full px-1.5 py-px text-[9.5px] font-medium"
+                            style={{ background: `${meta.color}1f`, color: meta.color }}
+                          >
+                            {meta.label}
+                          </span>
+                          {tailnet && (
+                            <span className="shrink-0 rounded-full bg-teal-400/15 px-1.5 py-px text-[9.5px] text-teal-200">
+                              Tailscale
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-400">
+                          <button
+                            type="button"
+                            onClick={() => openDevice(s)}
+                            disabled={!deviceById.has(s.device_id)}
+                            title={
+                              deviceById.has(s.device_id)
+                                ? '在拓扑图中定位该设备'
+                                : `${s.device_name || '设备'}（${s.ip || '无 IP'}）`
+                            }
+                            data-testid="service-device-link"
+                            className="flex min-w-0 items-center gap-1 truncate text-left text-cyan-200/90 underline-offset-2 hover:text-cyan-100 hover:underline disabled:cursor-default disabled:text-slate-400 disabled:no-underline"
+                          >
+                            <span className="truncate">{s.device_name || deviceById.get(s.device_id)?.hostname || '未知设备'}</span>
+                            <ArrowUpRight size={10} className="shrink-0 opacity-70" />
+                          </button>
+                          <span className="font-mono text-[10.5px] text-slate-500">{s.ip || '—'}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
+                      {(s.ports ?? []).length > 0 && (
+                        <span className="rounded-md border border-white/8 bg-white/[0.03] px-1.5 py-0.5 font-mono text-slate-300">
+                          :{(s.ports ?? []).join(', :')}
+                        </span>
+                      )}
+                      {s.protocol && (
+                        <span className="rounded-md bg-white/[0.04] px-1.5 py-0.5 font-mono text-slate-400">
+                          {s.protocol}
+                        </span>
+                      )}
+                      {st && (
+                        <span
+                          className="rounded-md bg-white/[0.04] px-1.5 py-0.5 text-slate-500"
+                          title={
+                            typeof s.confidence === 'number' ? `置信度 ${Math.round(s.confidence * 100)}%` : undefined
+                          }
+                        >
+                          {st}
+                          {typeof s.confidence === 'number' && s.confidence > 0 && s.confidence < 1
+                            ? ` · ${Math.round(s.confidence * 100)}%`
+                            : ''}
+                        </span>
+                      )}
+                    </div>
+
+                    {s.reason && (
+                      <p
+                        className="line-clamp-2 text-[11px] leading-relaxed text-slate-400"
+                        title={s.reason}
+                        data-testid="service-reason"
+                      >
+                        {s.reason}
+                      </p>
+                    )}
+
+                    <div className="mt-auto flex items-center gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => openService(s)}
+                        disabled={!s.url}
+                        title={s.url || '该服务没有可直接打开的 URL'}
+                        data-testid="service-open"
+                        className={[
+                          'flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[12px] font-semibold transition-all',
+                          s.url
+                            ? 'bg-gradient-to-r from-cyan-400 to-blue-500 text-slate-950 hover:opacity-90'
+                            : 'cursor-not-allowed border border-white/8 bg-white/[0.03] text-slate-600',
+                        ].join(' ')}
+                      >
+                        <ExternalLink size={12} /> 打开 ↗
+                      </button>
+                      {s.kind === 'ssh' && s.ip && (
+                        <button
+                          type="button"
+                          onClick={() => void copyText(sshCommand(s.ip, s.ports?.[0]))}
+                          className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-1.5 font-mono text-[11px] text-slate-300 hover:border-cyan-300/40 hover:text-cyan-100"
+                          title={`复制命令：${sshCommand(s.ip, s.ports?.[0])}`}
+                          data-testid="service-copy-ssh"
+                        >
+                          <Copy size={11} /> {sshCommand(s.ip, s.ports?.[0])}
+                        </button>
+                      )}
+                    </div>
+                  </motion.article>
+                )
+              })}
+            </AnimatePresence>
+          </motion.div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function FilterPill({
+  active,
+  onClick,
+  label,
+  count,
+  icon,
+  testId,
+}: {
+  active: boolean
+  onClick: () => void
+  label: string
+  count: number
+  icon?: React.ReactNode
+  testId?: string
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      data-testid={testId}
+      aria-pressed={active}
+      className={[
+        'flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] transition-colors',
+        active
+          ? 'bg-cyan-400/16 text-cyan-100 ring-1 ring-cyan-300/35'
+          : 'text-slate-400 hover:bg-white/[0.05] hover:text-slate-200',
+      ].join(' ')}
+    >
+      {icon}
+      <span className="whitespace-nowrap">{label}</span>
+      <span
+        className={[
+          'rounded-full px-1.5 py-px font-mono text-[10px]',
+          active ? 'bg-cyan-400/20 text-cyan-100' : 'bg-white/5 text-slate-500',
+        ].join(' ')}
+      >
+        {count}
+      </span>
+    </button>
+  )
+}
+
+function sourceLabel(source: string): string {
+  switch (source) {
+    case 'port':
+      return '端口探测'
+    case 'mdns':
+      return 'mDNS'
+    case 'ssdp':
+      return 'SSDP'
+    case 'type':
+      return '设备类型'
+    case 'http':
+      return 'HTTP 指纹'
+    default:
+      return source
+  }
+}
+
+function NotReadyCard({
+  title,
+  text,
+  onRetry,
+  tone = 'muted',
+}: {
+  title: string
+  text: string
+  onRetry: () => void
+  tone?: 'muted' | 'error'
+}) {
+  return (
+    <div className="flex h-full items-center justify-center p-6" data-testid="services-not-ready">
+      <div className="glass flex max-w-[460px] flex-col items-center gap-3 rounded-2xl px-7 py-8 text-center">
+        <div
+          className={[
+            'flex h-12 w-12 items-center justify-center rounded-full border',
+            tone === 'error'
+              ? 'border-rose-300/30 bg-rose-400/10 text-rose-200'
+              : 'border-cyan-300/25 bg-cyan-400/10 text-cyan-200',
+          ].join(' ')}
+        >
+          <Info size={22} />
+        </div>
+        <div className="text-[14.5px] font-semibold text-slate-100">{title}</div>
+        <div className="text-[12px] leading-relaxed text-slate-400">{text}</div>
+        <button
+          type="button"
+          onClick={onRetry}
+          className="mt-1 flex items-center gap-1.5 rounded-xl border border-white/12 bg-white/[0.04] px-4 py-1.5 text-[12px] text-slate-200 hover:border-cyan-300/40 hover:text-cyan-100"
+        >
+          <RefreshCw size={13} /> 重试
+        </button>
+      </div>
+    </div>
+  )
+}
+
+function EmptyCard({
+  title,
+  text,
+  onRetry,
+  retryLabel = '刷新',
+}: {
+  title: string
+  text: string
+  onRetry?: () => void
+  retryLabel?: string
+}) {
+  return (
+    <div className="flex h-full items-center justify-center p-6" data-testid="services-empty">
+      <div className="glass flex max-w-[440px] flex-col items-center gap-3 rounded-2xl px-7 py-8 text-center">
+        <div className="flex h-12 w-12 items-center justify-center rounded-full border border-cyan-300/25 bg-cyan-400/10 text-cyan-200">
+          <Network size={22} />
+        </div>
+        <div className="text-[14.5px] font-semibold text-slate-100">{title}</div>
+        <div className="text-[12px] leading-relaxed text-slate-400">{text}</div>
+        {onRetry && (
+          <button
+            type="button"
+            onClick={onRetry}
+            className="mt-1 flex items-center gap-1.5 rounded-xl border border-white/12 bg-white/[0.04] px-4 py-1.5 text-[12px] text-slate-200 hover:border-cyan-300/40 hover:text-cyan-100"
+          >
+            <RefreshCw size={13} /> {retryLabel}
+          </button>
+        )}
+      </div>
+    </div>
+  )
+}

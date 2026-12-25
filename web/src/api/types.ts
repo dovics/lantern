@@ -406,3 +406,269 @@ export type NotificationEventPayload =
   | { read_id: number }
   | { read_all: number }
   | { read_all?: number; read_id?: number }
+
+// ============================================================================
+// Phase 2: service catalog, network health, DNS, speed, IPv6 observation.
+// All of these are optional backend features — every consumer must tolerate
+// 404/503 and missing fields gracefully.
+// ============================================================================
+
+export type ServiceKind =
+  | 'web'
+  | 'nas'
+  | 'printer'
+  | 'ssh'
+  | 'rdp'
+  | 'router'
+  | 'media'
+  | 'iot'
+  | 'airplay'
+  | 'other'
+
+export interface ServiceEntry {
+  id: string
+  device_id: number
+  device_name: string
+  ip: string
+  network?: 'lan' | 'tailnet' | string
+  kind: ServiceKind | string
+  label: string
+  /** May be empty (e.g. non-web services) — then "打开" is disabled. */
+  url?: string
+  ports?: number[]
+  protocol?: string
+  source?: string
+  confidence?: number
+  reason?: string
+}
+
+export interface ServicesResponse {
+  services: ServiceEntry[]
+  count: number
+  by_kind?: Record<string, number>
+  devices_scanned?: number
+  updated_at?: number
+}
+
+export interface HealthTargetInfo {
+  device_id: number
+  name: string
+  ip: string
+  is_gateway: boolean
+  enabled: boolean
+  type?: string
+  network?: string
+}
+
+export interface HealthTargetsResponse {
+  targets: HealthTargetInfo[]
+  max_targets?: number
+  interval_sec?: number
+  updated_at?: number
+}
+
+export type HealthStatus = 'ok' | 'warn' | 'down' | 'unknown'
+
+export interface HealthSummaryTarget {
+  device_id: number
+  name: string
+  ip: string
+  is_gateway: boolean
+  last_ts?: number
+  last_rtt_ms?: number | null
+  last_loss_pct?: number | null
+  avg_ms?: number | null
+  p95_ms?: number | null
+  loss_pct?: number | null
+  status?: HealthStatus | string
+}
+
+export interface HealthSummaryResponse {
+  range?: string
+  targets: HealthSummaryTarget[]
+  updated_at?: number
+}
+
+export interface HealthSeriesPoint {
+  ts: number
+  rtt_avg_ms?: number | null
+  rtt_min_ms?: number | null
+  rtt_max_ms?: number | null
+  jitter_ms?: number | null
+  loss_pct?: number | null
+  source?: 'icmp' | 'tcp' | string
+}
+
+export interface HealthSeriesSummary {
+  avg_ms?: number | null
+  min_ms?: number | null
+  max_ms?: number | null
+  p95_ms?: number | null
+  loss_pct?: number | null
+  samples?: number
+  last_ts?: number
+}
+
+export interface HealthSeriesResponse {
+  target_ip?: string
+  device_id?: number
+  range?: string
+  from?: number
+  to?: number
+  interval_sec?: number
+  points: HealthSeriesPoint[]
+  summary?: HealthSeriesSummary
+}
+
+export interface HealthCheckResponse {
+  accepted?: boolean
+  running?: boolean
+  error?: string
+}
+
+export interface DnsPoint {
+  ts: number
+  ok: boolean
+  duration_ms?: number | null
+}
+
+export interface DnsDomainSummary {
+  ok_pct?: number | null
+  avg_ms?: number | null
+  p95_ms?: number | null
+  failures?: number
+  last_ok?: boolean | null
+  last_error?: string
+}
+
+export interface DnsDomainSeries {
+  domain: string
+  points: DnsPoint[]
+  summary?: DnsDomainSummary
+}
+
+export interface DnsMetricsResponse {
+  range?: string
+  from?: number
+  to?: number
+  resolver?: string
+  interval_sec?: number
+  last_run_at?: number
+  series: DnsDomainSeries[]
+}
+
+export interface DnsTestResult {
+  domain: string
+  ok: boolean
+  duration_ms?: number
+  ips?: string[]
+  error?: string
+}
+
+export interface DnsTestResponse {
+  resolver?: string
+  results: DnsTestResult[]
+  ran_at?: number
+}
+
+export interface SpeedPoint {
+  ts: number
+  mbps?: number | null
+  ttfb_ms?: number | null
+  duration_ms?: number | null
+  bytes?: number | null
+  ok: boolean
+  error?: string
+}
+
+export interface SpeedSummary {
+  avg_mbps?: number | null
+  max_mbps?: number | null
+  min_mbps?: number | null
+  samples?: number
+}
+
+export interface SpeedMetricsResponse {
+  range?: string
+  from?: number
+  to?: number
+  url?: string
+  interval_sec?: number
+  running?: boolean
+  last_run_at?: number
+  last_error?: string
+  latest?: SpeedPoint | null
+  series: SpeedPoint[]
+  summary?: SpeedSummary
+}
+
+export interface SpeedTestStartResponse {
+  accepted?: boolean
+  running?: boolean
+  error?: string
+  code?: string
+}
+
+export interface Ipv6Address {
+  iface: string
+  addr: string
+  scope?: string
+}
+
+export interface Ipv6Listener {
+  proto: string
+  bind?: string
+  port: number
+  wildcard?: boolean
+}
+
+export interface Ipv6HostInfo {
+  global_available?: boolean
+  addresses?: Ipv6Address[]
+  global_ips?: string[]
+  listening?: Ipv6Listener[]
+  listening_wildcard_count?: number
+}
+
+export interface Ipv6DeviceInfo {
+  device_id: number
+  name?: string
+  ip?: string
+  mac?: string
+  link_local?: string[]
+  global?: string[]
+  ula?: string[]
+}
+
+export interface Ipv6Neighbor {
+  mac?: string
+  addr: string
+}
+
+export type Ipv6Risk = 'none' | 'low' | 'medium' | 'high'
+
+export interface Ipv6Summary {
+  devices_with_global?: number
+  devices_with_link_local?: number
+  wildcard_v6_listeners?: number
+  exposed_risk?: Ipv6Risk | string
+}
+
+export interface Ipv6MetricsResponse {
+  available?: boolean
+  reason?: string
+  checked_at?: number
+  interval_sec?: number
+  host?: Ipv6HostInfo
+  devices?: Ipv6DeviceInfo[]
+  neighbors_without_device?: Ipv6Neighbor[]
+  summary?: Ipv6Summary
+  notes?: string[]
+  recommendations?: string[]
+}
+
+/** SSE `metrics` event payload. */
+export interface MetricsEventPayload {
+  kind?: 'health' | 'dns' | 'speed' | 'ipv6' | string
+  at?: number
+}

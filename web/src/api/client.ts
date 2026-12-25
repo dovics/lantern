@@ -248,3 +248,133 @@ export async function renewPortMapping(id: number): Promise<PortMapping> {
 }
 
 export type { NotificationItem }
+
+// --- Phase 2: services, network health, DNS, speed, IPv6 ---
+
+import type {
+  DnsMetricsResponse,
+  DnsTestResponse,
+  HealthCheckResponse,
+  HealthSeriesResponse,
+  HealthSummaryResponse,
+  HealthTargetsResponse,
+  Ipv6MetricsResponse,
+  ServicesResponse,
+  SpeedMetricsResponse,
+  SpeedTestStartResponse,
+} from './types'
+
+/**
+ * Phase 2 endpoints are optional. Older backends have no such routes and may
+ * answer with the SPA HTML fallback (HTTP 200 text/html) — treat any non-object
+ * payload as "endpoint not implemented" so the UI shows its graceful empty state.
+ */
+async function p2Request<T>(path: string, init?: RequestInit): Promise<T> {
+  const data = await request<T>(path, init)
+  if (data == null || typeof data !== 'object') {
+    throw new ApiError(404, 'Phase 2 API 尚未就绪', undefined)
+  }
+  return data
+}
+
+export async function fetchServices(params?: { network?: string; kind?: string }): Promise<ServicesResponse> {
+  const q = new URLSearchParams()
+  if (params?.network && params.network !== 'all') q.set('network', params.network)
+  if (params?.kind && params.kind !== 'all') q.set('kind', params.kind)
+  const qs = q.toString()
+  const data = await p2Request<ServicesResponse>(`/api/services${qs ? `?${qs}` : ''}`)
+  return {
+    services: Array.isArray(data?.services) ? data.services : [],
+    count: data?.count ?? (Array.isArray(data?.services) ? data.services.length : 0),
+    by_kind: data?.by_kind,
+    devices_scanned: data?.devices_scanned,
+    updated_at: data?.updated_at,
+  }
+}
+
+export async function fetchHealthTargets(): Promise<HealthTargetsResponse> {
+  const data = await p2Request<HealthTargetsResponse>('/api/metrics/health/targets')
+  return {
+    targets: Array.isArray(data?.targets) ? data.targets : [],
+    max_targets: data?.max_targets,
+    interval_sec: data?.interval_sec,
+    updated_at: data?.updated_at,
+  }
+}
+
+export async function saveHealthTargets(deviceIds: number[]): Promise<HealthTargetsResponse> {
+  const data = await p2Request<HealthTargetsResponse>('/api/metrics/health/targets', {
+    method: 'PUT',
+    body: JSON.stringify({ device_ids: deviceIds }),
+  })
+  return {
+    targets: Array.isArray(data?.targets) ? data.targets : [],
+    max_targets: data?.max_targets,
+    interval_sec: data?.interval_sec,
+    updated_at: data?.updated_at,
+  }
+}
+
+export async function runHealthCheck(): Promise<HealthCheckResponse> {
+  return request<HealthCheckResponse>('/api/metrics/health/check', { method: 'POST' })
+}
+
+export async function fetchHealthSummary(range: string): Promise<HealthSummaryResponse> {
+  const data = await p2Request<HealthSummaryResponse>(`/api/metrics/health/summary?range=${encodeURIComponent(range)}`)
+  return { range: data?.range ?? range, targets: Array.isArray(data?.targets) ? data.targets : [], updated_at: data?.updated_at }
+}
+
+export async function fetchHealthSeries(
+  target: { deviceId?: number; targetIp?: string },
+  range: string,
+): Promise<HealthSeriesResponse> {
+  const q = new URLSearchParams()
+  if (target.deviceId != null) q.set('device_id', String(target.deviceId))
+  else if (target.targetIp) q.set('target_ip', target.targetIp)
+  q.set('range', range)
+  const data = await p2Request<HealthSeriesResponse>(`/api/metrics/health/series?${q.toString()}`)
+  return { ...data, points: Array.isArray(data?.points) ? data.points : [] }
+}
+
+export async function fetchDnsMetrics(range: string): Promise<DnsMetricsResponse> {
+  const data = await p2Request<DnsMetricsResponse>(`/api/metrics/dns?range=${encodeURIComponent(range)}`)
+  return { ...data, series: Array.isArray(data?.series) ? data.series : [] }
+}
+
+export async function runDnsTest(): Promise<DnsTestResponse> {
+  const data = await p2Request<DnsTestResponse>('/api/metrics/dns/test', { method: 'POST' })
+  return { ...data, results: Array.isArray(data?.results) ? data.results : [] }
+}
+
+export async function fetchSpeedMetrics(range: string): Promise<SpeedMetricsResponse> {
+  const data = await p2Request<SpeedMetricsResponse>(`/api/metrics/speed?range=${encodeURIComponent(range)}`)
+  return { ...data, series: Array.isArray(data?.series) ? data.series : [] }
+}
+
+export async function startSpeedTest(): Promise<SpeedTestStartResponse> {
+  return request<SpeedTestStartResponse>('/api/metrics/speed/test', { method: 'POST' })
+}
+
+export async function fetchIpv6Metrics(): Promise<Ipv6MetricsResponse> {
+  const data = await p2Request<Ipv6MetricsResponse>('/api/metrics/ipv6')
+  return {
+    ...data,
+    host: data?.host ?? {},
+    devices: Array.isArray(data?.devices) ? data.devices : [],
+    neighbors_without_device: Array.isArray(data?.neighbors_without_device) ? data.neighbors_without_device : [],
+    notes: Array.isArray(data?.notes) ? data.notes : [],
+    recommendations: Array.isArray(data?.recommendations) ? data.recommendations : [],
+  }
+}
+
+export async function runIpv6Check(): Promise<Ipv6MetricsResponse> {
+  const data = await p2Request<Ipv6MetricsResponse>('/api/metrics/ipv6/check', { method: 'POST' })
+  return {
+    ...data,
+    host: data?.host ?? {},
+    devices: Array.isArray(data?.devices) ? data.devices : [],
+    neighbors_without_device: Array.isArray(data?.neighbors_without_device) ? data.neighbors_without_device : [],
+    notes: Array.isArray(data?.notes) ? data.notes : [],
+    recommendations: Array.isArray(data?.recommendations) ? data.recommendations : [],
+  }
+}

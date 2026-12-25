@@ -1,7 +1,10 @@
 import {
   Activity,
   AlertTriangle,
+  Boxes,
   Globe,
+  Globe2,
+  HeartPulse,
   List,
   Network,
   Radar,
@@ -13,11 +16,14 @@ import type { LucideIcon } from 'lucide-react'
 import type { ScanStatus, TailscaleSystemStatus } from '../api/types'
 import { parseServerTime, relativeFromDate, scanPhaseLabel } from '../lib/deviceMeta'
 
-export type ViewKey = 'topology' | 'devices' | 'upnp' | 'settings'
+export type ViewKey = 'topology' | 'devices' | 'services' | 'health' | 'ipv6' | 'upnp' | 'settings'
 
 export const VIEWS: { key: ViewKey; label: string; icon: LucideIcon; hint: string }[] = [
   { key: 'topology', label: '拓扑图', icon: Network, hint: '设备地图' },
   { key: 'devices', label: '设备列表', icon: List, hint: '台账' },
+  { key: 'services', label: '服务目录', icon: Boxes, hint: '服务入口' },
+  { key: 'health', label: '网络健康', icon: HeartPulse, hint: '延迟/测速' },
+  { key: 'ipv6', label: 'IPv6 观测', icon: Globe2, hint: '暴露面' },
   { key: 'upnp', label: 'UPnP 映射', icon: SlidersHorizontal, hint: '端口转发' },
   { key: 'settings', label: '设置', icon: Settings, hint: '配置' },
 ]
@@ -39,7 +45,7 @@ export function Sidebar({ active, onChange, deviceCount, unread, scan, degraded,
   const lastDate = parseServerTime(scan?.last_scan_at)
 
   return (
-    <nav className="glass flex w-[68px] shrink-0 flex-col items-center gap-1.5 rounded-2xl py-4 xl:w-[204px] xl:items-stretch xl:px-3">
+    <nav className="glass flex w-[68px] shrink-0 flex-col items-center gap-1 rounded-2xl py-3.5 xl:w-[204px] xl:items-stretch xl:px-3">
       <div className="mb-2 hidden px-2 text-[10px] font-semibold tracking-[0.2em] text-slate-500 uppercase xl:block">
         导航
       </div>
@@ -55,7 +61,7 @@ export function Sidebar({ active, onChange, deviceCount, unread, scan, degraded,
             aria-label={v.label}
             aria-current={isActive ? 'page' : undefined}
             className={[
-              'group relative flex items-center gap-3 rounded-xl px-3 py-2.5 transition-all',
+              'group relative flex items-center gap-3 rounded-xl px-3 py-2 transition-all',
               'justify-center xl:justify-start',
               isActive
                 ? 'bg-gradient-to-r from-cyan-400/18 to-blue-500/8 text-cyan-100 ring-1 ring-cyan-300/35'
@@ -75,7 +81,7 @@ export function Sidebar({ active, onChange, deviceCount, unread, scan, degraded,
             {v.key === 'topology' && unread > 0 && (
               <span className="absolute top-1 right-1 hidden h-1.5 w-1.5 rounded-full bg-cyan-300 xl:block" />
             )}
-            <span className="hidden text-[10px] text-slate-600 xl:block">{v.hint}</span>
+            <span className="hidden text-[10px] text-slate-600 2xl:block">{v.hint}</span>
           </button>
         )
       })}

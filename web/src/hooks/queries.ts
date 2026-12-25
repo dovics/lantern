@@ -2,6 +2,13 @@ import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import {
   ApiError,
   fetchDeviceEvents,
+  fetchDnsMetrics,
+  fetchHealthSeries,
+  fetchHealthSummary,
+  fetchHealthTargets,
+  fetchIpv6Metrics,
+  fetchServices,
+  fetchSpeedMetrics,
   fetchDeviceIPs,
   fetchDevices,
   fetchHealth,
@@ -24,6 +31,14 @@ export const queryKeys = {
   deviceIPs: ['device-ips'] as const,
   deviceIPsFor: (id: number) => ['device-ips', id] as const,
   settings: ['settings'] as const,
+  // Phase 2
+  services: ['services'] as const,
+  healthTargets: ['health-targets'] as const,
+  healthSummary: (range: string) => ['health-summary', range] as const,
+  healthSeries: (targetKey: string, range: string) => ['health-series', targetKey, range] as const,
+  dns: (range: string) => ['dns-metrics', range] as const,
+  speed: (range: string) => ['speed-metrics', range] as const,
+  ipv6: ['ipv6-metrics'] as const,
 }
 
 /** True when a query failed because the backend could not be reached at all. */
@@ -122,6 +137,80 @@ export function useDeviceIPsQuery(id: number | null) {
     queryKey: queryKeys.deviceIPsFor(id ?? 0),
     queryFn: () => fetchDeviceIPs(id as number),
     enabled: id != null,
+    staleTime: 30_000,
+    retry: 0,
+  })
+}
+
+// --- Phase 2 query hooks ---
+
+export function useServicesQuery() {
+  return useQuery({
+    queryKey: queryKeys.services,
+    queryFn: () => fetchServices(),
+    refetchInterval: 60_000,
+    staleTime: 10_000,
+    retry: 0,
+  })
+}
+
+export function useHealthTargetsQuery() {
+  return useQuery({
+    queryKey: queryKeys.healthTargets,
+    queryFn: fetchHealthTargets,
+    refetchInterval: 60_000,
+    staleTime: 10_000,
+    retry: 0,
+  })
+}
+
+export function useHealthSummaryQuery(range: string) {
+  return useQuery({
+    queryKey: queryKeys.healthSummary(range),
+    queryFn: () => fetchHealthSummary(range),
+    refetchInterval: 60_000,
+    staleTime: 10_000,
+    retry: 0,
+  })
+}
+
+export function useHealthSeriesQuery(target: { deviceId?: number; targetIp?: string } | null, range: string) {
+  const key = target ? (target.deviceId != null ? `d${target.deviceId}` : `ip${target.targetIp ?? ''}`) : 'none'
+  return useQuery({
+    queryKey: queryKeys.healthSeries(key, range),
+    queryFn: () => fetchHealthSeries(target ?? {}, range),
+    enabled: target != null,
+    refetchInterval: 60_000,
+    staleTime: 10_000,
+    retry: 0,
+  })
+}
+
+export function useDnsMetricsQuery(range: string) {
+  return useQuery({
+    queryKey: queryKeys.dns(range),
+    queryFn: () => fetchDnsMetrics(range),
+    refetchInterval: 60_000,
+    staleTime: 10_000,
+    retry: 0,
+  })
+}
+
+export function useSpeedMetricsQuery(range: string) {
+  return useQuery({
+    queryKey: queryKeys.speed(range),
+    queryFn: () => fetchSpeedMetrics(range),
+    refetchInterval: (query) => (query.state.data?.running ? 2_500 : 60_000),
+    staleTime: 5_000,
+    retry: 0,
+  })
+}
+
+export function useIpv6MetricsQuery() {
+  return useQuery({
+    queryKey: queryKeys.ipv6,
+    queryFn: fetchIpv6Metrics,
+    refetchInterval: 5 * 60_000,
     staleTime: 30_000,
     retry: 0,
   })
