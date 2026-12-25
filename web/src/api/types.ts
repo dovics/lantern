@@ -35,16 +35,58 @@ export interface Device {
   // older backends omit them, so all consumers must tolerate undefined) ---
   /** Human-readable (Chinese) reason for the inferred type, e.g. "厂商 Apple + 62078/iPhone 同步端口". */
   type_reason?: string
+  /** Coarse 0..1 confidence for the inferred type (1 when manually pinned). */
+  type_confidence?: number
   /** Open TCP ports observed during a scan. */
   open_ports?: number[]
   /** Device model from SSDP/UPnP description, when available. */
   model?: string
-  /** Network segment the device was seen on. */
+  /**
+   * Network the device was discovered on: "lan" (default, MAC-keyed) or
+   * "tailnet" (Tailscale peer, keyed by tailnet_id; mac is "" and ip is 100.x).
+   * Older backends omit this field — treat undefined as "lan".
+   */
   network?: 'lan' | 'tailnet'
-  /** Node id on the tailnet (when network === 'tailnet'). */
-  tailnet_node_id?: string
-  /** Operating system guess (e.g. from hostname/TTL/mDNS). */
+  /** Stable Tailscale node id (Peer.ID) for tailnet devices. */
+  tailnet_id?: string
+  /** MagicDNS name without the trailing dot, e.g. dev-tm1604.example-tailnet.ts.net. */
+  tailnet_dns_name?: string
+  /** Operating system: linux / windows / macOS / iOS / android (Tailscale OS or LAN guess). */
   os?: string
+  /** True when the tailnet node is currently used as an exit node. */
+  exit_node?: boolean
+  /** Tailscale ACL tags, e.g. ["tag:server"]. */
+  tags?: string[]
+  /** Legacy alias kept for older frontend drafts; prefer tailnet_id. */
+  tailnet_node_id?: string
+}
+
+/** `capabilities.tailscale` from /api/health and /api/system (optional enhancement). */
+export interface TailscaleCapability {
+  available: boolean
+  reason?: string
+  /** Tailnet peer count (excludes the local node itself). */
+  node_count?: number
+  /** MagicDNS suffix / tailnet name when known, e.g. example-tailnet.ts.net. */
+  tailnet?: string
+}
+
+/** `/api/system` tailscale summary — only present when the monitor is running. */
+export interface TailscaleSystemStatus {
+  available: boolean
+  reason?: string
+  backend_state?: string
+  self_ip?: string
+  self_hostname?: string
+  self_dns_name?: string
+  tailnet?: string
+  tailnet_name?: string
+  magic_dns_suffix?: string
+  peer_count?: number
+  online_count?: number
+  last_sync_at?: number
+  error?: string
+  refresh_interval_sec?: number
 }
 
 export interface NotificationItem {
@@ -163,6 +205,8 @@ export interface Capabilities {
   ssdp: Capability
   tcp_probe: Capability
   upnp: Capability
+  /** Optional (older backends omit it): Tailscale tailnet discovery status. */
+  tailscale?: TailscaleCapability
   raw_sockets: boolean
   degraded: boolean
   reasons?: string[]
@@ -250,6 +294,8 @@ export interface SystemResponse {
   scan?: ScanStatus
   network?: NetworkStatus
   upnp?: UpnpSystemStatus
+  /** Present only when the monitor is running (older/placeholder backends omit it). */
+  tailscale?: TailscaleSystemStatus
   device_count: number
   online_count: number
   subscribers: number

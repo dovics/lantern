@@ -3,11 +3,14 @@ import {
   Copy,
   FileJson,
   FileSpreadsheet,
+  Globe,
   History,
   Pencil,
   Power,
   Search,
   Tag,
+  Waypoints,
+  WifiOff,
 } from 'lucide-react'
 import type { Device, DeviceType } from '../api/types'
 import {
@@ -18,6 +21,9 @@ import {
   formatDuration,
   formatTime,
   isManualType,
+  isTailnet,
+  osIcon,
+  osLabel,
   relativeTime,
   typeHintText,
 } from '../lib/deviceMeta'
@@ -52,6 +58,22 @@ export function DeviceListView({
   const [query, setQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'offline'>('all')
   const [typeFilter, setTypeFilter] = useState<'all' | DeviceType>('all')
+  const [netFilter, setNetFilter] = useState<'all' | 'lan' | 'tailnet'>('all')
+
+  const lanCount = useMemo(() => devices.filter((d) => !isTailnet(d)).length, [devices])
+  const tailnetCount = useMemo(() => devices.filter((d) => isTailnet(d)).length, [devices])
+
+  // LAN devices whose hostname also appears on a tailnet node (same physical
+  // machine discovered twice — shown side by side, never merged).
+  const lanHostnames = useMemo(() => {
+    const m = new Map<string, string>()
+    for (const d of devices) {
+      if (isTailnet(d)) continue
+      const h = (d.hostname || '').trim().toLowerCase()
+      if (h && h.length >= 3) m.set(h, deviceTitle(d))
+    }
+    return m
+  }, [devices])
 
   const typeCounts = useMemo(() => {
     const m = new Map<DeviceType, number>()
@@ -65,19 +87,36 @@ export function DeviceListView({
       .filter((d) => (statusFilter === 'all' ? true : statusFilter === 'online' ? d.online : !d.online))
       .filter((d) => (typeFilter === 'all' ? true : d.type === typeFilter))
       .filter((d) =>
+        netFilter === 'all' ? true : netFilter === 'tailnet' ? isTailnet(d) : !isTailnet(d),
+      )
+      .filter((d) =>
         !q
           ? true
-          : [d.name, d.hostname, d.ip, d.mac, d.vendor, d.note, d.services?.join(' '), deviceMeta(d.type).label]
+          : [
+              d.name,
+              d.hostname,
+              d.ip,
+              d.mac,
+              d.vendor,
+              d.note,
+              d.os,
+              d.model,
+              d.tailnet_dns_name,
+              d.tailnet_id,
+              d.services?.join(' '),
+              deviceMeta(d.type).label,
+            ]
               .join(' ')
               .toLowerCase()
               .includes(q),
       )
       .sort(
         (a, b) =>
+          Number(isTailnet(a)) - Number(isTailnet(b)) ||
           Number(b.is_gateway) - Number(a.is_gateway) ||
           a.ip.localeCompare(b.ip, undefined, { numeric: true }),
       )
-  }, [devices, statusFilter, typeFilter, query])
+  }, [devices, statusFilter, typeFilter, netFilter, query])
 
   return (
     <div className="glass flex h-full flex-col overflow-hidden rounded-2xl">
@@ -86,10 +125,41 @@ export function DeviceListView({
           <div className="text-[14px] font-semibold text-slate-100">设备台账</div>
           <div className="mt-0.5 text-[11px] text-slate-500">
             共 {devices.length} 台设备 · {devices.filter((d) => d.online).length} 台在线
+            {tailnetCount > 0 ? ` · 局域网 ${lanCount} · Tailscale ${tailnetCount}` : ''}
             {demo ? ' · 演示数据' : ''}
           </div>
         </div>
         <div className="flex-1" />
+        {tailnetCount > 0 && (
+          <div className="flex rounded-xl border border-white/10 bg-white/[0.03] p-0.5" role="group" aria-label="网络筛选">
+            {(
+              [
+                { k: 'all', label: '全部网络' },
+                { k: 'lan', label: `局域网 ${lanCount}` },
+                { k: 'tailnet', label: `Tailscale ${tailnetCount}` },
+              ] as const
+            ).map((f) => (
+              <button
+                key={f.k}
+                type="button"
+                onClick={() => setNetFilter(f.k)}
+                aria-pressed={netFilter === f.k}
+                className={[
+                  'flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] transition-colors',
+                  netFilter === f.k
+                    ? f.k === 'tailnet'
+                      ? 'bg-teal-400/18 text-teal-100'
+                      : 'bg-cyan-400/18 text-cyan-100'
+                    : 'text-slate-400 hover:text-slate-200',
+                ].join(' ')}
+              >
+                {f.k === 'lan' && <Globe size={11} />}
+                {f.k === 'tailnet' && <Waypoints size={11} />}
+                {f.label}
+              </button>
+            ))}
+          </div>
+        )}
         <div className="flex rounded-xl border border-white/10 bg-white/[0.03] p-0.5" role="group" aria-label="在线状态筛选">
           {(['all', 'online', 'offline'] as const).map((f) => (
             <button
@@ -194,35 +264,62 @@ export function DeviceListView({
                 const meta = deviceMeta(d.type)
                 const Icon = meta.icon
                 const manual = isManualType(d)
+                const tailnet = isTailnet(d)
+                const osName = osLabel(d.os)
+                const OsIcon = osIcon(d.os)
                 const hint = typeHintText(d)
                 const extras = deviceExtras(d)
+                const dupLanTitle = tailnet && !d.name && d.hostname ? lanHostnames.get(d.hostname.trim().toLowerCase()) : undefined
                 const uptime =
                   d.current_uptime_seconds ??
                   (d.online && d.online_since ? Math.max(0, Math.floor(Date.now() / 1000) - d.online_since) : 0)
                 return (
                   <tr
                     key={d.id}
-                    className="cursor-pointer border-t border-white/5 hover:bg-white/[0.03]"
+                    className={[
+                      'cursor-pointer border-t border-white/5 hover:bg-white/[0.03]',
+                      tailnet ? 'bg-teal-400/[0.025] hover:bg-teal-400/[0.055]' : '',
+                    ].join(' ')}
+                    data-network={tailnet ? 'tailnet' : 'lan'}
+                    data-device-id={d.id}
                     onClick={() => onViewHistory(d)}
                   >
                     <td className="px-5 py-3">
                       <div className="flex items-center gap-2.5">
-                        <span
-                          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border-2"
-                          style={{
-                            borderColor: d.online ? `${meta.color}88` : '#47556955',
-                            background: d.online ? `${meta.color}1f` : '#47556914',
-                            boxShadow: d.online ? `0 0 14px -4px ${meta.color}88` : undefined,
-                          }}
-                          aria-label={`类型：${meta.label}`}
-                        >
-                          <Icon size={17} strokeWidth={2.1} style={{ color: d.online ? meta.color : '#64748b' }} />
+                        <span className="relative shrink-0">
+                          <span
+                            className="flex h-9 w-9 items-center justify-center rounded-xl border-2"
+                            style={{
+                              borderColor: d.online ? `${meta.color}88` : '#47556955',
+                              background: d.online ? `${meta.color}1f` : '#47556914',
+                              boxShadow: d.online ? `0 0 14px -4px ${meta.color}88` : undefined,
+                            }}
+                            aria-label={`类型：${meta.label}`}
+                          >
+                            <Icon size={17} strokeWidth={2.1} style={{ color: d.online ? meta.color : '#64748b' }} />
+                          </span>
+                          {tailnet && (
+                            <span
+                              className="absolute -top-1.5 -right-1.5 flex h-4 w-4 items-center justify-center rounded-full border border-teal-300/60 bg-ink-900 text-teal-200"
+                              title={`Tailscale${osName ? ` · ${osName}` : ''}`}
+                            >
+                              <OsIcon size={9} strokeWidth={2.2} />
+                            </span>
+                          )}
                         </span>
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5 truncate font-medium text-slate-100">
                             {deviceTitle(d)}
                             {d.is_gateway && (
                               <span className="rounded bg-cyan-400/15 px-1.5 py-px text-[9.5px] text-cyan-200">网关</span>
+                            )}
+                            {tailnet && (
+                              <span
+                                className="inline-flex items-center gap-0.5 rounded bg-teal-400/15 px-1.5 py-px text-[9.5px] font-semibold text-teal-200"
+                                title={`Tailscale tailnet 节点${osName ? ` · ${osName}` : ''}${d.tailnet_dns_name ? ` · ${d.tailnet_dns_name}` : ''}`}
+                              >
+                                <Waypoints size={9} /> Tailscale
+                              </span>
                             )}
                             {manual && (
                               <span
@@ -233,14 +330,33 @@ export function DeviceListView({
                               </span>
                             )}
                           </div>
-                          <div className="truncate text-[11px] text-slate-500" title={d.note}>
-                            {d.note || d.hostname || '—'}
-                            {(d.services?.length ?? 0) > 0 && (
-                              <span className="ml-1.5 font-mono text-[10px] text-slate-600">
-                                {d.services.slice(0, 3).join(' · ')}
-                              </span>
+                          <div className="truncate text-[11px] text-slate-500" title={d.note || d.hostname}>
+                            {tailnet ? (
+                              <>
+                                {[osName, d.exit_node ? 'Exit Node' : '', d.hostname].filter(Boolean).join(' · ') || '—'}
+                                {d.tags && d.tags.length > 0 && (
+                                  <span className="ml-1.5 font-mono text-[10px] text-teal-300/70">{d.tags.join(' ')}</span>
+                                )}
+                              </>
+                            ) : (
+                              <>
+                                {d.note || d.hostname || '—'}
+                                {(d.services?.length ?? 0) > 0 && (
+                                  <span className="ml-1.5 font-mono text-[10px] text-slate-600">
+                                    {d.services.slice(0, 3).join(' · ')}
+                                  </span>
+                                )}
+                              </>
                             )}
                           </div>
+                          {dupLanTitle && (
+                            <div
+                              className="mt-0.5 truncate text-[10px] text-teal-300/65"
+                              title={`同名主机也出现在局域网设备中（${dupLanTitle}）；同一物理机在 LAN 与 tailnet 各有一条记录，不自动合并`}
+                            >
+                              也可能对应局域网设备 {dupLanTitle}
+                            </div>
+                          )}
                           {(hint || extras.length > 0) && (
                             <div
                               className="mt-0.5 truncate text-[10px] text-slate-500"
@@ -256,9 +372,26 @@ export function DeviceListView({
                     </td>
                     <td className="px-3 py-3 font-mono text-[11.5px] text-slate-300">
                       <div>{d.ip || '—'}</div>
-                      <div className="text-[10.5px] text-slate-500">{d.mac}</div>
+                      {d.mac ? (
+                        <div className="text-[10.5px] text-slate-500">{d.mac}</div>
+                      ) : tailnet ? (
+                        <div className="text-[10.5px] text-teal-300/60" title={d.tailnet_dns_name || d.tailnet_id}>
+                          {d.tailnet_dns_name || 'Tailscale（无 MAC）'}
+                        </div>
+                      ) : (
+                        <div className="text-[10.5px] text-slate-600">—</div>
+                      )}
                     </td>
-                    <td className="px-3 py-3 text-[12px] text-slate-400">{d.vendor || '—'}</td>
+                    <td className="px-3 py-3 text-[12px] text-slate-400">
+                      {tailnet ? (
+                        <span className="inline-flex items-center gap-1 text-teal-200/80">
+                          <OsIcon size={12} className="text-teal-300/80" />
+                          {osName || 'Tailscale'}
+                        </span>
+                      ) : (
+                        d.vendor || '—'
+                      )}
+                    </td>
                     <td className="px-3 py-3">
                       <select
                         value={d.type}
@@ -312,8 +445,12 @@ export function DeviceListView({
                         <IconBtn title="重命名 / 备注 / 类型" onClick={() => onRename(d)}>
                           <Pencil size={13} />
                         </IconBtn>
-                        <IconBtn title="Wake-on-LAN" onClick={() => onWake(d)}>
-                          <Power size={13} />
+                        <IconBtn
+                          title={tailnet ? 'Wake-on-LAN 仅支持局域网设备（Tailscale 节点不支持）' : 'Wake-on-LAN'}
+                          disabled={tailnet}
+                          onClick={() => onWake(d)}
+                        >
+                          {tailnet ? <WifiOff size={13} /> : <Power size={13} />}
                         </IconBtn>
                         <IconBtn title="查看在线历史" onClick={() => onViewHistory(d)}>
                           <History size={13} />
@@ -321,7 +458,11 @@ export function DeviceListView({
                         <IconBtn title="复制 IP" onClick={() => onCopy(d.ip, 'IP')}>
                           <Copy size={13} />
                         </IconBtn>
-                        <IconBtn title="复制 MAC" onClick={() => onCopy(d.mac, 'MAC')}>
+                        <IconBtn
+                          title={d.mac ? '复制 MAC' : 'Tailscale 节点没有 MAC 地址'}
+                          disabled={!d.mac}
+                          onClick={() => onCopy(d.mac, 'MAC')}
+                        >
                           <Copy size={13} />
                         </IconBtn>
                       </div>
@@ -356,10 +497,12 @@ function TypeChip({ active, onClick, label }: { active: boolean; onClick: () => 
 function IconBtn({
   title,
   onClick,
+  disabled,
   children,
 }: {
   title: string
   onClick: () => void
+  disabled?: boolean
   children: React.ReactNode
 }) {
   return (
@@ -367,8 +510,9 @@ function IconBtn({
       type="button"
       title={title}
       aria-label={title}
+      disabled={disabled}
       onClick={onClick}
-      className="rounded-lg p-1.5 text-slate-500 transition-colors hover:bg-white/8 hover:text-cyan-200"
+      className="rounded-lg p-1.5 text-slate-500 transition-colors hover:bg-white/8 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-slate-500"
     >
       {children}
     </button>

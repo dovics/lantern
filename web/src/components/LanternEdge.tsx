@@ -5,6 +5,8 @@ export interface LanternEdgeData extends Record<string, unknown> {
   highlighted?: boolean
   dimmed?: boolean
   label?: string
+  /** 'tailnet' renders a dashed teal link (Tailscale overlay, not LAN). */
+  tone?: 'lan' | 'tailnet'
 }
 
 export type LanternEdgeType = Edge<LanternEdgeData, 'lantern'>
@@ -28,6 +30,7 @@ export function LanternEdge({
   const online = data?.online ?? false
   const highlighted = data?.highlighted ?? false
   const dimmed = data?.dimmed ?? false
+  const tailnet = data?.tone === 'tailnet'
 
   const [edgePath] = getSmoothStepPath({
     sourceX,
@@ -40,9 +43,19 @@ export function LanternEdge({
     offset: 28,
   })
 
-  const baseColor = online ? (highlighted ? '#7dd3fc' : '#38bdf8') : '#475569'
+  const baseColor = tailnet
+    ? online
+      ? highlighted
+        ? '#99f6e4'
+        : '#2dd4bf'
+      : '#475569'
+    : online
+      ? highlighted
+        ? '#7dd3fc'
+        : '#38bdf8'
+      : '#475569'
   const opacity = dimmed ? 0.18 : online ? (highlighted ? 1 : 0.72) : 0.55
-  const width = highlighted ? 2.4 : online ? 1.5 : 1.2
+  const width = highlighted ? 2.2 : online ? 1.4 : 1.1
 
   return (
     <>
@@ -51,7 +64,7 @@ export function LanternEdge({
         <path
           d={edgePath}
           fill="none"
-          stroke={highlighted ? '#22d3ee' : '#3b82f6'}
+          stroke={tailnet ? '#14b8a6' : highlighted ? '#22d3ee' : '#3b82f6'}
           strokeWidth={highlighted ? 9 : 6}
           strokeOpacity={highlighted ? 0.28 : 0.12}
           strokeLinecap="round"
@@ -66,7 +79,7 @@ export function LanternEdge({
           stroke: baseColor,
           strokeWidth: width,
           strokeOpacity: opacity,
-          strokeDasharray: online ? undefined : '5 7',
+          strokeDasharray: tailnet ? (online ? '2 6' : '3 8') : online ? undefined : '5 7',
           strokeLinecap: 'round',
           transition: 'stroke 160ms ease, stroke-width 160ms ease, stroke-opacity 160ms ease',
         }}
@@ -76,7 +89,7 @@ export function LanternEdge({
         <path
           d={edgePath}
           fill="none"
-          stroke={highlighted ? '#e0f2fe' : '#a5f3fc'}
+          stroke={tailnet ? '#ccfbf1' : highlighted ? '#e0f2fe' : '#a5f3fc'}
           strokeWidth={highlighted ? 2.6 : 1.8}
           strokeOpacity={highlighted ? 0.95 : 0.75}
           strokeLinecap="round"

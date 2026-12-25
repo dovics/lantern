@@ -20,6 +20,8 @@ import {
   formatDateTime,
   formatDuration,
   formatTime,
+  isTailnet,
+  osLabel,
   relativeTime,
   typeHintText,
 } from '../lib/deviceMeta'
@@ -125,7 +127,9 @@ export function HistoryDrawer({ device, demo, onClose }: HistoryDrawerProps) {
               在线历史
             </div>
             <div className="mt-0.5 truncate font-mono text-[11px] text-slate-500">
-              {device.name || device.hostname || device.ip} · {device.mac}
+              {device.name || device.hostname || device.ip}
+              {device.mac ? ` · ${device.mac}` : ''}
+              {isTailnet(device) ? ` · Tailscale${osLabel(device.os) ? ` · ${osLabel(device.os)}` : ''}` : ''}
             </div>
           </div>
           <button
@@ -163,13 +167,24 @@ export function HistoryDrawer({ device, demo, onClose }: HistoryDrawerProps) {
               }
               sub={formatTime(device.online ? device.online_since || device.last_seen : device.last_seen)}
             />
-            <Stat label="厂商" value={device.vendor || '未知'} />
+            <Stat
+              label={isTailnet(device) ? '网络 / 系统' : '厂商'}
+              value={isTailnet(device) ? `Tailscale${osLabel(device.os) ? ` · ${osLabel(device.os)}` : ''}` : device.vendor || '未知'}
+            />
             <Stat
               label="IP / 类型"
               value={device.ip || '—'}
               sub={`${deviceMeta(device.type).label}${device.type_source === 'manual' ? '（手动指定）' : ''}`}
               mono
             />
+            {isTailnet(device) && (
+              <Stat
+                label="Tailnet"
+                value={device.tailnet_dns_name || device.tailnet_id || '—'}
+                sub={[device.exit_node ? 'Exit Node' : '', device.tags?.join(' ') || ''].filter(Boolean).join(' · ') || undefined}
+                mono
+              />
+            )}
           </div>
 
           {/* Classification details (optional fields from the classify backend) */}

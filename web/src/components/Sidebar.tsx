@@ -7,9 +7,10 @@ import {
   Radar,
   Settings,
   SlidersHorizontal,
+  Waypoints,
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
-import type { ScanStatus } from '../api/types'
+import type { ScanStatus, TailscaleSystemStatus } from '../api/types'
 import { parseServerTime, relativeFromDate, scanPhaseLabel } from '../lib/deviceMeta'
 
 export type ViewKey = 'topology' | 'devices' | 'upnp' | 'settings'
@@ -29,9 +30,11 @@ interface SidebarProps {
   scan?: ScanStatus
   degraded?: boolean
   publicIp?: string
+  /** /api/system tailscale summary (optional). */
+  tailscale?: TailscaleSystemStatus
 }
 
-export function Sidebar({ active, onChange, deviceCount, unread, scan, degraded, publicIp }: SidebarProps) {
+export function Sidebar({ active, onChange, deviceCount, unread, scan, degraded, publicIp, tailscale }: SidebarProps) {
   const running = scan?.running ?? false
   const lastDate = parseServerTime(scan?.last_scan_at)
 
@@ -112,6 +115,27 @@ export function Sidebar({ active, onChange, deviceCount, unread, scan, degraded,
           <Globe size={11} className="shrink-0" />
           <span className="truncate font-mono">{publicIp || '公网 IP 未知'}</span>
         </div>
+        {tailscale && (
+          <div
+            className="flex items-center gap-1.5 text-[10px] text-slate-500"
+            title={
+              tailscale.available !== false
+                ? `Tailscale${tailscale.tailnet ? ` · ${tailscale.tailnet}` : ''}${tailscale.self_ip ? ` · 本机 ${tailscale.self_ip}` : ''}`
+                : `Tailscale 不可用${tailscale.reason ? `：${tailscale.reason}` : ''}`
+            }
+            data-testid="sidebar-tailscale"
+          >
+            <Waypoints size={11} className={`shrink-0 ${tailscale.available !== false ? 'text-teal-300/80' : 'text-slate-500'}`} />
+            {tailscale.available !== false ? (
+              <span className="truncate text-teal-200/70">
+                Tailscale {tailscale.peer_count ?? 0} 节点
+                {tailscale.online_count != null ? ` · ${tailscale.online_count} 在线` : ''}
+              </span>
+            ) : (
+              <span className="truncate">Tailscale 不可用</span>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="rounded-xl border border-white/6 bg-white/[0.02] px-2.5 py-2 text-[10px] leading-relaxed text-slate-500 xl:hidden" title="LANtern Phase 1">

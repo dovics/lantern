@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Tag } from 'lucide-react'
 import type { Device, DeviceType } from '../api/types'
-import { DEVICE_TYPE_OPTIONS, deviceExtras, deviceMeta, typeHintText } from '../lib/deviceMeta'
+import { DEVICE_TYPE_OPTIONS, deviceExtras, deviceMeta, isTailnet, osLabel, typeHintText } from '../lib/deviceMeta'
 
 interface RenameDialogProps {
   device: Device | null
@@ -55,7 +55,9 @@ export function RenameDialog({ device, saving, liveUpdateFailed, onCancel, onSav
       >
         <div className="mb-1 text-[14px] font-semibold text-slate-100">编辑设备</div>
         <div className="mb-4 font-mono text-[11px] text-slate-500">
-          {device.mac} · {device.ip || '无 IP'}
+          {device.mac ? `${device.mac} · ` : ''}
+          {device.ip || '无 IP'}
+          {isTailnet(device) ? ` · Tailscale${osLabel(device.os) ? ` · ${osLabel(device.os)}` : ''}` : ''}
         </div>
 
         <label className="mb-3 block">

@@ -28,14 +28,27 @@ import {
   ScanLine,
   Tag,
 } from 'lucide-react'
-import type { Device, DeviceType } from '../api/types'
-import { DEVICE_TYPE_OPTIONS, deviceMeta, deviceTitle, scanPhaseLabel } from '../lib/deviceMeta'
-import { layoutDevices, LAYOUT_LABELS, pickHandles, type LayoutMode } from '../lib/layout'
+import type { Device, DeviceType, TailscaleSystemStatus } from '../api/types'
+import {
+  DEVICE_TYPE_OPTIONS,
+  deviceMeta,
+  deviceTitle,
+  isTailnet,
+  scanPhaseLabel,
+} from '../lib/deviceMeta'
+import {
+  layoutDevices,
+  LAYOUT_LABELS,
+  pickHandles,
+  type LayoutMode,
+  type TailnetZone,
+} from '../lib/layout'
 import { ContextMenu, type MenuItem } from './ContextMenu'
 import { DeviceNode, type DeviceNodeData } from './DeviceNode'
 import { LanternEdge, type LanternEdgeData } from './LanternEdge'
+import { TailnetHubNode, TailnetZoneNode, type TailnetHubData } from './TailnetZoneNode'
 
-const nodeTypes: NodeTypes = { device: DeviceNode }
+const nodeTypes: NodeTypes = { device: DeviceNode, tailnetZone: TailnetZoneNode, tailnetHub: TailnetHubNode }
 const edgeTypes: EdgeTypes = { lantern: LanternEdge }
 
 export interface TopologyActions {
@@ -67,6 +80,8 @@ interface TopologyViewProps extends TopologyActions {
   pulseKeys: Record<number, number>
   /** request to focus/select a device (e.g. from a notification click) */
   focusRequest?: { deviceId: number; key: number } | null
+  /** /api/system tailscale summary (optional; older backends omit it). */
+  tailscale?: TailscaleSystemStatus
 }
 
 interface ContextState {
@@ -74,18 +89,27 @@ interface ContextState {
   device: Device | null
 }
 
+/** Non-interactive backdrop node: labelled panel around the tailnet nodes. */
+type ZoneNodeData = TailnetZone & {
+  tailscale?: TailscaleSystemStatus
+  dimmed?: boolean
+} & Record<string, unknown>
+type TopoNode = Node<DeviceNodeData> | Node<ZoneNodeData> | Node<TailnetHubData>
+
 function buildGraph(
   devices: Device[],
   layoutMode: LayoutMode,
   hoveredId: number | null,
   focusedId: number | null,
   pulseKeys: Record<number, number>,
-): { nodes: Node<DeviceNodeData>[]; edges: Edge<LanternEdgeData>[] } {
-  const { positions, centres } = layoutDevices(devices, layoutMode)
-  const gateway = devices.find((d) => d.is_gateway)
+  tailscale: TailscaleSystemStatus | undefined,
+): { nodes: TopoNode[]; edges: Edge<LanternEdgeData>[] } {
+  const { positions, centres, tailnet } = layoutDevices(devices, layoutMode)
+  const gateway = devices.find((d) => d.is_gateway && !isTailnet(d))
 
-  const nodes: Node<DeviceNodeData>[] = devices.map((d) => {
+  const nodes: TopoNode[] = devices.map((d) => {
     const pos = positions[d.id] ?? { x: 0, y: 0 }
+    const tail = isTailnet(d)
     return {
       id: String(d.id),
       type: 'device',
@@ -96,17 +120,55 @@ function buildGraph(
         dimmed: hoveredId != null && hoveredId !== d.id && !d.is_gateway && hoveredId !== gateway?.id,
         pulseKey: pulseKeys[d.id] ?? 0,
       },
-      draggable: true,
-      selectable: true,
       // Hovered node is lifted so its floating action bar stays above neighbours.
-      zIndex: hoveredId === d.id ? 30 : d.is_gateway ? 10 : 1,
-    }
+      // Tailnet cards sit above the zone backdrop; when a tailnet node is hovered
+      // the LAN nodes dim so the tailnet group stands out.
+      zIndex: hoveredId === d.id ? 30 : tail ? 2 : d.is_gateway ? 10 : 1,
+    } as Node<DeviceNodeData>
   })
+
+  // Tailnet zone backdrop (rendered as a non-draggable node at the back).
+  if (tailnet) {
+    nodes.unshift({
+      id: '__tailnet_zone__',
+      type: 'tailnetZone',
+      position: { x: tailnet.x, y: tailnet.y },
+      data: { ...tailnet, tailscale } as ZoneNodeData,
+      draggable: false,
+      selectable: false,
+      focusable: false,
+      connectable: false,
+      zIndex: 0,
+      // Let clicks/drags pass through the backdrop to the pane.
+      style: { pointerEvents: 'none' },
+    } as Node<ZoneNodeData>)
+    nodes.push({
+      id: '__tailnet_hub__',
+      type: 'tailnetHub',
+      position: { x: Math.round(tailnet.hub.x - 84), y: Math.round(tailnet.hub.y - 30) },
+      data: {
+        tailnet: tailscale?.tailnet || tailscale?.magic_dns_suffix,
+        online: tailscale?.online_count ?? tailnet.online,
+        count: tailscale?.peer_count ?? tailnet.count,
+        selfIp: tailscale?.self_ip,
+      },
+      draggable: false,
+      selectable: false,
+      focusable: false,
+      connectable: false,
+      zIndex: 1,
+      style: { pointerEvents: 'none' },
+    } as Node<TailnetHubData>)
+  }
 
   const edges: Edge<LanternEdgeData>[] = []
   if (gateway) {
     for (const d of devices) {
       if (d.id === gateway.id) continue
+      // Tailnet nodes are not bridged from the router: they join via the
+      // tailnet hub (drawn below), reflecting that they're reached over
+      // Tailscale rather than the LAN gateway.
+      if (isTailnet(d)) continue
       const from = centres[gateway.id]
       const to = centres[d.id]
       if (!from || !to) continue
@@ -130,6 +192,32 @@ function buildGraph(
       })
     }
   }
+
+  // Dashed, teal links from the tailnet hub to each tailnet node.
+  if (tailnet) {
+    for (const n of tailnet.nodes) {
+      const related = hoveredId === n.id || (hoveredId != null && devices.some((x) => x.id === hoveredId && isTailnet(x)))
+      edges.push({
+        id: `tailnet-edge-${n.id}`,
+        source: '__tailnet_hub__',
+        target: String(n.id),
+        sourceHandle: 'right',
+        targetHandle: 'left-target',
+        type: 'lantern',
+        selectable: false,
+        focusable: false,
+        data: {
+          online: n.online,
+          highlighted: related,
+          dimmed: hoveredId != null && !related,
+          tone: 'tailnet',
+          animated: true,
+          label: deviceTitle(devices.find((d) => d.id === n.id) ?? { ip: '' }),
+        },
+      })
+    }
+  }
+
   return { nodes, edges }
 }
 
@@ -153,6 +241,7 @@ function TopologyInner({
   scanPhase,
   pulseKeys,
   focusRequest,
+  tailscale,
 }: TopologyViewProps) {
   const { fitView } = useReactFlow()
   const [hoveredId, setHoveredId] = useState<number | null>(null)
@@ -163,8 +252,8 @@ function TopologyInner({
   const draggedIds = useRef<Set<string>>(new Set())
 
   const { nodes, edges } = useMemo(
-    () => buildGraph(devices, layoutMode, hoveredId, focusedId, pulseKeys),
-    [devices, layoutMode, hoveredId, focusedId, pulseKeys],
+    () => buildGraph(devices, layoutMode, hoveredId, focusedId, pulseKeys, tailscale),
+    [devices, layoutMode, hoveredId, focusedId, pulseKeys, tailscale],
   )
 
   // Drop stale focus/hover if a device disappears.
@@ -226,8 +315,9 @@ function TopologyInner({
         },
         {
           id: 'wol',
-          label: 'Wake-on-LAN',
+          label: isTailnet(device) ? 'Wake-on-LAN（仅支持局域网设备）' : 'Wake-on-LAN',
           icon: Power,
+          disabled: isTailnet(device),
           onSelect: () => onWake(device),
         },
         {
@@ -253,7 +343,7 @@ function TopologyInner({
         },
         {
           id: 'copy-mac',
-          label: `复制 MAC（${device.mac}）`,
+          label: device.mac ? `复制 MAC（${device.mac}）` : '复制 MAC（Tailscale 节点无 MAC）',
           icon: Copy,
           disabled: !device.mac,
           onSelect: () => onCopy(device.mac, 'MAC'),
@@ -336,9 +426,16 @@ function TopologyInner({
           elementsSelectable
           proOptions={{ hideAttribution: true }}
           defaultEdgeOptions={{ type: 'lantern' }}
-          onNodeMouseEnter={(_, n) => setHoveredId(Number(n.id))}
+          onNodeMouseEnter={(_, n) => {
+            const id = Number(n.id)
+            if (Number.isFinite(id) && n.type === 'device') setHoveredId(id)
+          }}
           onNodeMouseLeave={() => setHoveredId(null)}
-          onNodeClick={(_, n) => setFocusedId((prev) => (prev === Number(n.id) ? null : Number(n.id)))}
+          onNodeClick={(_, n) => {
+            const id = Number(n.id)
+            if (!Number.isFinite(id) || n.type !== 'device') return
+            setFocusedId((prev) => (prev === id ? null : id))
+          }}
           onNodeDoubleClick={(_, n) => {
             const d = devices.find((x) => x.id === Number(n.id))
             if (d) onRename(d)
@@ -349,7 +446,11 @@ function TopologyInner({
           onNodeContextMenu={(e, n) => {
             e.preventDefault()
             const d = devices.find((x) => x.id === Number(n.id))
-            if (!d) return
+            if (!d) {
+              // Backdrop / hub nodes: behave like the pane menu.
+              setCtx({ point: { x: e.clientX, y: e.clientY }, device: null })
+              return
+            }
             setFocusedId(d.id)
             setCtx({ point: { x: e.clientX, y: e.clientY }, device: d })
           }}
@@ -365,6 +466,7 @@ function TopologyInner({
             const src = Number(edge.source)
             setHoveredId(Number.isFinite(src) ? src : null)
           }}
+          onEdgeClick={() => {}}
           onEdgeMouseLeave={() => setHoveredId(null)}
           className="relative z-[1]"
         >
@@ -376,9 +478,11 @@ function TopologyInner({
             position="bottom-left"
             maskColor="rgb(5 8 16 / 0.72)"
             nodeColor={(n) => {
+              if (n.type === 'tailnetZone' || n.type === 'tailnetHub') return '#0f766e'
               const d = (n.data as DeviceNodeData | undefined)?.device
               if (!d) return '#475569'
               if (!d.online) return '#334155'
+              if (isTailnet(d)) return '#2dd4bf'
               return d.is_gateway ? '#67e8f9' : '#60a5fa'
             }}
             nodeStrokeWidth={0}

@@ -15,6 +15,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Timer,
+  Waypoints,
   Wifi,
   XCircle,
 } from 'lucide-react'
@@ -376,9 +377,78 @@ export function SettingsView({ health, system, scan, healthError, systemError, d
                   </div>
                 )
               })}
+              {/* Tailscale (optional enhancement; unavailable never degrades core capabilities) */}
+              {(() => {
+                const tsCap = caps?.tailscale
+                const ts = system?.tailscale
+                if (!tsCap && !ts) return null
+                const ok = ts ? ts.available !== false : tsCap?.available === true
+                const nodes = ts?.peer_count ?? tsCap?.node_count
+                const online = ts?.online_count
+                const tailnet = ts?.tailnet || ts?.magic_dns_suffix || tsCap?.tailnet
+                const reason = ts?.reason || ts?.error || tsCap?.reason
+                const lastSync = parseServerTime(ts?.last_sync_at)
+                return (
+                  <div
+                    className="flex items-start gap-3 rounded-xl border border-teal-300/15 bg-teal-400/[0.04] px-3.5 py-2.5"
+                    data-testid="settings-tailscale"
+                  >
+                    {ok ? (
+                      <CheckCircle2 size={15} className="mt-0.5 shrink-0 text-teal-300" />
+                    ) : (
+                      <XCircle size={15} className="mt-0.5 shrink-0 text-slate-400" />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 text-[12.5px] text-slate-200">
+                        <Waypoints size={13} className={ok ? 'text-teal-300' : 'text-slate-500'} />
+                        Tailscale 节点发现
+                        <span className="font-mono text-[10px] text-slate-600">tailscale</span>
+                        <span className={`ml-auto text-[10.5px] ${ok ? 'text-teal-300' : 'text-slate-400'}`}>
+                          {ok ? '可用' : '不可用'}
+                        </span>
+                      </div>
+                      <div className="text-[11px] leading-relaxed text-slate-500">
+                        只读尾网节点发现（本地 LocalAPI，可选增强，不影响局域网发现与降级判定）。
+                        {nodes != null && (
+                          <span className="text-slate-400">
+                            {' '}· 节点 {nodes}
+                            {online != null ? `（${online} 在线）` : ''}
+                          </span>
+                        )}
+                        {tailnet && <span className="font-mono text-slate-400"> · tailnet {tailnet}</span>}
+                        {ok && ts?.self_ip && (
+                          <span className="font-mono text-slate-400">
+                            {' '}· 本机 {ts.self_ip}
+                            {ts.backend_state ? ` (${ts.backend_state})` : ''}
+                          </span>
+                        )}
+                        {ok && lastSync && <span className="text-slate-400"> · 上次同步 {relativeFromDate(lastSync)}</span>}
+                        {!ok && reason && <span className="text-slate-400"> · 原因：{reason}</span>}
+                      </div>
+                    </div>
+                  </div>
+                )
+              })()}
             </div>
           ) : (
+            <>
             <div className="text-[12px] text-slate-500">无法获取能力自检结果（后端不可达）。</div>
+            {(() => {
+              const ts = system?.tailscale
+              if (!ts) return null
+              return (
+                <div
+                  className="mt-2 flex items-start gap-3 rounded-xl border border-teal-300/15 bg-teal-400/[0.04] px-3.5 py-2.5"
+                  data-testid="settings-tailscale"
+                >
+                  <Waypoints size={14} className={ts.available !== false ? 'mt-0.5 shrink-0 text-teal-300' : 'mt-0.5 shrink-0 text-slate-500'} />
+                  <div className="min-w-0 flex-1 text-[11.5px] text-slate-400">
+                    Tailscale 节点发现：{ts.available !== false ? `可用 · ${ts.peer_count ?? 0} 节点${ts.online_count != null ? `（${ts.online_count} 在线）` : ''}` : `不可用${ts.reason ? `（${ts.reason}）` : ''}`}
+                  </div>
+                </div>
+              )
+            })()}
+            </>
           )}
           {caps?.reasons && caps.reasons.length > 0 && (
             <div className="mt-3 rounded-xl border border-amber-300/20 bg-amber-400/8 px-3.5 py-2.5 text-[11.5px] text-amber-100">

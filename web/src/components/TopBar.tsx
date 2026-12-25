@@ -1,10 +1,11 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import { Command, Globe, Monitor, RefreshCw, Radar } from 'lucide-react'
-import type { ScanStatus } from '../api/types'
+import { Command, Globe, Monitor, RefreshCw, Radar, Waypoints } from 'lucide-react'
+import type { ScanStatus, TailscaleCapability, TailscaleSystemStatus } from '../api/types'
 import {
   formatDuration,
   parseServerTime,
   relativeFromDate,
+  SCAN_PHASE_ORDER,
   scanPhaseLabel,
 } from '../lib/deviceMeta'
 
@@ -24,9 +25,13 @@ export interface TopBarProps {
   scanPhase?: string
   scanBusy?: boolean
   onRefreshScan?: () => void
+  /** /api/system tailscale summary (may be missing on older backends). */
+  tailscale?: TailscaleSystemStatus
+  /** capabilities.tailscale fallback when /api/system.tailscale is absent. */
+  tailscaleCap?: TailscaleCapability
 }
 
-const SCAN_PHASES = ['neighbor', 'arp', 'mdns', 'ssdp'] as const
+const SCAN_PHASES = SCAN_PHASE_ORDER
 
 export function TopBar({
   onlineCount,
@@ -43,6 +48,8 @@ export function TopBar({
   scanPhase,
   scanBusy,
   onRefreshScan,
+  tailscale,
+  tailscaleCap,
 }: TopBarProps) {
   const [now, setNow] = useState(() => new Date())
 
@@ -62,7 +69,7 @@ export function TopBar({
 
   const running = scanRunning ?? scan?.running ?? false
   const phase = scanPhase ?? scan?.phase
-  const phaseIndex = SCAN_PHASES.indexOf((phase ?? '') as (typeof SCAN_PHASES)[number])
+  const phaseIndex = (SCAN_PHASES as readonly string[]).indexOf(phase ?? '')
   const lastScanDate = parseServerTime(scan?.last_scan_at)
 
   return (
@@ -98,6 +105,9 @@ export function TopBar({
           <span className="text-slate-500"> / {totalCount} 台在线</span>
         </span>
       </div>
+
+      {/* Tailscale summary (optional enhancement; not a degraded warning) */}
+      <TailscaleSummary tailscale={tailscale} cap={tailscaleCap} />
 
       {/* Degraded badge */}
       {degraded && (
@@ -163,7 +173,7 @@ export function TopBar({
             onClick={onRefreshScan}
             disabled={scanBusy || running}
             aria-label="刷新扫描"
-            title={running ? '扫描正在进行中' : '触发手动扫描（ARP + mDNS + SSDP）'}
+            title={running ? '扫描正在进行中' : '触发手动扫描（ARP + mDNS + SSDP + Tailscale + 设备识别）'}
             className="flex items-center gap-1 rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-[11px] text-slate-300 transition-colors hover:border-cyan-300/35 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-45"
           >
             <RefreshCw size={12} className={running || scanBusy ? 'animate-spin' : ''} />
@@ -229,5 +239,56 @@ export function TopBar({
         </button>
       )}
     </header>
+  )
+}
+
+/** Compact top-bar summary: "Tailscale N 节点（M 在线）" or the unavailable reason. */
+function TailscaleSummary({
+  tailscale,
+  cap,
+}: {
+  tailscale?: TailscaleSystemStatus
+  cap?: TailscaleCapability
+}) {
+  // Older backends expose neither field — render nothing.
+  if (!tailscale && !cap) return null
+  const available = tailscale ? tailscale.available !== false : cap?.available === true
+  const peers = tailscale?.peer_count ?? cap?.node_count
+  const online = tailscale?.online_count
+  const tailnet = tailscale?.tailnet || tailscale?.magic_dns_suffix || cap?.tailnet
+  const reason = tailscale?.reason || tailscale?.error || cap?.reason
+  const lastSync = parseServerTime(tailscale?.last_sync_at)
+  return (
+    <div
+      className={[
+        'hidden items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] md:flex',
+        available ? 'border-teal-300/25 bg-teal-400/[0.07] text-teal-100' : 'border-white/8 bg-white/[0.03] text-slate-400',
+      ].join(' ')}
+      data-testid="topbar-tailscale"
+      title={
+        available
+          ? [
+              `Tailscale tailnet${tailnet ? `：${tailnet}` : ''}`,
+              `节点：${peers ?? '—'}${online != null ? `（${online} 在线）` : ''}`,
+              tailscale?.self_ip ? `本机：${tailscale.self_ip}` : '',
+              lastSync ? `上次同步：${relativeFromDate(lastSync)}` : '',
+            ]
+              .filter(Boolean)
+              .join('\n')
+          : `Tailscale 不可用${reason ? `：${reason}` : ''}（可选增强，不影响局域网发现）`
+      }
+    >
+      <Waypoints size={13} className={available ? 'text-teal-300' : 'text-slate-500'} />
+      {available ? (
+        <span className="whitespace-nowrap">
+          <span className="font-semibold text-teal-100">Tailscale</span>{' '}
+          <span className="text-teal-200/85">
+            {peers ?? 0} 节点{online != null ? `（${online} 在线）` : ''}
+          </span>
+        </span>
+      ) : (
+        <span className="max-w-[180px] truncate whitespace-nowrap">Tailscale 不可用</span>
+      )}
+    </div>
   )
 }

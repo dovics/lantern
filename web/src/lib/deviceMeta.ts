@@ -1,11 +1,14 @@
 import {
+  AppWindow,
   Cpu,
   HardDrive,
   HelpCircle,
+  Laptop,
   Monitor,
   Printer,
   Router,
   Smartphone,
+  Terminal,
   type LucideIcon,
 } from 'lucide-react'
 import type { DeviceType } from '../api/types'
@@ -16,6 +19,9 @@ export interface DeviceMeta {
   /** accent colour (hex) used for glow, pulse ring and icon tint */
   color: string
 }
+
+/** Accent colour used for Tailscale / tailnet badges and zones (teal). */
+export const TAILNET_COLOR = '#2dd4bf'
 
 export const DEVICE_META: Record<DeviceType, DeviceMeta> = {
   router: { label: '路由器', icon: Router, color: '#67e8f9' },
@@ -46,6 +52,70 @@ export function deviceTitle(d: { name?: string; hostname?: string; ip?: string; 
   return d.name || d.hostname || d.ip || d.mac || '未知设备'
 }
 
+/** True for Tailscale tailnet devices (older backends omit `network` → LAN). */
+export function isTailnet(d: { network?: string } | undefined | null): boolean {
+  return d?.network === 'tailnet'
+}
+
+/** True when the device can receive Wake-on-LAN (LAN devices only). */
+export function canWake(d: { network?: string } | undefined | null): boolean {
+  return !isTailnet(d)
+}
+
+/** Normalized OS key from the backend `os` field (linux / windows / macOS / iOS / android ...). */
+export function osKey(os: string | undefined | null): string {
+  if (!os) return ''
+  const s = os.toLowerCase().replace(/\s+/g, '')
+  if (s === 'macos' || s === 'darwin' || s === 'mac' || s === 'osx') return 'macos'
+  if (s === 'ios' || s === 'ipados') return 'ios'
+  if (s === 'android') return 'android'
+  if (s === 'windows' || s === 'win') return 'windows'
+  if (s === 'linux') return 'linux'
+  return s
+}
+
+/** Friendly OS label for display, e.g. "macOS", "Linux", "Windows", "iOS", "Android". */
+export function osLabel(os: string | undefined | null): string {
+  switch (osKey(os)) {
+    case 'macos':
+      return 'macOS'
+    case 'ios':
+      return 'iOS'
+    case 'android':
+      return 'Android'
+    case 'windows':
+      return 'Windows'
+    case 'linux':
+      return 'Linux'
+    case '':
+      return ''
+    default:
+      return os as string
+  }
+}
+
+/** Icon matching the OS (only meaningful for tailnet nodes / when os is known). */
+export function osIcon(os: string | undefined | null): LucideIcon {
+  switch (osKey(os)) {
+    case 'macos':
+      return Laptop
+    case 'windows':
+      return AppWindow
+    case 'linux':
+      return Terminal
+    case 'ios':
+    case 'android':
+      return Smartphone
+    default:
+      return Monitor
+  }
+}
+
+/** Small "Tailscale" badge label helper. */
+export function networkLabel(network: string | undefined | null): string {
+  return network === 'tailnet' ? 'Tailscale' : '局域网'
+}
+
 /** Vendor label the backend assigns to locally-administered (randomized) MACs. */
 export function isRandomMacVendor(vendor: string | undefined | null): boolean {
   return !!vendor && vendor.includes('随机 MAC')
@@ -63,9 +133,18 @@ export function typeHintText(d: {
   vendor?: string
   type_source?: string
   type_reason?: string
+  type_confidence?: number
+  network?: string
 }): string | null {
   if (d.type_source === 'manual') return null
-  if (d.type_reason) return d.type_reason
+  if (d.type_reason) {
+    // Confidence is a coarse 0..1 score; only show when it says something
+    // (skip when absent or 1 = manually pinned).
+    if (typeof d.type_confidence === 'number' && d.type_confidence > 0 && d.type_confidence < 1) {
+      return `${d.type_reason}（置信度 ${Math.round(d.type_confidence * 100)}%）`
+    }
+    return d.type_reason
+  }
   if ((!d.type || d.type === 'unknown') && isRandomMacVendor(d.vendor)) {
     return '随机 MAC（手机/物联网设备常见）'
   }
@@ -83,14 +162,22 @@ export function deviceExtras(d: {
   os?: string
   open_ports?: number[]
   network?: 'lan' | 'tailnet'
+  tailnet_id?: string
+  tailnet_dns_name?: string
   tailnet_node_id?: string
+  exit_node?: boolean
+  tags?: string[]
 }): string[] {
   const out: string[] = []
   if (d.model) out.push(`型号 ${d.model}`)
-  if (d.os) out.push(`系统 ${d.os}`)
+  if (d.os) out.push(`系统 ${osLabel(d.os)}`)
   if (d.open_ports && d.open_ports.length > 0) out.push(`开放端口 ${d.open_ports.join(', ')}`)
   if (d.network === 'tailnet') {
-    out.push(d.tailnet_node_id ? `Tailnet 节点 ${d.tailnet_node_id}` : 'Tailnet 设备')
+    const id = d.tailnet_id || d.tailnet_node_id
+    out.push(id ? `Tailscale 节点 ${id}` : 'Tailscale 设备')
+    if (d.tailnet_dns_name) out.push(`MagicDNS ${d.tailnet_dns_name}`)
+    if (d.exit_node) out.push('Exit Node')
+    if (d.tags && d.tags.length > 0) out.push(d.tags.join(' '))
   }
   return out
 }
@@ -190,8 +277,13 @@ export const SCAN_PHASE_LABELS: Record<string, string> = {
   arp: 'ARP 扫描',
   mdns: 'mDNS 查询',
   ssdp: 'SSDP 查询',
+  tailscale: 'Tailscale 同步',
+  classify: '设备识别',
   done: '完成',
 }
+
+/** Ordered scan phases (progress dots); mirrors the backend runScan order. */
+export const SCAN_PHASE_ORDER = ['neighbor', 'arp', 'mdns', 'ssdp', 'tailscale', 'classify'] as const
 
 export function scanPhaseLabel(phase: string | undefined): string {
   if (!phase) return '—'

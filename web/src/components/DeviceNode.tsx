@@ -2,7 +2,20 @@ import { Handle, Position, type Node, type NodeProps } from '@xyflow/react'
 import { Check, Copy, History, Power, WifiOff } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { Device } from '../api/types'
-import { deviceMeta, deviceExtras, deviceTitle, formatDuration, formatTime, isManualType, relativeTime, typeHintText } from '../lib/deviceMeta'
+import {
+  deviceExtras,
+  deviceMeta,
+  deviceTitle,
+  formatDuration,
+  formatTime,
+  isManualType,
+  isTailnet,
+  osIcon,
+  osLabel,
+  relativeTime,
+  TAILNET_COLOR,
+  typeHintText,
+} from '../lib/deviceMeta'
 
 const BAR_BTN =
   'nodrag nopan flex h-7 w-7 items-center justify-center rounded-full text-slate-300 transition-colors hover:bg-cyan-400/15 hover:text-cyan-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300/70'
@@ -44,14 +57,18 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
   const accent = online ? meta.color : '#64748b'
   const title = deviceTitle(device)
   const manual = isManualType(device)
+  const tailnet = isTailnet(device)
+  const osName = osLabel(device.os)
+  const OsIcon = osIcon(device.os)
   const typeHint = typeHintText(device)
   const extras = deviceExtras(device)
   const tooltip = [
     title,
+    tailnet ? `Tailscale${osName ? ` · ${osName}` : ''}` : '',
     meta.label,
     manual ? '类型：手动指定' : typeHint ? `类型依据：${typeHint}` : '',
     extras.join(' · '),
-    '双击重命名 · 右键更多操作',
+    tailnet ? '右键更多操作' : '双击重命名 · 右键更多操作',
   ]
     .filter(Boolean)
     .join(' · ')
@@ -81,12 +98,14 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
       data-device-id={device.id}
       data-online={online ? 'true' : 'false'}
       data-device-type={device.type}
+      data-network={tailnet ? 'tailnet' : 'lan'}
     >
     <div
       className={[
         'lantern-node-ring relative rounded-2xl px-3.5 py-3 transition-all duration-300',
         online ? 'glass' : 'glass opacity-60 saturate-50',
         highlighted ? 'glow-border-cyan' : '',
+        tailnet ? 'ring-1 ring-teal-300/25' : '',
         dimmed ? 'opacity-35' : '',
         bump ? 'scale-[1.04]' : highlighted ? 'scale-[1.02]' : '',
       ].join(' ')}
@@ -139,6 +158,15 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
           >
             <Icon size={20} strokeWidth={2.1} style={{ color: online ? accent : '#94a3b8' }} />
           </div>
+          {tailnet && (
+            <span
+              className="absolute -top-1 -left-1 flex h-5 w-5 items-center justify-center rounded-full border border-teal-300/50 bg-ink-900 text-teal-200 shadow-[0_0_10px_-2px_rgba(45,212,191,0.8)]"
+              title={`Tailscale 节点${osName ? ` · ${osName}` : ''}`}
+              aria-label={`Tailscale${osName ? ` ${osName}` : ''}`}
+            >
+              <OsIcon size={11} strokeWidth={2.1} />
+            </span>
+          )}
           {/* Online/offline status dot */}
           <span
             className={[
@@ -164,6 +192,15 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
                 网关
               </span>
             )}
+            {tailnet && (
+              <span
+                className="shrink-0 rounded bg-teal-400/15 px-1.5 py-px text-[9.5px] font-semibold text-teal-200"
+                title={`Tailscale tailnet 节点${osName ? ` · ${osName}` : ''}${device.tailnet_dns_name ? ` · ${device.tailnet_dns_name}` : ''}`}
+                style={{ boxShadow: `inset 0 0 0 1px ${TAILNET_COLOR}40` }}
+              >
+                Tailscale
+              </span>
+            )}
             {manual && (
               <span
                 className="shrink-0 rounded bg-cyan-400/15 px-1.5 py-px text-[9.5px] font-medium text-cyan-100"
@@ -183,11 +220,21 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
               </span>
             )}
           </div>
-          <div className="mt-0.5 truncate font-mono text-[10px] text-slate-500">{device.mac}</div>
+          {device.mac ? (
+            <div className="mt-0.5 truncate font-mono text-[10px] text-slate-500">{device.mac}</div>
+          ) : tailnet && device.tailnet_dns_name ? (
+            <div className="mt-0.5 truncate font-mono text-[10px] text-slate-500" title={device.tailnet_dns_name}>
+              {device.tailnet_dns_name}
+            </div>
+          ) : null}
           <div className="truncate text-[10.5px] text-slate-500">
-            {[device.vendor, device.hostname && device.hostname !== title ? device.hostname : '']
-              .filter(Boolean)
-              .join(' · ') || meta.label}
+            {tailnet
+              ? [osName, device.exit_node ? 'Exit Node' : '', device.tags?.join(' ')]
+                  .filter(Boolean)
+                  .join(' · ') || meta.label
+              : [device.vendor, device.hostname && device.hostname !== title ? device.hostname : '']
+                  .filter(Boolean)
+                  .join(' · ') || meta.label}
           </div>
           {typeHint && (
             <div className="mt-1 truncate text-[10px] text-slate-400/85" title={`类型依据：${typeHint}`}>
@@ -235,8 +282,8 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
               最近在线 {relativeTime(device.last_seen)}
             </span>
           )}
-          <span className="shrink-0 truncate text-slate-600" title={device.note || device.vendor}>
-            {device.note || device.vendor || '—'}
+          <span className="shrink-0 truncate text-slate-600" title={device.note || device.vendor || osName}>
+            {device.note || device.vendor || (tailnet ? `Tailscale${osName ? ` · ${osName}` : ''}` : '—')}
           </span>
         </div>
       </div>
@@ -277,9 +324,11 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
           </button>
           <button
             type="button"
-            className={BAR_BTN}
-            title="Wake-on-LAN"
+            className={`${BAR_BTN} disabled:cursor-not-allowed disabled:opacity-35 hover:disabled:bg-transparent hover:disabled:text-slate-300`}
+            title={tailnet ? 'Wake-on-LAN 仅支持局域网设备（Tailscale 节点不支持）' : 'Wake-on-LAN'}
             aria-label="Wake-on-LAN"
+            aria-disabled={tailnet}
+            disabled={tailnet}
             onClick={dispatch('lantern:wol')}
           >
             <Power size={13} />

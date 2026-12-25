@@ -37,7 +37,7 @@ import {
 } from './hooks/queries'
 import { useLanternEvents, type SseStatus } from './hooks/useLanternEvents'
 import type { LayoutMode } from './lib/layout'
-import { deviceTitle } from './lib/deviceMeta'
+import { deviceTitle, isTailnet } from './lib/deviceMeta'
 import { MOCK_DEVICES } from './lib/mock'
 
 function readBoolSetting(settings: Record<string, string> | undefined, key: string): boolean {
@@ -326,6 +326,10 @@ function AppInner({
 
   const handleWake = useCallback(
     async (device: Device) => {
+      if (isTailnet(device)) {
+        toast.push('Wake-on-LAN 仅支持局域网设备（Tailscale / tailnet 节点不支持）', 'warn')
+        return
+      }
       if (demo) {
         toast.push('演示模式：无法发送真实 Wake-on-LAN 魔术包', 'warn')
         return
@@ -502,6 +506,8 @@ function AppInner({
         scanRunning={scan?.running ?? false}
         scanPhase={scan?.phase}
         scanBusy={scanBusy}
+        tailscale={demo ? undefined : systemQuery.data?.tailscale}
+        tailscaleCap={demo ? undefined : capabilities?.tailscale}
         onRefreshScan={() => void handleRefreshScan()}
         actions={
           <NotificationBell
@@ -522,6 +528,7 @@ function AppInner({
           scan={demo ? undefined : scan}
           degraded={demo ? false : degraded}
           publicIp={demo ? undefined : publicIp}
+          tailscale={demo ? undefined : systemQuery.data?.tailscale}
         />
 
         <main className="relative min-w-0 flex-1">
@@ -547,6 +554,7 @@ function AppInner({
               scanPhase={scan?.phase}
               pulseKeys={pulseKeys}
               focusRequest={focusRequest}
+              tailscale={demo ? undefined : systemQuery.data?.tailscale}
             />
           </div>
 
