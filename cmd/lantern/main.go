@@ -21,6 +21,7 @@ import (
 	"github.com/dovics/lantern/internal/notify"
 	"github.com/dovics/lantern/internal/scanner"
 	"github.com/dovics/lantern/internal/store"
+	"github.com/dovics/lantern/internal/upnp"
 	"github.com/dovics/lantern/internal/web"
 )
 
@@ -86,6 +87,26 @@ func run() error {
 		return err
 	}
 
+	// UPnP IGD service: port-mapping ledger/keep-alive/rebuild + public IP.
+	// Never fatal: router failures degrade to the local ledger and retry with
+	// backoff.
+	var upnpSvc *upnp.Service
+	if !cfg.UPnPDisabled {
+		upnpSvc = upnp.New(upnp.Options{
+			Store:             st,
+			Center:            center,
+			Logger:            logger,
+			LocalIP:           iface.IP,
+			ReconcileInterval: cfg.UPnPInterval,
+			PublicIPInterval:  cfg.PublicIPInterval,
+			Capabilities:      mon,
+		})
+		mon.SetStatusProvider(upnpSvc)
+	} else {
+		mon.SetCapabilities(monitor.Capability{Available: false, Reason: "UPnP 已通过 LANTERN_UPNP_DISABLED=1 禁用"})
+		logger.Info("UPnP disabled by configuration")
+	}
+
 	// Embedded frontend. It may be only a placeholder when built without
 	// running the web build first; the SPA handler reports that clearly.
 	staticFS, err := web.DistFS()
@@ -97,6 +118,7 @@ func run() error {
 		Store:    st,
 		Center:   center,
 		Monitor:  mon,
+		UPnP:     upnpSvc,
 		Logger:   logger,
 		StaticFS: staticFS,
 		Addr:     cfg.Addr,
@@ -133,6 +155,12 @@ func run() error {
 		logger.Warn("monitor start failed; continuing degraded", "err", err)
 	}
 	defer mon.Stop()
+	if upnpSvc != nil {
+		if err := upnpSvc.Start(ctx); err != nil {
+			logger.Warn("upnp start failed; continuing without UPnP", "err", err)
+		}
+		defer upnpSvc.Stop()
+	}
 
 	errCh := make(chan error, 1)
 	go func() {

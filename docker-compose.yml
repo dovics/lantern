@@ -36,6 +36,12 @@ services:
       LANTERN_PROBE_PORTS: "80,443,22,445,62078"
       # Active mDNS/SSDP query window during startup / manual scans:
       LANTERN_SCAN_WINDOW: "3s"
+      # UPnP reconcile / keep-alive / rebuild period (15s-10m):
+      LANTERN_UPNP_INTERVAL: "60s"
+      # Public IP poll period; "0" disables. Reminder only -- no DDNS update.
+      LANTERN_PUBLIC_IP_INTERVAL: "60s"
+      # Disable the UPnP service entirely:
+      # LANTERN_UPNP_DISABLED: "1"
       # Force degraded mode (neighbor table + multicast + TCP fallback only):
       # LANTERN_DEGRADED: "1"
       # Optional demo helpers for local evaluation:

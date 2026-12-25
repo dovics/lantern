@@ -27,6 +27,7 @@ const (
 	EventDevice       = "device"
 	EventScan         = "scan"
 	EventPublicIP     = "public_ip"
+	EventUPnP         = "upnp"
 	EventHeartbeat    = "heartbeat"
 )
 

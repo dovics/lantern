@@ -12,11 +12,14 @@ import (
 
 // Default values shared with the Dockerfile / docker-compose.yml.
 const (
-	DefaultAddr          = ":18080"
-	DefaultProbeInterval = 45 * time.Second
-	DefaultProbeTimeout  = time.Second
-	DefaultScanWindow    = 3 * time.Second
-	DefaultProbePorts    = "80,443,22,445,62078"
+	DefaultAddr             = ":18080"
+	DefaultProbeInterval    = 45 * time.Second
+	DefaultProbeTimeout     = time.Second
+	DefaultScanWindow       = 3 * time.Second
+	DefaultProbePorts       = "80,443,22,445,62078"
+	DefaultUPnPInterval     = 60 * time.Second
+	DefaultPublicIPInterval = 60 * time.Second
+	MinPublicIPInterval     = 15 * time.Second
 )
 
 // Config is the resolved runtime configuration.
@@ -47,6 +50,15 @@ type Config struct {
 	// ScanWindow is how long active mDNS/SSDP queries listen for replies
 	// (LANTERN_SCAN_WINDOW). Default 3s.
 	ScanWindow time.Duration
+	// UPnPInterval is the UPnP reconcile / keep-alive / rebuild period
+	// (LANTERN_UPNP_INTERVAL). Default 60s, clamped to 15s..10m.
+	UPnPInterval time.Duration
+	// PublicIPInterval is the public-IP poll period (LANTERN_PUBLIC_IP_INTERVAL).
+	// Default 60s; "0" disables public-IP monitoring; values below 15s are
+	// clamped to 15s.
+	PublicIPInterval time.Duration
+	// UPnPDisabled disables UPnP entirely (LANTERN_UPNP_DISABLED=1).
+	UPnPDisabled bool
 	// Warnings collects non-fatal configuration problems noticed at load time.
 	Warnings []string
 }
@@ -57,13 +69,15 @@ type Config struct {
 func Load() Config {
 	db := envOr("LANTERN_DB", "./data/lantern.db")
 	cfg := Config{
-		Addr:          envOr("LANTERN_ADDR", DefaultAddr),
-		DBPath:        db,
-		Iface:         strings.TrimSpace(os.Getenv("LANTERN_IFACE")),
-		Subnet:        strings.TrimSpace(os.Getenv("LANTERN_SUBNET")),
-		ProbeInterval: DefaultProbeInterval,
-		ProbeTimeout:  DefaultProbeTimeout,
-		ScanWindow:    DefaultScanWindow,
+		Addr:             envOr("LANTERN_ADDR", DefaultAddr),
+		DBPath:           db,
+		Iface:            strings.TrimSpace(os.Getenv("LANTERN_IFACE")),
+		Subnet:           strings.TrimSpace(os.Getenv("LANTERN_SUBNET")),
+		ProbeInterval:    DefaultProbeInterval,
+		ProbeTimeout:     DefaultProbeTimeout,
+		ScanWindow:       DefaultScanWindow,
+		UPnPInterval:     DefaultUPnPInterval,
+		PublicIPInterval: DefaultPublicIPInterval,
 	}
 	// Default the data dir to the DB file's directory so that mounting /data
 	// catches everything LANtern persists.
@@ -120,6 +134,40 @@ func Load() Config {
 		ports, _ = ParsePortList(DefaultProbePorts)
 	}
 	cfg.TCPProbePorts = ports
+
+	if raw := strings.TrimSpace(os.Getenv("LANTERN_UPNP_INTERVAL")); raw != "" {
+		if d, err := ParseDuration(raw); err == nil && d > 0 {
+			cfg.UPnPInterval = d
+		} else {
+			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_UPNP_INTERVAL %q; using %s", raw, DefaultUPnPInterval))
+		}
+	}
+	if cfg.UPnPInterval < 15*time.Second {
+		cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("LANTERN_UPNP_INTERVAL %s too small; clamping to 15s", cfg.UPnPInterval))
+		cfg.UPnPInterval = 15 * time.Second
+	}
+	if cfg.UPnPInterval > 10*time.Minute {
+		cfg.UPnPInterval = 10 * time.Minute
+	}
+
+	// Public IP interval: "0" (or 0s) disables; otherwise >= 15s, default 60s.
+	if raw := strings.TrimSpace(os.Getenv("LANTERN_PUBLIC_IP_INTERVAL")); raw != "" {
+		if raw == "0" || raw == "0s" {
+			cfg.PublicIPInterval = 0
+		} else if d, err := ParseDuration(raw); err == nil && d > 0 {
+			if d < MinPublicIPInterval {
+				cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("LANTERN_PUBLIC_IP_INTERVAL %s too small; clamping to %s", d, MinPublicIPInterval))
+				d = MinPublicIPInterval
+			}
+			if d > 24*time.Hour {
+				d = 24 * time.Hour
+			}
+			cfg.PublicIPInterval = d
+		} else {
+			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_PUBLIC_IP_INTERVAL %q; using %s", raw, DefaultPublicIPInterval))
+		}
+	}
+	cfg.UPnPDisabled = os.Getenv("LANTERN_UPNP_DISABLED") == "1"
 	return cfg
 }
 

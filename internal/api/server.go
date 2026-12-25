@@ -13,6 +13,7 @@ import (
 	"github.com/dovics/lantern/internal/monitor"
 	"github.com/dovics/lantern/internal/notify"
 	"github.com/dovics/lantern/internal/store"
+	"github.com/dovics/lantern/internal/upnp"
 )
 
 // Server holds the dependencies of the HTTP layer.
@@ -20,6 +21,7 @@ type Server struct {
 	store   *store.Store
 	center  *notify.Center
 	monitor *monitor.Service
+	upnp    *upnp.Service
 	log     *slog.Logger
 	mux     *http.ServeMux
 	start   time.Time
@@ -34,7 +36,10 @@ type Options struct {
 	// Monitor is the discovery/probe service; nil disables scan/wol/status
 	// endpoints (degraded to 503) and is used by some tests.
 	Monitor *monitor.Service
-	Logger  *slog.Logger
+	// UPnP is the port-mapping/public-IP service; nil degrades the
+	// port-mappings endpoints to the local ledger fallback.
+	UPnP   *upnp.Service
+	Logger *slog.Logger
 	// StaticFS, when non-nil, serves embedded frontend assets (already rooted
 	// at the dist directory) with SPA fallback to index.html.
 	StaticFS staticFS
@@ -61,6 +66,7 @@ func New(opts Options) (*Server, error) {
 		store:   opts.Store,
 		center:  opts.Center,
 		monitor: opts.Monitor,
+		upnp:    opts.UPnP,
 		log:     opts.Logger,
 		mux:     http.NewServeMux(),
 		start:   time.Now(),
@@ -99,6 +105,9 @@ func (s *Server) routes(staticFS staticFS) {
 	s.mux.HandleFunc("GET /api/port-mappings", s.handleListPortMappings)
 	s.mux.HandleFunc("POST /api/port-mappings", s.handleCreatePortMapping)
 	s.mux.HandleFunc("DELETE /api/port-mappings/{id}", s.handleDeletePortMapping)
+	s.mux.HandleFunc("POST /api/port-mappings/sync", s.handleSyncPortMappings)
+	s.mux.HandleFunc("POST /api/port-mappings/{id}/renew", s.handleRenewPortMapping)
+	s.mux.HandleFunc("GET /api/upnp/status", s.handleUPnPStatus)
 
 	s.mux.HandleFunc("GET /api/notifications", s.handleListNotifications)
 	s.mux.HandleFunc("POST /api/notifications/{id}/read", s.handleMarkNotificationRead)
@@ -173,6 +182,8 @@ type healthResponse struct {
 	Interface    *ifaceSummary        `json:"interface,omitempty"`
 	Scan         *monitor.ScanStatus  `json:"scan,omitempty"`
 	Version      string               `json:"version,omitempty"`
+	PublicIP     string               `json:"public_ip,omitempty"`
+	UPnP         *upnp.SystemStatus   `json:"upnp,omitempty"`
 }
 
 // ifaceSummary is the public interface description (no raw hardware bytes).
@@ -232,6 +243,17 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		}
 		resp.Degraded = true
 	}
+	// Public IP: from the monitor StatusProvider when available, otherwise
+	// directly from the UPnP service (tests / monitor-less setups).
+	if s.monitor != nil {
+		if st := s.monitor.Status(); st.PublicIP != "" {
+			resp.PublicIP = st.PublicIP
+		}
+	}
+	resp.UPnP = s.upnpStatusOrNil()
+	if resp.PublicIP == "" && resp.UPnP != nil {
+		resp.PublicIP = resp.UPnP.PublicIP
+	}
 	status := http.StatusOK
 	if !dbOK {
 		status = http.StatusServiceUnavailable
@@ -253,6 +275,7 @@ type systemResponse struct {
 	Interface    *ifaceSummary          `json:"interface,omitempty"`
 	Scan         *monitor.ScanStatus    `json:"scan,omitempty"`
 	Network      *monitor.NetworkStatus `json:"network,omitempty"`
+	UPnP         *upnp.SystemStatus     `json:"upnp,omitempty"`
 	DeviceCount  int                    `json:"device_count"`
 	OnlineCount  int                    `json:"online_count"`
 	Subscribers  int                    `json:"subscribers"`
@@ -295,6 +318,10 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 		resp.PublicIP = netStatus.PublicIP
 	} else {
 		resp.Degraded = true
+	}
+	resp.UPnP = s.upnpStatusOrNil()
+	if resp.PublicIP == "" && resp.UPnP != nil {
+		resp.PublicIP = resp.UPnP.PublicIP
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

@@ -6,12 +6,28 @@ import (
 	"errors"
 	"fmt"
 	"time"
-
-	"github.com/dovics/lantern/internal/upnp"
 )
 
-// ListPortMappings returns all stored port mappings ordered by external port.
-func (s *Store) ListPortMappings(ctx context.Context) ([]upnp.PortMapping, error) {
+// PortMapping is the legacy local-only port_mappings table row (skeleton
+// compatibility; the real UPnP ledger lives in upnp_owned_mappings and
+// internal/upnp).
+type PortMapping struct {
+	ID            int64  `json:"id"`
+	DeviceID      *int64 `json:"device_id,omitempty"`
+	Name          string `json:"name"`
+	Protocol      string `json:"protocol"`
+	ExternalPort  int    `json:"external_port"`
+	InternalPort  int    `json:"internal_port"`
+	InternalIP    string `json:"internal_ip"`
+	Enabled       bool   `json:"enabled"`
+	LeaseDuration int    `json:"lease_duration"`
+	Source        string `json:"source"`
+	CreatedAt     int64  `json:"created_at"`
+	UpdatedAt     int64  `json:"updated_at"`
+}
+
+// ListPortMappings returns all stored legacy port mappings ordered by external port.
+func (s *Store) ListPortMappings(ctx context.Context) ([]PortMapping, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, device_id, name, protocol, external_port, internal_port, internal_ip,
 		       enabled, lease_duration, source, created_at, updated_at
@@ -20,7 +36,7 @@ func (s *Store) ListPortMappings(ctx context.Context) ([]upnp.PortMapping, error
 		return nil, fmt.Errorf("store: list port mappings: %w", err)
 	}
 	defer rows.Close()
-	out := []upnp.PortMapping{}
+	out := []PortMapping{}
 	for rows.Next() {
 		m, err := scanPortMapping(rows)
 		if err != nil {
@@ -34,8 +50,8 @@ func (s *Store) ListPortMappings(ctx context.Context) ([]upnp.PortMapping, error
 	return out, nil
 }
 
-// UpsertPortMapping inserts or replaces a mapping keyed by (protocol, external_port).
-func (s *Store) UpsertPortMapping(ctx context.Context, m upnp.PortMapping) (upnp.PortMapping, error) {
+// UpsertPortMapping inserts or replaces a legacy mapping keyed by (protocol, external_port).
+func (s *Store) UpsertPortMapping(ctx context.Context, m PortMapping) (PortMapping, error) {
 	now := time.Now().Unix()
 	if m.Protocol == "" {
 		m.Protocol = "TCP"
@@ -62,7 +78,7 @@ func (s *Store) UpsertPortMapping(ctx context.Context, m upnp.PortMapping) (upnp
 	`, m.DeviceID, m.Name, m.Protocol, m.ExternalPort, m.InternalPort, m.InternalIP,
 		m.Enabled, m.LeaseDuration, m.Source, m.CreatedAt, m.UpdatedAt)
 	if err != nil {
-		return upnp.PortMapping{}, fmt.Errorf("store: upsert port mapping: %w", err)
+		return PortMapping{}, fmt.Errorf("store: upsert port mapping: %w", err)
 	}
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, device_id, name, protocol, external_port, internal_port, internal_ip,
@@ -70,12 +86,12 @@ func (s *Store) UpsertPortMapping(ctx context.Context, m upnp.PortMapping) (upnp
 		FROM port_mappings WHERE protocol = ? AND external_port = ?`, m.Protocol, m.ExternalPort)
 	out, err := scanPortMapping(row)
 	if errors.Is(err, sql.ErrNoRows) {
-		return upnp.PortMapping{}, ErrNotFound
+		return PortMapping{}, ErrNotFound
 	}
 	return out, err
 }
 
-// DeletePortMapping removes a mapping by id.
+// DeletePortMapping removes a legacy mapping by id.
 func (s *Store) DeletePortMapping(ctx context.Context, id int64) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM port_mappings WHERE id = ?`, id)
 	if err != nil {
@@ -84,15 +100,15 @@ func (s *Store) DeletePortMapping(ctx context.Context, id int64) error {
 	return requireAffected(res, "port mapping")
 }
 
-func scanPortMapping(r rowScanner) (upnp.PortMapping, error) {
+func scanPortMapping(r rowScanner) (PortMapping, error) {
 	var (
-		m        upnp.PortMapping
+		m        PortMapping
 		deviceID sql.NullInt64
 		enabled  int
 	)
 	if err := r.Scan(&m.ID, &deviceID, &m.Name, &m.Protocol, &m.ExternalPort, &m.InternalPort,
 		&m.InternalIP, &enabled, &m.LeaseDuration, &m.Source, &m.CreatedAt, &m.UpdatedAt); err != nil {
-		return upnp.PortMapping{}, err
+		return PortMapping{}, err
 	}
 	if deviceID.Valid {
 		m.DeviceID = &deviceID.Int64

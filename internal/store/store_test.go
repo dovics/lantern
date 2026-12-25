@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 
@@ -33,8 +34,8 @@ func TestMigrationsApplied(t *testing.T) {
 		}
 		versions = append(versions, v)
 	}
-	if len(versions) < 2 || versions[0] != 1 || versions[1] != 2 {
-		t.Fatalf("migration versions = %v, want [1 2 ...]", versions)
+	if len(versions) < 3 || versions[0] != 1 || versions[1] != 2 || versions[2] != 3 {
+		t.Fatalf("migration versions = %v, want [1 2 3 ...]", versions)
 	}
 	// Reopening an existing DB must not re-apply migrations.
 	path := st.DB().Stats()
@@ -391,3 +392,93 @@ func TestSettingsCRUD(t *testing.T) {
 }
 
 func strptr(s string) *string { return &s }
+
+func TestOwnedMappingsLedgerCRUD(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	empty, err := st.ListOwnedMappings(ctx)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("initial ledger = %+v, err=%v", empty, err)
+	}
+	if _, found, err := st.GetOwnedMappingByKey(ctx, "TCP", 45001); err != nil || found {
+		t.Fatalf("missing key: found=%v err=%v", found, err)
+	}
+	dev, _, err := st.InsertDeviceIfMissing(ctx, scanner.Device{MAC: "aa:bb:cc:00:00:41", IP: "192.168.1.59"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	devID := dev.ID
+	saved, err := st.UpsertOwnedMapping(ctx, OwnedMapping{
+		Protocol: "TCP", ExternalPort: 45001, InternalPort: 8080, InternalIP: "192.168.1.59",
+		Description: "lantern: web", LeaseDuration: 120, Enabled: true, DeviceID: &devID, LastAppliedAt: 100,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.ID <= 0 || saved.CreatedAt == 0 || saved.UpdatedAt == 0 || saved.Protocol != "TCP" || !saved.Enabled {
+		t.Fatalf("saved = %+v", saved)
+	}
+	if saved.DeviceID == nil || *saved.DeviceID != devID {
+		t.Errorf("device id = %v", saved.DeviceID)
+	}
+	// Upsert on same key keeps the id/created_at and updates fields.
+	updated, err := st.UpsertOwnedMapping(ctx, OwnedMapping{
+		Protocol: "TCP", ExternalPort: 45001, InternalPort: 8081, InternalIP: "192.168.1.59",
+		Description: "lantern: web2", LeaseDuration: 0, Enabled: true, LastAppliedAt: 200,
+		CreatedAt: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.ID != saved.ID || updated.CreatedAt != saved.CreatedAt || updated.InternalPort != 8081 || updated.LeaseDuration != 0 {
+		t.Errorf("updated = %+v (saved id %d created %d)", updated, saved.ID, saved.CreatedAt)
+	}
+	if updated.DeviceID != nil {
+		t.Errorf("device id should be cleared: %v", updated.DeviceID)
+	}
+	// Touch updates last_applied_at.
+	if err := st.TouchOwnedMapping(ctx, saved.ID, 999); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.GetOwnedMapping(ctx, saved.ID)
+	if err != nil || got.LastAppliedAt != 999 {
+		t.Errorf("after touch = %+v err=%v", got, err)
+	}
+	// Second key.
+	if _, err := st.UpsertOwnedMapping(ctx, OwnedMapping{Protocol: "UDP", ExternalPort: 45001, InternalPort: 45001, InternalIP: "192.168.1.59", Description: "lantern: udp", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	list, err := st.ListOwnedMappings(ctx)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("list = %+v err=%v", list, err)
+	}
+	// Delete by id / by key / missing.
+	if err := st.DeleteOwnedMapping(ctx, saved.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteOwnedMapping(ctx, saved.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("delete missing = %v", err)
+	}
+	if err := st.DeleteOwnedMappingByKey(ctx, "UDP", 45001); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ := st.ListOwnedMappings(ctx); len(list) != 0 {
+		t.Errorf("ledger not empty: %+v", list)
+	}
+}
+
+func TestFindDeviceIDByIP(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	if id, err := st.FindDeviceIDByIP(ctx, "192.168.1.59"); err != nil || id != nil {
+		t.Fatalf("no device: id=%v err=%v", id, err)
+	}
+	d, _, err := st.InsertDeviceIfMissing(ctx, scanner.Device{MAC: "aa:bb:cc:00:00:40", IP: "192.168.1.59"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := st.FindDeviceIDByIP(ctx, "192.168.1.59")
+	if err != nil || id == nil || *id != d.ID {
+		t.Errorf("found = %v, want %d (err=%v)", id, d.ID, err)
+	}
+}

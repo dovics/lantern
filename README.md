@@ -2,7 +2,7 @@
 
 家庭局域网感知与网络健康工具：轻量、单容器、自用。Go 单二进制后端 + 内嵌 React 拓扑图前端 + SQLite，跑在 x99 上持续观测局域网。
 
-> 产品与路线图见 [`docs/product.md`](docs/product.md)、[`docs/tech-stack.md`](docs/tech-stack.md)、[`docs/roadmap.md`](docs/roadmap.md)；Phase 0 实测结论见 [`docs/phase0-findings.md`](docs/phase0-findings.md)；Phase 1 后端实现要点见 [`docs/phase1-core-notes.md`](docs/phase1-core-notes.md)。
+> 产品与路线图见 [`docs/product.md`](docs/product.md)、[`docs/tech-stack.md`](docs/tech-stack.md)、[`docs/roadmap.md`](docs/roadmap.md)；Phase 0 实测结论见 [`docs/phase0-findings.md`](docs/phase0-findings.md)；Phase 1 后端实现要点见 [`docs/phase1-core-notes.md`](docs/phase1-core-notes.md) 与 [`docs/phase1-upnp-notes.md`](docs/phase1-upnp-notes.md)。
 
 ## 当前状态（Phase 1 后端核心）
 
@@ -13,7 +13,9 @@
 - **新设备告警**：首次见到陌生 MAC 时创建 `new_device` 站内通知并通过 SSE 推送；启动首轮扫描/短暂基线窗口内发现的设备视为已知不告警（重启不误报）。
 - **Wake-on-LAN**：真实发送 Magic Packet（UDP 9 → `255.255.255.255` + 子网广播），支持按设备 id 或任意 MAC。
 - **能力自检与降级**：启动时检测 ARP/ICMP/邻居表/mDNS/SSDP，缺失原语时进入降级模式（邻居表 + 多播 + TCP 兜底仍可用），通过 `/api/health`、`/api/system` 暴露能力状态。
-- **未包含**：UPnP 端口映射、公网 IP/DDNS（由后续 UPnP worker 实现；`internal/upnp` 占位保留，monitor 已留好 `SetStatusProvider` 与 `SetCapabilities` 扩展点）。前端页面仅做最小适配，拓扑/历史展示仍以既有页面为主。
+- **UPnP 端口映射管理**：通过 UPnP IGD（`WANIPConnection:1`，SSDP 发现 + 设备描述校验，跳过 403 干扰项，控制 URL 每次发现重取）实时枚举路由器映射（`GetGenericPortMappingEntry` 到 713）、新增/更新/删除；自有映射以 SQLite 台账 `upnp_owned_mappings` + 描述前缀 `lantern: ` 识别；新增前预查覆盖保护（同端口非自有条目 409 + existing，需显式 `overwrite:true`），表满（约 64 条，厂商返回 500）时 409 并降级为只读展示 + 自有映射保活、不淘汰任何条目；`lease>0` 每 `lease/2` 续期，启动/周期对账自动重建缺失的自有映射并站内通知；非自有映射（Tailscale/ZeroTier 等）绝不自动修改。
+- **公网 IP 监控**：通过 UPnP `GetExternalIPAddress` 获取并持久化基线（60s 轮询、可配/可关），变化时写站内通知并 SSE 广播 `public_ip`；再次启动不重复告警。**只提醒，不自动更新 DDNS**。
+- **未包含**：DDNS 自动更新（按主人决定不做）；前端 UPnP 面板与新字段/事件的完整适配（另一 worker 负责）。前端页面仅做最小适配，拓扑/历史展示仍以既有页面为主。
 
 ## 本地开发
 
@@ -53,6 +55,9 @@ cd web && npm run dev                      # http://localhost:5173
 | `LANTERN_PROBE_TIMEOUT` | `1s` | 单机探测超时（ICMP / TCP / ARP 单包） |
 | `LANTERN_PROBE_PORTS` | `80,443,22,445,62078` | TCP 兜底探测端口（逗号分隔） |
 | `LANTERN_SCAN_WINDOW` | `3s` | 启动/手动扫描时主动 mDNS/SSDP 查询监听窗口 |
+| `LANTERN_UPNP_INTERVAL` | `60s` | UPnP 映射对账/保活/重建周期（钳制 15s–10m） |
+| `LANTERN_PUBLIC_IP_INTERVAL` | `60s` | 公网 IP 轮询周期；`0` 关闭；最小 15s |
+| `LANTERN_UPNP_DISABLED` | 未设置 | 设为 `1` 完全关闭 UPnP 服务（端口映射接口降级） |
 | `LANTERN_DEGRADED` | 未设置 | 设为 `1` 强制降级模式（禁用主动 ARP/ICMP） |
 | `LANTERN_SEED_DEMO` | 未设置 | 设为 `1` 时，若 `devices` 表为空则写入 7 台演示设备 |
 | `LANTERN_DEMO_EVENTS` | 未设置 | 设为 `1` 时每 30 秒推送一条演示通知（验证 SSE） |
@@ -70,13 +75,16 @@ make docker-build      # docker build -t lantern:latest .
 
 ### 测试
 
-- 单元测试（`go test ./...`）：scanner 解析（ARP 表/路由、mDNS、SSDP、UPnP 描述、OUI、类型推断、WOL 包）、monitor 防抖状态机与告警基线、store 迁移/CRUD/统计/分页、API handlers（临时 SQLite 库）。**不依赖真实网络和特权**。
+- 单元测试（`go test ./...`）：scanner 解析（ARP 表/路由、mDNS、SSDP、UPnP 描述、OUI、类型推断、WOL 包）、monitor 防抖状态机与告警基线、store 迁移/CRUD/统计/分页、upnp（错误码分类、goupnp SOAP 层模拟路由器、覆盖保护、表满 64、对账重建、租约续期、公网 IP 基线/变化告警、退避恢复，使用 FakeIGD）、API handlers（临时 SQLite 库 + FakeIGD）。**不依赖真实网络和特权**。
 - 集成测试（`go test -tags integration ./internal/scanner/`）：真实邻居表、ARP socket、raw ICMP、mDNS/SSDP 收包、/24 ARP 扫描、WOL 发包。在 x99 容器内运行示例：
 
 ```bash
 CGO_ENABLED=0 GOTOOLCHAIN=local go test -tags integration -c -o /tmp/scanner-it.test ./internal/scanner/
 docker run --rm --network host --cap-add NET_RAW -v /tmp/scanner-it.test:/it:ro \
   golang:1.25-alpine /it -test.v
+
+# UPnP 只读集成测试（真实光猫；加 LANTERN_UPNP_WRITE_TEST=1 会临时增删一条 45690/TCP 映射并校验基线恢复）
+go test -tags integration -v -run TestIntegrationUPnP ./internal/upnp/
 ```
 
 ### 验证
@@ -87,7 +95,10 @@ curl http://127.0.0.1:18080/api/system          # 汇总（/api/status 同义）
 curl http://127.0.0.1:18080/api/devices         # 设备列表 + 在线统计字段
 curl -X POST http://127.0.0.1:18080/api/scan    # 触发手动扫描（异步）
 curl http://127.0.0.1:18080/api/scan/status
-curl -N http://127.0.0.1:18080/api/events       # SSE：hello / heartbeat / notification / device / scan / public_ip
+curl http://127.0.0.1:18080/api/port-mappings   # 路由器实时枚举 + 台账合并；router 状态
+curl -X POST http://127.0.0.1:18080/api/port-mappings/sync   # 立即重新发现+枚举+对账+公网 IP 检查
+curl http://127.0.0.1:18080/api/upnp/status     # UPnP 缓存状态（公网 IP、used、degraded、上次重建）
+curl -N http://127.0.0.1:18080/api/events       # SSE：hello / heartbeat / notification / device / scan / public_ip / upnp
 ```
 
 ## Docker 部署
@@ -116,8 +127,8 @@ lantern/
 │   ├── monitor/          # 发现/探活调度、防抖状态机、告警基线、能力自检、状态汇总
 │   ├── notify/           # 站内通知中心（落库 + SSE 广播）
 │   ├── scanner/          # 邻居表、ARP、ICMP/TCP 探测、mDNS、SSDP、OUI、类型推断、WOL
-│   ├── store/            # SQLite 存储与迁移（0001 + 0002）
-│   ├── upnp/             # UPnP IGD（占位，留给 UPnP worker）
+│   ├── store/            # SQLite 存储与迁移（0001 + 0002 + 0003_upnp）
+│   ├── upnp/             # UPnP IGD 客户端（goupnp）、台账/保活/重建/公网 IP 服务、FakeIGD
 │   └── web/              # go:embed 前端产物（internal/web/dist）
 ├── web/                  # React 19 + Vite + Tailwind v4 + React Flow
 ├── docs/                 # 产品 / 技术选型 / Roadmap / Phase 0 实测 / Phase 1 笔记
@@ -130,8 +141,8 @@ lantern/
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/health` | 健康检查：DB、SSE 订阅者、uptime、`capabilities`、`degraded`、`port`、`interface`、`scan` |
-| GET | `/api/system`（= `/api/status`） | 系统汇总：能力、接口、扫描状态、设备/在线数、网络状态（公网 IP 由 UPnP worker 填充） |
+| GET | `/api/health` | 健康检查：DB、SSE 订阅者、uptime、`capabilities`（含 `upnp`）、`degraded`、`port`、`interface`、`scan`、`public_ip`、`upnp` |
+| GET | `/api/system`（= `/api/status`） | 系统汇总：能力、接口、扫描状态、设备/在线数、`network{public_ip, public_ip_since, online, checked_at}`、`upnp{...}`、顶层 `public_ip` |
 | GET | `/api/devices` | 设备列表，附带 `online_since`、`disconnects`、`uptime_seconds`、`current_uptime_seconds`、`type_source` |
 | GET | `/api/devices/{id}` | 单个设备 |
 | POST | `/api/devices` | 新增/更新设备（供测试/种子数据） |
@@ -144,16 +155,21 @@ lantern/
 | POST | `/api/wol` | 对任意 MAC 发魔术包（`{"mac":"..."}`） |
 | POST | `/api/scan` | 触发异步手动扫描（返回 `accepted`、`scan_id`、`status`） |
 | GET | `/api/scan/status` | 扫描状态（运行中/阶段/上次结果/下次探活时间） |
-| GET/POST/DELETE | `/api/port-mappings[/{id}]` | 端口映射台账（占位：仅本地记录，UPnP worker 后续接入） |
+| GET | `/api/port-mappings` | 路由器实时枚举 + 台账合并；`{mappings, count, router{available, capacity, used, control_url, last_sync_at, last_error, degraded}}`；路由器不可达 200 降级 |
+| POST | `/api/port-mappings` | 新增/更新映射；覆盖保护 409 `conflict` + `existing`（`overwrite:true` 才覆盖非自有）；表满 409 `table_full`；路由器错误 502；201 + 映射 |
+| DELETE | `/api/port-mappings/{id}` | 删除映射；`id` 为 GET 返回的 id（正数自有；负数非自有需 `?force=true`）；也可 `?protocol=&external_port=`；成功 204 |
+| POST | `/api/port-mappings/sync` | 立即重新发现 + 枚举 + 对账（重建/续期）+ 公网 IP 检查，返回最新列表/状态 |
+| POST | `/api/port-mappings/{id}/renew` | 立即续期自有映射（重发 AddPortMapping） |
+| GET | `/api/upnp/status` | UPnP 缓存状态：公网 IP/since/ok、used、capacity_estimate、degraded、owned_count、上次重建 |
 | GET | `/api/notifications` | 通知列表 + 未读数 |
 | POST | `/api/notifications/{id}/read`、`/api/notifications/read-all` | 标记已读 |
 | GET/PUT | `/api/settings[/{key}]` | 设置读写 |
-| GET | `/api/events` | SSE：`hello`、`heartbeat`（25s）、`notification`、`device`、`scan`、`public_ip` |
+| GET | `/api/events` | SSE：`hello`、`heartbeat`（25s）、`notification`、`device`、`scan`、`public_ip`（`{ip, prev_ip, changed_at}`）、`upnp`（`{action, ...}`） |
 
-> 详细字段语义、事件 payload 与给其他 worker 的接口约定见 [`docs/phase1-core-notes.md`](docs/phase1-core-notes.md)。
+> 详细字段语义、事件 payload 与给其他 worker 的接口约定见 [`docs/phase1-core-notes.md`](docs/phase1-core-notes.md)；UPnP/公网 IP 的最终 API 契约（字段、错误码、删除方式）见 [`docs/phase1-upnp-notes.md`](docs/phase1-upnp-notes.md)。
 
 ## 尚未实现（后续阶段）
 
-- UPnP IGD 枚举 / 新增 / 删除 / 保活与公网 IP 获取、DDNS（UPnP worker）；
-- 前端：服务目录、健康曲线、IPv6 观测等 Phase 2 内容；
+- DDNS 自动更新（按决定不做，公网 IP 变化只做站内提醒）；
+- 前端：UPnP 面板对新字段/删除确认/`upnp` 事件的完整适配（另一 worker 负责）、服务目录、健康曲线、IPv6 观测等 Phase 2 内容；
 - 浏览器端展示能力降级提示与在线统计的完整 UI（当前仅最小适配：类型定义、扫描触发、WOL 反馈）。
