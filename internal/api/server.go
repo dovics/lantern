@@ -235,11 +235,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		resp.Scan = &st
 	} else {
 		resp.Capabilities = monitor.Capabilities{
-			ARP:      monitor.Capability{Available: false, Reason: "monitor 未启动"},
-			ICMP:     monitor.Capability{Available: false, Reason: "monitor 未启动"},
-			Neighbor: monitor.Capability{Available: false, Reason: "monitor 未启动"},
-			MDNS:     monitor.Capability{Available: false, Reason: "monitor 未启动"},
-			SSDP:     monitor.Capability{Available: false, Reason: "monitor 未启动"},
+			ARP:       monitor.Capability{Available: false, Reason: "monitor 未启动"},
+			ICMP:      monitor.Capability{Available: false, Reason: "monitor 未启动"},
+			Neighbor:  monitor.Capability{Available: false, Reason: "monitor 未启动"},
+			MDNS:      monitor.Capability{Available: false, Reason: "monitor 未启动"},
+			SSDP:      monitor.Capability{Available: false, Reason: "monitor 未启动"},
+			Tailscale: monitor.TailscaleCapability{Available: false, Reason: "monitor 未启动"},
 		}
 		resp.Degraded = true
 	}
@@ -265,21 +266,22 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 // state, notification subscriber count and network status (public IP is
 // filled by the UPnP worker's StatusProvider when registered).
 type systemResponse struct {
-	Service      string                 `json:"service"`
-	Version      string                 `json:"version,omitempty"`
-	UptimeSec    int64                  `json:"uptime_sec"`
-	Time         int64                  `json:"time"`
-	Addr         string                 `json:"addr,omitempty"`
-	Degraded     bool                   `json:"degraded"`
-	Capabilities monitor.Capabilities   `json:"capabilities"`
-	Interface    *ifaceSummary          `json:"interface,omitempty"`
-	Scan         *monitor.ScanStatus    `json:"scan,omitempty"`
-	Network      *monitor.NetworkStatus `json:"network,omitempty"`
-	UPnP         *upnp.SystemStatus     `json:"upnp,omitempty"`
-	DeviceCount  int                    `json:"device_count"`
-	OnlineCount  int                    `json:"online_count"`
-	Subscribers  int                    `json:"subscribers"`
-	PublicIP     string                 `json:"public_ip,omitempty"`
+	Service      string                   `json:"service"`
+	Version      string                   `json:"version,omitempty"`
+	UptimeSec    int64                    `json:"uptime_sec"`
+	Time         int64                    `json:"time"`
+	Addr         string                   `json:"addr,omitempty"`
+	Degraded     bool                     `json:"degraded"`
+	Capabilities monitor.Capabilities     `json:"capabilities"`
+	Interface    *ifaceSummary            `json:"interface,omitempty"`
+	Scan         *monitor.ScanStatus      `json:"scan,omitempty"`
+	Network      *monitor.NetworkStatus   `json:"network,omitempty"`
+	UPnP         *upnp.SystemStatus       `json:"upnp,omitempty"`
+	Tailscale    *monitor.TailscaleStatus `json:"tailscale,omitempty"`
+	DeviceCount  int                      `json:"device_count"`
+	OnlineCount  int                      `json:"online_count"`
+	Subscribers  int                      `json:"subscribers"`
+	PublicIP     string                   `json:"public_ip,omitempty"`
 }
 
 func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
@@ -322,6 +324,10 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 	resp.UPnP = s.upnpStatusOrNil()
 	if resp.PublicIP == "" && resp.UPnP != nil {
 		resp.PublicIP = resp.UPnP.PublicIP
+	}
+	if s.monitor != nil {
+		ts := s.monitor.TailscaleStatus()
+		resp.Tailscale = &ts
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

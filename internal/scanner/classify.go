@@ -78,6 +78,24 @@ func InferType(gateway bool, hostname, vendor string, services []string) DeviceT
 	return TypeUnknown
 }
 
+// InferTailnetType guesses a device type for a Tailscale node from the OS and
+// hostname reported by tailscaled. OS is authoritative for the common cases
+// (iOS/Android -> phone, macOS/Windows/Linux -> computer); otherwise the
+// regular hostname heuristic is used, defaulting to computer since tailnet
+// peers are almost always personal machines.
+func InferTailnetType(osName, hostname string) DeviceType {
+	switch strings.ToLower(strings.TrimSpace(osName)) {
+	case "ios", "ipados", "android":
+		return TypePhone
+	case "macos", "windows", "linux", "freebsd", "openbsd", "chromeos":
+		return TypeComputer
+	}
+	if t := InferType(false, hostname, "", nil); t != TypeUnknown {
+		return t
+	}
+	return TypeComputer
+}
+
 func normalizeServices(services []string) []string {
 	out := make([]string, 0, len(services))
 	for _, s := range services {

@@ -158,13 +158,39 @@ func (s *Store) migrate(ctx context.Context) error {
 }
 
 func (s *Store) applyMigration(ctx context.Context, m migration) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	// Run the migration on a dedicated connection with foreign_keys OFF for
+	// the whole pass. SQLite ignores PRAGMA foreign_keys inside a transaction,
+	// and table-rebuild migrations (DROP + RENAME of devices) need it off so
+	// child table foreign keys keep pointing at the new "devices" table
+	// instead of being rewritten to the dropped table. Migrations run during
+	// Open before the store is shared, so no other connection is active yet.
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("store: migration %s: acquire conn: %w", m.name, err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+		return fmt.Errorf("store: migration %s: disable foreign_keys: %w", m.name, err)
+	}
+	defer func() {
+		// Restore before returning the connection to the pool.
+		_, _ = conn.ExecContext(context.Background(), `PRAGMA foreign_keys = ON`)
+	}()
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("store: begin migration %s: %w", m.name, err)
 	}
 	defer tx.Rollback()
 	if _, err := tx.ExecContext(ctx, m.sql); err != nil {
 		return fmt.Errorf("store: apply migration %s: %w", m.name, err)
+	}
+	// Verify referential integrity before committing the migration.
+	if rows, ferr := tx.QueryContext(ctx, `PRAGMA foreign_key_check`); ferr == nil {
+		violated := rows.Next()
+		rows.Close()
+		if violated {
+			return fmt.Errorf("store: migration %s violated foreign key constraints", m.name)
+		}
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`,

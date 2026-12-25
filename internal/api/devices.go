@@ -13,12 +13,24 @@ import (
 	"github.com/dovics/lantern/internal/store"
 )
 
+// handleListDevices returns all devices (LAN and tailnet). The optional
+// ?network=lan|tailnet filter narrows the result; devices always carry a
+// "network" field ("lan" or "tailnet").
 func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 	devices, err := s.store.ListDevices(r.Context())
 	if err != nil {
 		s.log.Error("list devices", "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to list devices")
 		return
+	}
+	if filter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("network"))); filter != "" {
+		filtered := make([]scanner.Device, 0, len(devices))
+		for _, d := range devices {
+			if d.Network == filter {
+				filtered = append(filtered, d)
+			}
+		}
+		devices = filtered
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"devices": devices,
@@ -142,9 +154,14 @@ func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid device id")
 		return
 	}
-	var mac string
+	var network, key string
 	if d, gerr := s.store.GetDevice(r.Context(), id); gerr == nil {
-		mac = d.MAC
+		network = d.Network
+		if d.IsTailnet() {
+			key = d.TailnetID
+		} else {
+			key = d.MAC
+		}
 	}
 	if err := s.store.DeleteDevice(r.Context(), id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -155,8 +172,8 @@ func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to delete device")
 		return
 	}
-	if s.monitor != nil && mac != "" {
-		s.monitor.ForgetDevice(mac)
+	if s.monitor != nil && key != "" {
+		s.monitor.ForgetDeviceKey(network, key)
 	}
 	s.center.Broadcast(notify.Event{Type: notify.EventDevice, Payload: map[string]any{"deleted_id": id}})
 	w.WriteHeader(http.StatusNoContent)
@@ -177,6 +194,12 @@ func (s *Server) handleWakeOnLAN(w http.ResponseWriter, r *http.Request) {
 		}
 		s.log.Error("wol: load device", "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to load device")
+		return
+	}
+	// Wake-on-LAN is a LAN broadcast primitive: tailnet devices have no LAN
+	// MAC and cannot be woken over the tailnet.
+	if d.IsTailnet() {
+		writeError(w, http.StatusBadRequest, "Wake-on-LAN 不支持 Tailscale / tailnet 设备（仅支持局域网设备）")
 		return
 	}
 	s.sendWOL(w, r, d.MAC, d.DisplayName(), &d.ID)
@@ -321,7 +344,8 @@ type exportDevice struct {
 // handleExportDevices exports all devices as CSV (?format=csv, default) or
 // JSON (?format=json). CSV columns: mac,ip,hostname,name,note,vendor,type,
 // online,is_gateway,services,first_seen,last_seen,online_since,disconnects,
-// uptime_seconds,current_uptime_seconds,type_source.
+// uptime_seconds,current_uptime_seconds,type_source,network,tailnet_id,
+// tailnet_dns_name,os,exit_node,tags.
 func (s *Server) handleExportDevices(w http.ResponseWriter, r *http.Request) {
 	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
 	if format == "" {
@@ -358,16 +382,19 @@ func (s *Server) handleExportDevices(w http.ResponseWriter, r *http.Request) {
 			"mac", "ip", "hostname", "name", "note", "vendor", "type", "online", "is_gateway",
 			"services", "first_seen", "last_seen", "online_since", "disconnects",
 			"uptime_seconds", "current_uptime_seconds", "type_source",
+			"network", "tailnet_id", "tailnet_dns_name", "os", "exit_node", "tags",
 		})
 		for _, d := range devices {
 			svcs, _ := json.Marshal(d.Services)
+			tags, _ := json.Marshal(nonNilStrings(d.Tags))
 			_ = cw.Write([]string{
 				d.MAC, d.IP, d.Hostname, d.Name, d.Note, d.Vendor, string(d.Type),
 				strconv.FormatBool(d.Online), strconv.FormatBool(d.IsGateway),
 				string(svcs), strconv.FormatInt(d.FirstSeen, 10), strconv.FormatInt(d.LastSeen, 10),
 				strconv.FormatInt(d.OnlineSince, 10), strconv.Itoa(d.Disconnects),
 				strconv.FormatInt(d.UptimeSeconds, 10), strconv.FormatInt(d.CurrentUptimeSeconds, 10),
-				d.TypeSource,
+				d.TypeSource, d.Network, d.TailnetID, d.TailnetDNSName, d.OS,
+				strconv.FormatBool(d.ExitNode), string(tags),
 			})
 		}
 		cw.Flush()
@@ -386,4 +413,11 @@ func pathID(r *http.Request, name string) (int64, error) {
 		return 0, errors.New("invalid id")
 	}
 	return id, nil
+}
+
+func nonNilStrings(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/dovics/lantern/internal/scanner"
@@ -15,13 +16,15 @@ import (
 var ErrNotFound = errors.New("store: not found")
 
 const deviceColumns = `id, mac, ip, hostname, name, note, vendor, type, online, is_gateway, services,
-	first_seen, last_seen, online_since, uptime_seconds, disconnects, type_source`
+	first_seen, last_seen, online_since, uptime_seconds, disconnects, type_source,
+	network, tailnet_id, tailnet_dns_name, os, exit_node, tags`
 
-// ListDevices returns all known devices, gateway first, then by IP. The
+// ListDevices returns all known devices (LAN and tailnet), gateway first,
+// then LAN devices sorted by IP followed by tailnet devices sorted by IP. The
 // dynamic uptime fields are computed relative to now.
 func (s *Store) ListDevices(ctx context.Context) ([]scanner.Device, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+deviceColumns+` FROM devices ORDER BY is_gateway DESC, ip ASC, id ASC`)
+		`SELECT `+deviceColumns+` FROM devices ORDER BY is_gateway DESC, network ASC, ip ASC, id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list devices: %w", err)
 	}
@@ -52,16 +55,33 @@ func (s *Store) GetDevice(ctx context.Context, id int64) (scanner.Device, error)
 	return d, nil
 }
 
-// GetDeviceByMAC loads one device by MAC address.
+// GetDeviceByMAC loads one LAN device by MAC address. Tailnet devices are
+// looked up by tailnet id instead (see GetDeviceByTailnetID).
 func (s *Store) GetDeviceByMAC(ctx context.Context, mac string) (scanner.Device, error) {
 	row := s.db.QueryRowContext(ctx,
-		`SELECT `+deviceColumns+` FROM devices WHERE mac = ?`, mac)
+		`SELECT `+deviceColumns+` FROM devices WHERE mac = ? AND network = 'lan'`, mac)
 	d, err := scanDevice(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return scanner.Device{}, ErrNotFound
 	}
 	if err != nil {
 		return scanner.Device{}, fmt.Errorf("store: get device by mac: %w", err)
+	}
+	fillDynamicStats(&d, time.Now().Unix())
+	return d, nil
+}
+
+// GetDeviceByTailnetID loads one tailnet device by its stable Tailscale node
+// id.
+func (s *Store) GetDeviceByTailnetID(ctx context.Context, tailnetID string) (scanner.Device, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+deviceColumns+` FROM devices WHERE tailnet_id = ? AND network = 'tailnet'`, tailnetID)
+	d, err := scanDevice(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return scanner.Device{}, ErrNotFound
+	}
+	if err != nil {
+		return scanner.Device{}, fmt.Errorf("store: get device by tailnet id: %w", err)
 	}
 	fillDynamicStats(&d, time.Now().Unix())
 	return d, nil
@@ -81,13 +101,24 @@ func fillDynamicStats(d *scanner.Device, now int64) {
 	}
 }
 
-// UpsertDevice inserts a device keyed by MAC or updates the mutable fields.
-// User-assigned name/note are preserved on conflict. On insert, an online
-// device starts its online session now. On conflict the existing session
-// counters are preserved (the online flag is only flipped via the dedicated
-// transition methods used by the monitor) unless the caller passes online and
-// the device did not exist.
+// UpsertDevice inserts a device or updates the mutable fields. LAN devices
+// are keyed by MAC; tailnet devices are keyed by TailnetID (their MAC column
+// is empty). User-assigned name/note are preserved on conflict. On insert, an
+// online device starts its online session now. On conflict the existing
+// session counters are preserved (the online flag is only flipped via the
+// dedicated transition methods used by the monitor) unless the caller passes
+// online and the device did not exist.
 func (s *Store) UpsertDevice(ctx context.Context, d scanner.Device) (scanner.Device, error) {
+	network := scanner.NormalizeNetwork(d.Network)
+	d.Network = network
+	if network == scanner.NetworkTailnet {
+		d.MAC = ""
+		if strings.TrimSpace(d.TailnetID) == "" {
+			return scanner.Device{}, fmt.Errorf("store: upsert tailnet device: tailnet_id is required")
+		}
+	} else if d.MAC == "" {
+		return scanner.Device{}, fmt.Errorf("store: upsert device: mac is required")
+	}
 	now := time.Now().Unix()
 	if d.Type == "" {
 		d.Type = scanner.TypeUnknown
@@ -102,6 +133,10 @@ func (s *Store) UpsertDevice(ctx context.Context, d scanner.Device) (scanner.Dev
 	if err != nil {
 		return scanner.Device{}, fmt.Errorf("store: marshal services: %w", err)
 	}
+	tags, err := json.Marshal(nonNil(d.Tags))
+	if err != nil {
+		return scanner.Device{}, fmt.Errorf("store: marshal tags: %w", err)
+	}
 	onlineSince := int64(0)
 	if d.Online {
 		onlineSince = now
@@ -110,11 +145,16 @@ func (s *Store) UpsertDevice(ctx context.Context, d scanner.Device) (scanner.Dev
 	if typeSource == "" {
 		typeSource = "auto"
 	}
+	conflict := "ON CONFLICT(mac) WHERE network = 'lan'"
+	if network == scanner.NetworkTailnet {
+		conflict = "ON CONFLICT(tailnet_id) WHERE network = 'tailnet'"
+	}
 	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO devices (mac, ip, hostname, name, note, vendor, type, online, is_gateway, services,
-			first_seen, last_seen, online_since, uptime_seconds, disconnects, type_source, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
-		ON CONFLICT(mac) DO UPDATE SET
+			first_seen, last_seen, online_since, uptime_seconds, disconnects, type_source, created_at, updated_at,
+			network, tailnet_id, tailnet_dns_name, os, exit_node, tags)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`+conflict+` DO UPDATE SET
 			ip         = CASE WHEN excluded.ip <> '' THEN excluded.ip ELSE devices.ip END,
 			hostname   = CASE WHEN excluded.hostname <> '' THEN excluded.hostname ELSE devices.hostname END,
 			vendor     = CASE WHEN excluded.vendor <> '' THEN excluded.vendor ELSE devices.vendor END,
@@ -133,27 +173,46 @@ func (s *Store) UpsertDevice(ctx context.Context, d scanner.Device) (scanner.Dev
 			is_gateway = excluded.is_gateway,
 			services   = excluded.services,
 			last_seen  = MAX(devices.last_seen, excluded.last_seen),
+			tailnet_dns_name = CASE WHEN excluded.tailnet_dns_name <> '' THEN excluded.tailnet_dns_name ELSE devices.tailnet_dns_name END,
+			os         = CASE WHEN excluded.os <> '' THEN excluded.os ELSE devices.os END,
+			exit_node  = excluded.exit_node,
+			tags       = excluded.tags,
 			updated_at = excluded.updated_at
 	`, d.MAC, d.IP, d.Hostname, d.Name, d.Note, d.Vendor, d.Type, d.Online, d.IsGateway,
-		string(services), d.FirstSeen, d.LastSeen, onlineSince, typeSource, now, now)
+		string(services), d.FirstSeen, d.LastSeen, onlineSince, typeSource, now, now,
+		network, d.TailnetID, d.TailnetDNSName, d.OS, d.ExitNode, string(tags))
 	if err != nil {
 		return scanner.Device{}, fmt.Errorf("store: upsert device: %w", err)
+	}
+	if network == scanner.NetworkTailnet {
+		return s.GetDeviceByTailnetID(ctx, d.TailnetID)
 	}
 	return s.GetDeviceByMAC(ctx, d.MAC)
 }
 
-// InsertDeviceIfMissing inserts a device keyed by MAC when it does not exist
-// yet and reports whether it was newly created. Optional identity fields are
-// applied from d; existing devices are left untouched.
+// InsertDeviceIfMissing inserts a device when it does not exist yet and
+// reports whether it was newly created. LAN devices are keyed by MAC; tailnet
+// devices by TailnetID. Optional identity fields are applied from d; existing
+// devices are left untouched.
 func (s *Store) InsertDeviceIfMissing(ctx context.Context, d scanner.Device) (dev scanner.Device, created bool, err error) {
-	if _, err := s.GetDeviceByMAC(ctx, d.MAC); err == nil {
-		existing, gerr := s.GetDeviceByMAC(ctx, d.MAC)
-		if gerr != nil {
+	network := scanner.NormalizeNetwork(d.Network)
+	d.Network = network
+	if network == scanner.NetworkTailnet {
+		d.MAC = ""
+		if strings.TrimSpace(d.TailnetID) == "" {
+			return scanner.Device{}, false, fmt.Errorf("store: insert tailnet device: tailnet_id is required")
+		}
+		if existing, gerr := s.GetDeviceByTailnetID(ctx, d.TailnetID); gerr == nil {
+			return existing, false, nil
+		} else if !errors.Is(gerr, ErrNotFound) {
 			return scanner.Device{}, false, gerr
 		}
-		return existing, false, nil
-	} else if !errors.Is(err, ErrNotFound) {
-		return scanner.Device{}, false, err
+	} else {
+		if existing, gerr := s.GetDeviceByMAC(ctx, d.MAC); gerr == nil {
+			return existing, false, nil
+		} else if !errors.Is(gerr, ErrNotFound) {
+			return scanner.Device{}, false, gerr
+		}
 	}
 	now := time.Now().Unix()
 	if d.Type == "" {
@@ -169,6 +228,10 @@ func (s *Store) InsertDeviceIfMissing(ctx context.Context, d scanner.Device) (de
 	if err != nil {
 		return scanner.Device{}, false, fmt.Errorf("store: marshal services: %w", err)
 	}
+	tags, err := json.Marshal(nonNil(d.Tags))
+	if err != nil {
+		return scanner.Device{}, false, fmt.Errorf("store: marshal tags: %w", err)
+	}
 	online := 0
 	onlineSince := int64(0)
 	if d.Online {
@@ -179,22 +242,36 @@ func (s *Store) InsertDeviceIfMissing(ctx context.Context, d scanner.Device) (de
 	if typeSource == "" {
 		typeSource = "auto"
 	}
+	conflict := "ON CONFLICT(mac) WHERE network = 'lan'"
+	if network == scanner.NetworkTailnet {
+		conflict = "ON CONFLICT(tailnet_id) WHERE network = 'tailnet'"
+	}
 	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO devices (mac, ip, hostname, name, note, vendor, type, online, is_gateway, services,
-			first_seen, last_seen, online_since, uptime_seconds, disconnects, type_source, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
-		ON CONFLICT(mac) DO NOTHING
+			first_seen, last_seen, online_since, uptime_seconds, disconnects, type_source, created_at, updated_at,
+			network, tailnet_id, tailnet_dns_name, os, exit_node, tags)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`+conflict+` DO NOTHING
 	`, d.MAC, d.IP, d.Hostname, d.Name, d.Note, d.Vendor, d.Type, online, d.IsGateway,
-		string(services), d.FirstSeen, d.LastSeen, onlineSince, typeSource, now, now)
+		string(services), d.FirstSeen, d.LastSeen, onlineSince, typeSource, now, now,
+		network, d.TailnetID, d.TailnetDNSName, d.OS, d.ExitNode, string(tags))
 	if err != nil {
 		return scanner.Device{}, false, fmt.Errorf("store: insert device: %w", err)
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
+		if network == scanner.NetworkTailnet {
+			existing, gerr := s.GetDeviceByTailnetID(ctx, d.TailnetID)
+			return existing, false, gerr
+		}
 		existing, gerr := s.GetDeviceByMAC(ctx, d.MAC)
 		return existing, false, gerr
 	}
-	dev, err = s.GetDeviceByMAC(ctx, d.MAC)
+	if network == scanner.NetworkTailnet {
+		dev, err = s.GetDeviceByTailnetID(ctx, d.TailnetID)
+	} else {
+		dev, err = s.GetDeviceByMAC(ctx, d.MAC)
+	}
 	return dev, err == nil, err
 }
 
@@ -210,6 +287,11 @@ type DeviceIdentity struct {
 	IsGateway *bool
 	// SeenAt, when non-zero, advances last_seen (never backwards).
 	SeenAt int64
+	// Tailnet metadata; empty/nil values leave existing values unchanged.
+	TailnetDNSName string
+	OS             string
+	ExitNode       *bool
+	Tags           []string
 }
 
 // UpdateDeviceIdentity applies discovery-derived metadata to a device.
@@ -246,14 +328,35 @@ func (s *Store) UpdateDeviceIdentity(ctx context.Context, id int64, in DeviceIde
 	if in.SeenAt > lastSeen {
 		lastSeen = in.SeenAt
 	}
+	tailnetDNSName := d.TailnetDNSName
+	if in.TailnetDNSName != "" {
+		tailnetDNSName = in.TailnetDNSName
+	}
+	osName := d.OS
+	if in.OS != "" {
+		osName = in.OS
+	}
+	exitNode := d.ExitNode
+	if in.ExitNode != nil {
+		exitNode = *in.ExitNode
+	}
+	tags := d.Tags
+	if in.Tags != nil {
+		tags = in.Tags
+	}
 	svcJSON, err := json.Marshal(services)
 	if err != nil {
 		return fmt.Errorf("store: marshal services: %w", err)
 	}
+	tagsJSON, err := json.Marshal(nonNil(tags))
+	if err != nil {
+		return fmt.Errorf("store: marshal tags: %w", err)
+	}
 	_, err = s.db.ExecContext(ctx, `
 		UPDATE devices SET ip = ?, hostname = ?, vendor = ?, type = ?, services = ?, is_gateway = ?,
-			last_seen = ?, updated_at = ? WHERE id = ?`,
-		ip, hostname, vendor, devType, string(svcJSON), isGateway, lastSeen, time.Now().Unix(), id)
+			last_seen = ?, updated_at = ?, tailnet_dns_name = ?, os = ?, exit_node = ?, tags = ? WHERE id = ?`,
+		ip, hostname, vendor, devType, string(svcJSON), isGateway, lastSeen, time.Now().Unix(),
+		tailnetDNSName, osName, exitNode, string(tagsJSON), id)
 	if err != nil {
 		return fmt.Errorf("store: update device identity: %w", err)
 	}
@@ -483,10 +586,17 @@ func scanDevice(r rowScanner) (scanner.Device, error) {
 		uptime              int64
 		disconnects         int
 		typeSource          string
+		network             string
+		tailnetID           string
+		tailnetDNSName      string
+		osName              string
+		exitNode            int
+		tags                string
 	)
 	err := r.Scan(&d.ID, &d.MAC, &d.IP, &d.Hostname, &d.Name, &d.Note, &d.Vendor, &d.Type,
 		&online, &gateway, &services, &firstSeen, &lastSeen,
-		&onlineSince, &uptime, &disconnects, &typeSource)
+		&onlineSince, &uptime, &disconnects, &typeSource,
+		&network, &tailnetID, &tailnetDNSName, &osName, &exitNode, &tags)
 	if err != nil {
 		return scanner.Device{}, err
 	}
@@ -498,6 +608,14 @@ func scanDevice(r rowScanner) (scanner.Device, error) {
 	d.UptimeSeconds = uptime
 	d.Disconnects = disconnects
 	d.TypeSource = typeSource
+	d.Network = scanner.NormalizeNetwork(network)
+	d.TailnetID = tailnetID
+	d.TailnetDNSName = tailnetDNSName
+	d.OS = osName
+	d.ExitNode = exitNode != 0
+	if tags != "" {
+		_ = json.Unmarshal([]byte(tags), &d.Tags)
+	}
 	if services != "" {
 		_ = json.Unmarshal([]byte(services), &d.Services)
 	}

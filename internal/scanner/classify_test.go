@@ -230,3 +230,24 @@ func TestMultiProberDoesNotPanicWithoutProbers(t *testing.T) {
 		t.Errorf("unexpected result: %+v", res)
 	}
 }
+
+func TestInferTailnetType(t *testing.T) {
+	cases := []struct {
+		osName, host string
+		want         DeviceType
+	}{
+		{"iOS", "localhost", TypePhone},
+		{"iPadOS", "ipad", TypePhone},
+		{"android", "pixel", TypePhone},
+		{"macOS", "我的MacBook Air", TypeComputer},
+		{"windows", "Desktop", TypeComputer},
+		{"linux", "dev-tm1604", TypeComputer},
+		{"", "printer", TypePrinter},
+		{"", "", TypeComputer},
+	}
+	for _, c := range cases {
+		if got := InferTailnetType(c.osName, c.host); got != c.want {
+			t.Errorf("InferTailnetType(%q, %q) = %q, want %q", c.osName, c.host, got, c.want)
+		}
+	}
+}

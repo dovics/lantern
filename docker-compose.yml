@@ -42,6 +42,13 @@ services:
       LANTERN_PUBLIC_IP_INTERVAL: "60s"
       # Disable the UPnP service entirely:
       # LANTERN_UPNP_DISABLED: "1"
+      # Tailscale tailnet discovery via the tailscaled LocalAPI Unix socket.
+      # "auto" (default): use the socket when mounted/readable, otherwise skip
+      # silently and report why in capabilities.tailscale. "off" disables it.
+      LANTERN_TAILSCALE: "auto"
+      LANTERN_TAILSCALE_SOCKET: "/var/run/tailscale/tailscaled.sock"
+      # Tailnet status refresh period (10s-10m; only reads the local socket).
+      LANTERN_TAILSCALE_REFRESH: "60s"
       # Force degraded mode (neighbor table + multicast + TCP fallback only):
       # LANTERN_DEGRADED: "1"
       # Optional demo helpers for local evaluation:
@@ -50,6 +57,12 @@ services:
     volumes:
       # SQLite database + settings (owned by root).
       - lantern-data:/data
+      # Tailscale LocalAPI socket (read-only) so tailnet peers can be listed
+      # without scanning 100.64.0.0/10. Mount the directory rather than the
+      # socket file: if Tailscale is not installed Docker would create a
+      # directory at the mount target. LANtern only reads status; remove this
+      # line or set LANTERN_TAILSCALE=off when not using Tailscale.
+      - /var/run/tailscale:/var/run/tailscale:ro
     restart: unless-stopped
 
 volumes:

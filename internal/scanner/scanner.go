@@ -65,7 +65,41 @@ type Device struct {
 	// TypeSource is "" / "auto" for inferred types and "manual" when the user
 	// pinned the type via PATCH.
 	TypeSource string `json:"type_source,omitempty"`
+
+	// Network identifies where the device was discovered: "lan" (default,
+	// MAC-keyed) or "tailnet" (Tailscale peer, keyed by TailnetID).
+	Network string `json:"network"`
+	// TailnetID is the stable Tailscale node id (Peer.ID) for tailnet
+	// devices; empty for LAN devices.
+	TailnetID string `json:"tailnet_id,omitempty"`
+	// TailnetDNSName is the MagicDNS name without the trailing dot.
+	TailnetDNSName string `json:"tailnet_dns_name,omitempty"`
+	// OS is the operating system reported by Tailscale (linux, windows,
+	// macOS, iOS, android, ...). Empty for LAN devices.
+	OS string `json:"os,omitempty"`
+	// ExitNode reports whether the tailnet node is currently used as an exit
+	// node.
+	ExitNode bool `json:"exit_node,omitempty"`
+	// Tags are the Tailscale ACL tags of the node.
+	Tags []string `json:"tags,omitempty"`
 }
+
+// Device network values.
+const (
+	NetworkLAN     = "lan"
+	NetworkTailnet = "tailnet"
+)
+
+// NormalizeNetwork maps empty/unknown values to NetworkLAN.
+func NormalizeNetwork(n string) string {
+	if n == NetworkTailnet {
+		return NetworkTailnet
+	}
+	return NetworkLAN
+}
+
+// IsTailnet reports whether the device belongs to the Tailscale tailnet.
+func (d Device) IsTailnet() bool { return d.Network == NetworkTailnet }
 
 // DisplayName returns the best available human-readable name for the device.
 func (d Device) DisplayName() string {

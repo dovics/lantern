@@ -20,6 +20,13 @@ const (
 	DefaultUPnPInterval     = 60 * time.Second
 	DefaultPublicIPInterval = 60 * time.Second
 	MinPublicIPInterval     = 15 * time.Second
+	// DefaultTailscaleSocket is tailscaled's LocalAPI Unix socket.
+	DefaultTailscaleSocket = "/var/run/tailscale/tailscaled.sock"
+	// DefaultTailscaleRefresh is the tailnet status sync period.
+	DefaultTailscaleRefresh = 60 * time.Second
+	// DefaultTailscaleMode is "auto": use the socket when it exists and is
+	// readable, otherwise skip silently and report why in capabilities.
+	DefaultTailscaleMode = "auto"
 )
 
 // Config is the resolved runtime configuration.
@@ -59,6 +66,14 @@ type Config struct {
 	PublicIPInterval time.Duration
 	// UPnPDisabled disables UPnP entirely (LANTERN_UPNP_DISABLED=1).
 	UPnPDisabled bool
+	// TailscaleMode is "auto" (default) or "off" (LANTERN_TAILSCALE).
+	TailscaleMode string
+	// TailscaleSocket is the tailscaled LocalAPI socket path
+	// (LANTERN_TAILSCALE_SOCKET; default /var/run/tailscale/tailscaled.sock).
+	TailscaleSocket string
+	// TailscaleRefresh is the tailnet node sync period
+	// (LANTERN_TAILSCALE_REFRESH; default 60s, clamped 10s..10m).
+	TailscaleRefresh time.Duration
 	// Warnings collects non-fatal configuration problems noticed at load time.
 	Warnings []string
 }
@@ -168,6 +183,40 @@ func Load() Config {
 		}
 	}
 	cfg.UPnPDisabled = os.Getenv("LANTERN_UPNP_DISABLED") == "1"
+
+	// Tailscale tailnet discovery: optional enhancement, never affects
+	// degraded mode. "auto" (default) uses the LocalAPI socket when
+	// available; "off" (or 0/false/disabled) disables it.
+	cfg.TailscaleMode = DefaultTailscaleMode
+	cfg.TailscaleSocket = DefaultTailscaleSocket
+	cfg.TailscaleRefresh = DefaultTailscaleRefresh
+	if raw := strings.ToLower(strings.TrimSpace(os.Getenv("LANTERN_TAILSCALE"))); raw != "" {
+		switch raw {
+		case "off", "0", "false", "disabled", "no":
+			cfg.TailscaleMode = "off"
+		case "auto", "on", "1", "true", "enabled", "yes":
+			cfg.TailscaleMode = "auto"
+		default:
+			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_TAILSCALE %q; using %s", raw, DefaultTailscaleMode))
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("LANTERN_TAILSCALE_SOCKET")); raw != "" {
+		cfg.TailscaleSocket = raw
+	}
+	if raw := strings.TrimSpace(os.Getenv("LANTERN_TAILSCALE_REFRESH")); raw != "" {
+		if d, err := ParseDuration(raw); err == nil && d > 0 {
+			if d < 10*time.Second {
+				cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("LANTERN_TAILSCALE_REFRESH %s too small; clamping to 10s", d))
+				d = 10 * time.Second
+			}
+			if d > 10*time.Minute {
+				d = 10 * time.Minute
+			}
+			cfg.TailscaleRefresh = d
+		} else {
+			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_TAILSCALE_REFRESH %q; using %s", raw, DefaultTailscaleRefresh))
+		}
+	}
 	return cfg
 }
 
