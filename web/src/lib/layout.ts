@@ -1,16 +1,13 @@
 import { Position } from '@xyflow/react'
 import type { Device } from '../api/types'
-import { isTailnet } from './deviceMeta'
 
 /** Approximate rendered node size (used for layout centring / spacing). */
 export const NODE_W = 224
 export const NODE_H = 148
 
-/** Tailnet zone hub card size (flow coordinates). */
-export const TAILNET_HUB_W = 168
-export const TAILNET_HUB_H = 60
-/** Node id used for the non-interactive Tailscale zone backdrop node. */
-export const TAILNET_ZONE_ID = 'tailnet-zone'
+/** Tailnet hub card size (flow coordinates), used to centre the hub in grid cells. */
+export const TAILNET_HUB_W = 224
+export const TAILNET_HUB_H = 96
 
 export type LayoutMode = 'radial' | 'ring' | 'grid'
 
@@ -20,28 +17,16 @@ export const LAYOUT_LABELS: Record<LayoutMode, string> = {
   grid: '网格布局',
 }
 
-/** Separate region holding Tailscale tailnet nodes (flow coordinates). */
-export interface TailnetZone {
-  /** zone top-left */
-  x: number
-  y: number
-  width: number
-  height: number
-  /** hub card centre */
-  hub: { x: number; y: number }
-  /** tailnet node centres (for dashed links from the hub) */
-  nodes: { id: number; x: number; y: number; online: boolean }[]
-  count: number
-  online: number
-}
-
 export interface LayoutResult {
   /** node top-left positions keyed by device id */
   positions: Record<number, { x: number; y: number }>
   /** node centre points keyed by device id (used for edge handle picking) */
   centres: Record<number, { x: number; y: number }>
-  /** present when there is at least one tailnet device */
-  tailnet?: TailnetZone
+}
+
+export interface TailnetLayoutResult extends LayoutResult {
+  /** hub card centre (flow coordinates) */
+  hub: { x: number; y: number }
 }
 
 function toResult(centres: Record<number, { x: number; y: number }>): LayoutResult {
@@ -97,7 +82,7 @@ function concentric(
 }
 
 /**
- * Computes node positions for the topology without overlaps.
+ * Computes node positions for the LAN topology (callers pass LAN devices only).
  * - radial: gateway at the centre, other devices on wide concentric ellipses.
  * - ring: gateway at the centre, devices on tighter concentric circles.
  * - grid: computed column count, gateway first.
@@ -106,115 +91,87 @@ export function layoutDevices(devices: Device[], mode: LayoutMode): LayoutResult
   const centres: Record<number, { x: number; y: number }> = {}
   if (devices.length === 0) return toResult(centres)
 
-  // LAN devices and Tailscale tailnet nodes are laid out separately: LAN keeps
-  // the existing radial/ring/grid around the gateway; tailnet nodes get their
-  // own zone (a labelled panel with a hub) to the right, so the two networks
-  // are never mixed up.
-  const lan = devices.filter((d) => !isTailnet(d))
-  const tail = devices.filter((d) => isTailnet(d))
-
-  const gateway = lan.find((d) => d.is_gateway)
-  const satellites = gateway ? lan.filter((d) => d.id !== gateway.id) : lan
+  const gateway = devices.find((d) => d.is_gateway)
+  const satellites = gateway ? devices.filter((d) => d.id !== gateway.id) : devices
 
   if (mode === 'grid') {
-    const n = lan.length
-    if (n > 0) {
-      const cols = Math.max(1, Math.ceil(Math.sqrt(Math.max(1, n) * 1.55)))
-      const ordered = gateway ? [gateway, ...satellites] : lan
-      const gapX = NODE_W + 56
-      // Extra vertical room: nodes can grow ~1 line taller (classification hint)
-      // and the hover quick-action bar floats just below each card.
-      const gapY = NODE_H + 86
-      ordered.forEach((d, i) => {
-        const col = i % cols
-        const row = Math.floor(i / cols)
-        centres[d.id] = {
-          x: Math.round((col - (cols - 1) / 2) * gapX),
-          y: Math.round((row - (Math.ceil(ordered.length / cols) - 1) / 2) * gapY),
-        }
-      })
-    }
-  } else {
-    if (gateway) centres[gateway.id] = { x: 0, y: 0 }
-
-    const spacing = NODE_W + 56
-    let points: { x: number; y: number }[]
-    if (mode === 'radial') {
-      // First ring starts far enough from the gateway node.
-      points = concentric(satellites.length, 400, 280, spacing)
-    } else {
-      points = concentric(satellites.length, 320, 320, spacing)
-    }
-
-    if (!gateway && satellites.length === 1) {
-      centres[satellites[0].id] = { x: 0, y: 0 }
-    } else {
-      satellites.forEach((d, i) => {
-        const p = points[i] ?? { x: 0, y: 0 }
-        centres[d.id] = p
-      })
-    }
-  }
-
-  let tailnet: TailnetZone | undefined
-  if (tail.length > 0) {
-    const cols = Math.max(1, Math.ceil(Math.sqrt(tail.length * 1.5)))
-    const rows = Math.ceil(tail.length / cols)
+    const n = devices.length
+    const cols = Math.max(1, Math.ceil(Math.sqrt(Math.max(1, n) * 1.55)))
+    const ordered = gateway ? [gateway, ...satellites] : devices
     const gapX = NODE_W + 56
+    // Extra vertical room: nodes can grow ~1 line taller (classification hint)
+    // and the hover quick-action bar floats just below each card.
     const gapY = NODE_H + 86
-    const headerH = 56
-    const pad = 28
-    // Rough rendered height of one card (incl. classification hint lines),
-    // leaves room for the floating hover bar without colliding with the next row.
-    const nodeBoxH = NODE_H + 48
-    const gridW = (cols - 1) * gapX + NODE_W
-    const gridH = (rows - 1) * gapY + nodeBoxH
-    const hubGap = 48
-    const zoneW = pad + TAILNET_HUB_W + hubGap + gridW + pad
-    const zoneH = headerH + pad + gridH + pad
-
-    let zoneX = 0
-    let zoneY = 0
-    const lanCentres = Object.values(centres)
-    if (lanCentres.length > 0) {
-      let maxX = -Infinity
-      let minY = Infinity
-      let maxY = -Infinity
-      for (const c of lanCentres) {
-        maxX = Math.max(maxX, c.x + NODE_W / 2)
-        minY = Math.min(minY, c.y - NODE_H / 2)
-        maxY = Math.max(maxY, c.y + NODE_H / 2)
-      }
-      zoneX = Math.round(maxX + 140)
-      zoneY = Math.round((minY + maxY) / 2 - zoneH / 2)
-    }
-
-    const gridLeft = zoneX + pad + TAILNET_HUB_W + hubGap
-    const gridTop = zoneY + headerH + pad
-    const nodeCentres: TailnetZone['nodes'] = []
-    tail.forEach((d, i) => {
+    ordered.forEach((d, i) => {
       const col = i % cols
       const row = Math.floor(i / cols)
-      const c = {
-        x: Math.round(gridLeft + NODE_W / 2 + col * gapX),
-        y: Math.round(gridTop + nodeBoxH / 2 + row * gapY),
+      centres[d.id] = {
+        x: Math.round((col - (cols - 1) / 2) * gapX),
+        y: Math.round((row - (Math.ceil(ordered.length / cols) - 1) / 2) * gapY),
       }
-      centres[d.id] = c
-      nodeCentres.push({ id: d.id, x: c.x, y: c.y, online: d.online })
     })
-    tailnet = {
-      x: zoneX,
-      y: zoneY,
-      width: zoneW,
-      height: zoneH,
-      hub: { x: Math.round(zoneX + pad + TAILNET_HUB_W / 2), y: Math.round(gridTop + gridH / 2) },
-      nodes: nodeCentres,
-      count: tail.length,
-      online: tail.filter((d) => d.online).length,
-    }
+    return toResult(centres)
   }
 
-  return { ...toResult(centres), tailnet }
+  if (gateway) centres[gateway.id] = { x: 0, y: 0 }
+
+  const spacing = NODE_W + 56
+  let points: { x: number; y: number }[]
+  if (mode === 'radial') {
+    // First ring starts far enough from the gateway node.
+    points = concentric(satellites.length, 400, 280, spacing)
+  } else {
+    points = concentric(satellites.length, 320, 320, spacing)
+  }
+
+  if (!gateway && satellites.length === 1) {
+    centres[satellites[0].id] = { x: 0, y: 0 }
+    return toResult(centres)
+  }
+
+  satellites.forEach((d, i) => {
+    const p = points[i] ?? { x: 0, y: 0 }
+    centres[d.id] = p
+  })
+  return toResult(centres)
+}
+
+/**
+ * Tailscale topology layout: a central hub card (tailnet / MagicDNS / this
+ * host's self IP) with peer nodes around it (radial / ring) or after it in a
+ * grid. Callers pass tailnet devices only.
+ */
+export function layoutTailnetDevices(devices: Device[], mode: LayoutMode): TailnetLayoutResult {
+  const centres: Record<number, { x: number; y: number }> = {}
+  const hub = { x: 0, y: 0 }
+  if (devices.length === 0) return { ...toResult(centres), hub }
+
+  if (mode === 'grid') {
+    const total = devices.length + 1 // hub first
+    const cols = Math.max(1, Math.ceil(Math.sqrt(Math.max(1, total) * 1.55)))
+    const rows = Math.ceil(total / cols)
+    const gapX = NODE_W + 56
+    const gapY = NODE_H + 86
+    const cell = (i: number) => ({
+      x: Math.round((i % cols - (cols - 1) / 2) * gapX),
+      y: Math.round((Math.floor(i / cols) - (rows - 1) / 2) * gapY),
+    })
+    Object.assign(hub, cell(0))
+    devices.forEach((d, i) => {
+      centres[d.id] = cell(i + 1)
+    })
+    return { ...toResult(centres), hub }
+  }
+
+  const spacing = NODE_W + 56
+  const points =
+    mode === 'radial'
+      ? concentric(devices.length, 400, 280, spacing)
+      : concentric(devices.length, 340, 340, spacing)
+  devices.forEach((d, i) => {
+    centres[d.id] = points[i] ?? { x: 0, y: 0 }
+  })
+  return { ...toResult(centres), hub }
 }
 
 export interface HandlePair {
