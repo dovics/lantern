@@ -91,6 +91,21 @@ export function useLanternEvents({ onEvent, onStatus }: UseLanternEventsOptions 
           void queryClient.invalidateQueries({ queryKey: queryKeys.services })
           break
         }
+        case 'security': {
+          // Phase 3 ARP/security event. Backend may emit `security` events with
+          // an arbitrary payload; always refresh status, events and exposure.
+          void queryClient.invalidateQueries({ queryKey: queryKeys.securityStatus })
+          void queryClient.invalidateQueries({ queryKey: ['security-events'] })
+          const p = parsed.payload as { kind?: string; risk?: string } | undefined
+          if (!p?.kind || p.kind === 'exposure' || String(p.kind).startsWith('exposure') || p.risk) {
+            void queryClient.invalidateQueries({ queryKey: queryKeys.exposure })
+          }
+          break
+        }
+        case 'webhook': {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.webhooks })
+          break
+        }
         default:
           break
       }
@@ -102,7 +117,7 @@ export function useLanternEvents({ onEvent, onStatus }: UseLanternEventsOptions 
       onStatusRef.current?.(everOpened ? 'connecting' : 'connecting')
       source = new EventSource('/api/events')
 
-      const named = ['notification', 'device', 'scan', 'public_ip', 'upnp', 'metrics', 'heartbeat', 'hello'] as const
+      const named = ['notification', 'device', 'scan', 'public_ip', 'upnp', 'metrics', 'security', 'webhook', 'heartbeat', 'hello'] as const
       for (const name of named) {
         source.addEventListener(name, handle as EventListener)
       }

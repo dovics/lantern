@@ -11,6 +11,7 @@ import type {
   PublicIpEventPayload,
   ScanEventPayload,
   ScanStatus,
+  SecurityEventPayload,
   UpnpEventPayload,
 } from './api/types'
 import { ApiError, downloadDevicesExport, triggerScan, updateDevice, wakeOnLan } from './api/client'
@@ -20,6 +21,8 @@ import { HistoryDrawer } from './components/HistoryDrawer'
 import { HealthView } from './components/HealthView'
 import { Ipv6View } from './components/Ipv6View'
 import { ServicesView } from './components/ServicesView'
+import { SecurityView } from './components/SecurityView'
+import { WebhooksView } from './components/WebhooksView'
 import { NavProvider, type NotificationTarget, useNav } from './components/NavContext'
 import { NotificationBell } from './components/NotificationBell'
 import { PortMappingsView } from './components/PortMappingsView'
@@ -279,6 +282,26 @@ function AppInner({
         }
         return
       }
+      if (ev.type === 'security') {
+        const p = (ev.payload ?? {}) as SecurityEventPayload
+        void queryClient.invalidateQueries({ queryKey: queryKeys.securityStatus })
+        void queryClient.invalidateQueries({ queryKey: ['security-events'] })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.exposure })
+        const sev = String(p.severity || '').toLowerCase()
+        const risk = String(p.risk || '').toLowerCase()
+        const high = sev === 'high' || risk === 'high'
+        const label = p.detail || p.kind || p.event?.detail || '安全事件'
+        if (high) {
+          toast.push(`安全告警：${label}`, 'warn')
+        } else if (sev || p.kind) {
+          toast.push(`安全事件：${label}`, 'info')
+        }
+        return
+      }
+      if (ev.type === 'webhook') {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.webhooks })
+        return
+      }
       if (ev.type === 'hello') {
         // After a (re)connect, re-sync everything the stream may have missed.
         void queryClient.invalidateQueries({ queryKey: queryKeys.devices })
@@ -294,6 +317,10 @@ function AppInner({
         void queryClient.invalidateQueries({ queryKey: ['dns-metrics'] })
         void queryClient.invalidateQueries({ queryKey: ['speed-metrics'] })
         void queryClient.invalidateQueries({ queryKey: queryKeys.ipv6 })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.securityStatus })
+        void queryClient.invalidateQueries({ queryKey: ['security-events'] })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.exposure })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.webhooks })
       }
     },
     [queryClient, settings, toast],
@@ -589,6 +616,10 @@ function AppInner({
           {view === 'health' && <HealthView devices={devices} demo={demo} />}
 
           {view === 'ipv6' && <Ipv6View />}
+
+          {view === 'security' && <SecurityView />}
+
+          {view === 'webhooks' && <WebhooksView />}
 
           {view === 'upnp' && (
             <PortMappingsView

@@ -697,3 +697,176 @@ export interface MetricsEventPayload {
   kind?: 'health' | 'dns' | 'speed' | 'ipv6' | string
   at?: number
 }
+
+// ============================================================================
+// Phase 3: security center (ARP watch + public exposure self-check) & webhooks.
+// Optional backend features — tolerate 404/503 and missing/null fields.
+// ============================================================================
+
+export type SecurityRisk = 'none' | 'low' | 'medium' | 'high'
+export type SecuritySeverity = 'info' | 'low' | 'medium' | 'high'
+
+export interface SecurityGateway {
+  ip?: string
+  mac?: string
+  baseline_mac?: string
+  mac_matches?: boolean
+  baseline_at?: number
+}
+
+export interface SecurityStatusResponse {
+  ok?: boolean
+  risk?: SecurityRisk | string
+  gateway?: SecurityGateway | null
+  last_check_at?: number
+  events_24h?: number
+  unacked_high?: number
+  counts_by_kind?: Record<string, number>
+  /** Optional exposure summary embedded in status. */
+  exposure?: { risk?: string; score?: number; exposed_mappings?: number } | null
+}
+
+export interface SecurityEvent {
+  id: number
+  ts: number
+  kind?: string
+  severity?: SecuritySeverity | string
+  ip?: string
+  mac?: string
+  detail?: string
+  meta?: Record<string, unknown> | null
+  acked_at?: number | null
+}
+
+export interface SecurityEventsResponse {
+  events: SecurityEvent[]
+  count: number
+  from?: number
+  to?: number
+  by_kind?: Record<string, number>
+  by_severity?: Record<string, number>
+}
+
+export interface ExposureMapping {
+  protocol: string
+  external_port: number
+  internal_ip?: string
+  internal_port?: number
+  description?: string
+  owned?: boolean
+  listening?: boolean
+  deletable?: boolean
+  tool_owned?: boolean
+  risk?: SecurityRisk | string
+  notes?: string[]
+  recommendation?: string
+}
+
+export interface ExposureLocalListener {
+  proto?: string
+  bind?: string
+  port: number
+  sensitive?: boolean
+  service?: string
+  note?: string
+}
+
+export interface ExposureVmSummary {
+  upnp_entries?: number
+  exposed_entries?: number
+  high_risk?: number
+  medium_risk?: number
+  tool_owned?: number
+}
+
+export interface ExposureSummary {
+  risk?: SecurityRisk | string
+  score?: number
+  exposed_mappings?: number
+  high_risk?: number
+  medium_risk?: number
+  sensitive_local_ports?: number[]
+  recommendations?: string[]
+}
+
+export interface ExposureReport {
+  available?: boolean
+  reason?: string
+  checked_at?: number
+  public_ip?: string
+  upnp_available?: boolean
+  vm?: ExposureVmSummary
+  mappings?: ExposureMapping[]
+  local_listeners?: ExposureLocalListener[]
+  summary?: ExposureSummary
+  notes?: string[]
+}
+
+export interface Webhook {
+  id: number
+  name: string
+  url: string
+  events: string[]
+  enabled: boolean
+  has_secret?: boolean
+  last_status?: number | null
+  last_error?: string
+  last_delivery_at?: number | null
+  fail_count?: number
+  created_at?: number
+  updated_at?: number
+}
+
+export interface WebhooksResponse {
+  webhooks: Webhook[]
+  count: number
+  available?: boolean
+  reason?: string
+}
+
+export interface WebhookEventOption {
+  event: string
+  description?: string
+  category?: string
+}
+
+export interface WebhookEventsResponse {
+  events: WebhookEventOption[]
+}
+
+export interface WebhookInput {
+  name: string
+  url: string
+  /** Omit on update to keep the existing secret; "" clears it. */
+  secret?: string
+  events: string[]
+  enabled: boolean
+}
+
+export interface WebhookTestResult {
+  ok: boolean
+  status?: number | null
+  duration_ms?: number
+  error?: string
+}
+
+/** SSE `security` event payload (shape not strictly fixed; tolerate missing). */
+export interface SecurityEventPayload {
+  kind?: string
+  severity?: string
+  risk?: string
+  ip?: string
+  mac?: string
+  detail?: string
+  event?: SecurityEvent
+  at?: number
+}
+
+/** SSE `webhook` event payload. */
+export interface WebhookEventPayload {
+  id?: number
+  event?: string
+  ok?: boolean
+  status?: number
+  at?: number
+}

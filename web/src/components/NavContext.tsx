@@ -11,7 +11,7 @@ import { AnimatePresence, motion } from 'framer-motion'
 import { TriangleAlert } from 'lucide-react'
 
 export interface NotificationTarget {
-  view: 'topology' | 'devices' | 'services' | 'health' | 'ipv6' | 'upnp' | 'settings'
+  view: 'topology' | 'devices' | 'services' | 'health' | 'ipv6' | 'security' | 'webhooks' | 'upnp' | 'settings'
   deviceId?: number
   deviceName?: string
 }

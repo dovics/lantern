@@ -9,14 +9,25 @@ import {
   Network,
   Radar,
   Settings,
+  ShieldCheck,
   SlidersHorizontal,
   Waypoints,
+  Webhook,
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import type { ScanStatus, TailscaleSystemStatus } from '../api/types'
 import { parseServerTime, relativeFromDate, scanPhaseLabel } from '../lib/deviceMeta'
 
-export type ViewKey = 'topology' | 'devices' | 'services' | 'health' | 'ipv6' | 'upnp' | 'settings'
+export type ViewKey =
+  | 'topology'
+  | 'devices'
+  | 'services'
+  | 'health'
+  | 'ipv6'
+  | 'security'
+  | 'webhooks'
+  | 'upnp'
+  | 'settings'
 
 export const VIEWS: { key: ViewKey; label: string; icon: LucideIcon; hint: string }[] = [
   { key: 'topology', label: '拓扑图', icon: Network, hint: '设备地图' },
@@ -24,6 +35,8 @@ export const VIEWS: { key: ViewKey; label: string; icon: LucideIcon; hint: strin
   { key: 'services', label: '服务目录', icon: Boxes, hint: '服务入口' },
   { key: 'health', label: '网络健康', icon: HeartPulse, hint: '延迟/测速' },
   { key: 'ipv6', label: 'IPv6 观测', icon: Globe2, hint: '暴露面' },
+  { key: 'security', label: '安全中心', icon: ShieldCheck, hint: 'ARP/暴露' },
+  { key: 'webhooks', label: 'Webhook', icon: Webhook, hint: '事件推送' },
   { key: 'upnp', label: 'UPnP 映射', icon: SlidersHorizontal, hint: '端口转发' },
   { key: 'settings', label: '设置', icon: Settings, hint: '配置' },
 ]

@@ -7,8 +7,13 @@ import {
   fetchHealthSummary,
   fetchHealthTargets,
   fetchIpv6Metrics,
+  fetchExposure,
+  fetchSecurityEvents,
+  fetchSecurityStatus,
   fetchServices,
   fetchSpeedMetrics,
+  fetchWebhookEvents,
+  fetchWebhooks,
   fetchDeviceIPs,
   fetchDevices,
   fetchHealth,
@@ -39,6 +44,12 @@ export const queryKeys = {
   dns: (range: string) => ['dns-metrics', range] as const,
   speed: (range: string) => ['speed-metrics', range] as const,
   ipv6: ['ipv6-metrics'] as const,
+  // Phase 3
+  securityStatus: ['security-status'] as const,
+  securityEvents: (range: string) => ['security-events', range] as const,
+  exposure: ['security-exposure'] as const,
+  webhooks: ['webhooks'] as const,
+  webhookEvents: ['webhook-events'] as const,
 }
 
 /** True when a query failed because the backend could not be reached at all. */
@@ -212,6 +223,57 @@ export function useIpv6MetricsQuery() {
     queryFn: fetchIpv6Metrics,
     refetchInterval: 5 * 60_000,
     staleTime: 30_000,
+    retry: 0,
+  })
+}
+
+// --- Phase 3 query hooks ---
+
+export function useSecurityStatusQuery() {
+  return useQuery({
+    queryKey: queryKeys.securityStatus,
+    queryFn: fetchSecurityStatus,
+    refetchInterval: 30_000,
+    staleTime: 10_000,
+    retry: 0,
+  })
+}
+
+export function useSecurityEventsQuery(range: string) {
+  return useQuery({
+    queryKey: queryKeys.securityEvents(range),
+    queryFn: () => fetchSecurityEvents({ range, limit: 100 }),
+    refetchInterval: 60_000,
+    staleTime: 10_000,
+    retry: 0,
+  })
+}
+
+export function useExposureQuery() {
+  return useQuery({
+    queryKey: queryKeys.exposure,
+    queryFn: fetchExposure,
+    // Cached snapshot on the backend; no polling — manual "重新检查" refreshes.
+    staleTime: 60_000,
+    retry: 0,
+  })
+}
+
+export function useWebhooksQuery() {
+  return useQuery({
+    queryKey: queryKeys.webhooks,
+    queryFn: fetchWebhooks,
+    refetchInterval: 30_000,
+    staleTime: 10_000,
+    retry: 0,
+  })
+}
+
+export function useWebhookEventsQuery() {
+  return useQuery({
+    queryKey: queryKeys.webhookEvents,
+    queryFn: fetchWebhookEvents,
+    staleTime: 5 * 60_000,
     retry: 0,
   })
 }

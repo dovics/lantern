@@ -378,3 +378,110 @@ export async function runIpv6Check(): Promise<Ipv6MetricsResponse> {
     recommendations: Array.isArray(data?.recommendations) ? data.recommendations : [],
   }
 }
+
+// --- Phase 3: security center, exposure, webhooks ---
+
+import type {
+  ExposureReport,
+  SecurityEventsResponse,
+  SecurityStatusResponse,
+  Webhook,
+  WebhookEventsResponse,
+  WebhookInput,
+  WebhooksResponse,
+  WebhookTestResult,
+} from './types'
+
+export async function fetchSecurityStatus(): Promise<SecurityStatusResponse> {
+  return p2Request<SecurityStatusResponse>('/api/security/status')
+}
+
+export async function fetchSecurityEvents(params?: {
+  range?: string
+  kind?: string
+  severity?: string
+  limit?: number
+}): Promise<SecurityEventsResponse> {
+  const q = new URLSearchParams()
+  if (params?.range) q.set('range', params.range)
+  if (params?.kind) q.set('kind', params.kind)
+  if (params?.severity) q.set('severity', params.severity)
+  if (params?.limit) q.set('limit', String(params.limit))
+  const qs = q.toString()
+  const data = await p2Request<SecurityEventsResponse>(`/api/security/events${qs ? `?${qs}` : ''}`)
+  return {
+    ...data,
+    events: Array.isArray(data?.events) ? data.events : [],
+    count: data?.count ?? (Array.isArray(data?.events) ? data.events.length : 0),
+  }
+}
+
+export async function acceptGatewayBaseline(): Promise<SecurityStatusResponse> {
+  return p2Request<SecurityStatusResponse>('/api/security/gateway/accept', { method: 'POST' })
+}
+
+export async function ackSecurityEvent(id: number): Promise<void> {
+  await request(`/api/security/events/${encodeURIComponent(String(id))}/ack`, { method: 'POST' })
+}
+
+export async function ackAllSecurityEvents(): Promise<void> {
+  await request('/api/security/ack-all', { method: 'POST' })
+}
+
+function normalizeExposure(data: ExposureReport): ExposureReport {
+  return {
+    ...data,
+    mappings: Array.isArray(data?.mappings) ? data.mappings : [],
+    local_listeners: Array.isArray(data?.local_listeners) ? data.local_listeners : [],
+    notes: Array.isArray(data?.notes) ? data.notes : [],
+    vm: data?.vm ?? {},
+    summary: data?.summary ?? {},
+  }
+}
+
+export async function fetchExposure(): Promise<ExposureReport> {
+  return normalizeExposure(await p2Request<ExposureReport>('/api/security/exposure'))
+}
+
+export async function runExposureCheck(): Promise<ExposureReport> {
+  return normalizeExposure(await p2Request<ExposureReport>('/api/security/exposure/check', { method: 'POST' }))
+}
+
+function normalizeWebhooks(data: WebhooksResponse): WebhooksResponse {
+  const list = Array.isArray(data?.webhooks) ? data.webhooks : []
+  return {
+    webhooks: list.map((w) => ({ ...w, events: Array.isArray(w?.events) ? w.events : [] })),
+    count: data?.count ?? list.length,
+    available: data?.available,
+    reason: data?.reason,
+  }
+}
+
+export async function fetchWebhooks(): Promise<WebhooksResponse> {
+  return normalizeWebhooks(await p2Request<WebhooksResponse>('/api/webhooks'))
+}
+
+export async function fetchWebhookEvents(): Promise<WebhookEventsResponse> {
+  const data = await p2Request<WebhookEventsResponse>('/api/webhooks/events')
+  return { events: Array.isArray(data?.events) ? data.events : [] }
+}
+
+export async function createWebhook(input: WebhookInput): Promise<Webhook> {
+  return p2Request<Webhook>('/api/webhooks', { method: 'POST', body: JSON.stringify(input) })
+}
+
+export async function updateWebhook(id: number, patch: Partial<WebhookInput>): Promise<Webhook> {
+  return p2Request<Webhook>(`/api/webhooks/${encodeURIComponent(String(id))}`, {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  })
+}
+
+export async function deleteWebhook(id: number): Promise<void> {
+  await request(`/api/webhooks/${encodeURIComponent(String(id))}`, { method: 'DELETE' })
+}
+
+export async function testWebhook(id: number): Promise<WebhookTestResult> {
+  const data = await p2Request<WebhookTestResult>(`/api/webhooks/${encodeURIComponent(String(id))}/test`, { method: 'POST' })
+  return { ...data, ok: Boolean(data?.ok) }
+}
