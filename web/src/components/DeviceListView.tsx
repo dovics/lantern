@@ -1,16 +1,19 @@
-import { useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   Copy,
   FileJson,
   FileSpreadsheet,
   Globe,
   History,
+  Info,
   Pencil,
   Power,
   Search,
   Tag,
   Waypoints,
   WifiOff,
+  X,
 } from 'lucide-react'
 import type { Device, DeviceType } from '../api/types'
 import {
@@ -59,6 +62,58 @@ export function DeviceListView({
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'offline'>('all')
   const [typeFilter, setTypeFilter] = useState<'all' | DeviceType>('all')
   const [netFilter, setNetFilter] = useState<'all' | 'lan' | 'tailnet'>('all')
+  // Classification info popover (opened from the ⓘ next to the type select).
+  const [infoDevice, setInfoDevice] = useState<Device | null>(null)
+  const [infoPos, setInfoPos] = useState<{ x: number; y: number } | null>(null)
+  const infoTimer = useRef<number | undefined>(undefined)
+
+  const cancelInfoClose = useCallback(() => {
+    if (infoTimer.current !== undefined) {
+      window.clearTimeout(infoTimer.current)
+      infoTimer.current = undefined
+    }
+  }, [])
+  const openInfo = useCallback(
+    (d: Device, el: HTMLElement) => {
+      cancelInfoClose()
+      const r = el.getBoundingClientRect()
+      setInfoDevice(d)
+      setInfoPos({ x: r.left, y: r.bottom + 6 })
+    },
+    [cancelInfoClose],
+  )
+  const closeInfo = useCallback(() => {
+    cancelInfoClose()
+    setInfoDevice(null)
+    setInfoPos(null)
+  }, [cancelInfoClose])
+  const scheduleInfoClose = useCallback(() => {
+    cancelInfoClose()
+    infoTimer.current = window.setTimeout(() => {
+      setInfoDevice(null)
+      setInfoPos(null)
+    }, 180)
+  }, [cancelInfoClose])
+
+  // Close the popover on Escape or a click elsewhere.
+  useEffect(() => {
+    if (!infoDevice) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeInfo()
+    }
+    const onDown = (e: MouseEvent) => {
+      const t = e.target as HTMLElement | null
+      if (t?.closest('[data-testid="device-type-info-popover"]')) return
+      if (t?.closest('[data-testid="device-type-info"]')) return
+      closeInfo()
+    }
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('mousedown', onDown)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('mousedown', onDown)
+    }
+  }, [infoDevice, closeInfo])
 
   const lanCount = useMemo(() => devices.filter((d) => !isTailnet(d)).length, [devices])
   const tailnetCount = useMemo(() => devices.filter((d) => isTailnet(d)).length, [devices])
@@ -246,17 +301,17 @@ export function DeviceListView({
             )}
           </div>
         ) : (
-          <table className="w-full text-left text-[12.5px]">
+          <table className="w-full table-fixed text-left text-[12.5px]" data-testid="device-table">
             <thead className="sticky top-0 z-[1] bg-ink-900/90 text-[10.5px] tracking-wider text-slate-500 uppercase backdrop-blur">
               <tr>
-                <th className="px-5 py-2.5 font-medium">设备</th>
-                <th className="px-3 py-2.5 font-medium">IP / MAC</th>
-                <th className="px-3 py-2.5 font-medium">厂商</th>
-                <th className="px-3 py-2.5 font-medium">类型</th>
-                <th className="px-3 py-2.5 font-medium">状态</th>
-                <th className="px-3 py-2.5 font-medium">在线时长 / 掉线</th>
-                <th className="px-3 py-2.5 font-medium">首次 / 最近在线</th>
-                <th className="px-5 py-2.5 text-right font-medium">操作</th>
+                <th className="px-4 py-2.5 font-medium xl:px-5">设备</th>
+                <th className="w-[150px] px-2.5 py-2.5 font-medium xl:w-[164px]">IP / MAC</th>
+                <th className="hidden w-[100px] px-2.5 py-2.5 font-medium xl:table-cell">厂商</th>
+                <th className="w-[116px] px-2.5 py-2.5 font-medium">类型</th>
+                <th className="w-[72px] px-2.5 py-2.5 font-medium">状态</th>
+                <th className="w-[96px] px-2.5 py-2.5 font-medium">在线时长 / 掉线</th>
+                <th className="hidden w-[100px] px-2.5 py-2.5 font-medium xl:table-cell">最近在线</th>
+                <th className="w-[140px] px-4 py-2.5 text-right font-medium xl:w-[154px] xl:px-5">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -284,8 +339,8 @@ export function DeviceListView({
                     data-device-id={d.id}
                     onClick={() => onViewHistory(d)}
                   >
-                    <td className="px-5 py-3">
-                      <div className="flex items-center gap-2.5">
+                    <td className="px-4 py-3 xl:px-5">
+                      <div className="flex min-w-0 items-center gap-2.5">
                         <span className="relative shrink-0">
                           <span
                             className="flex h-9 w-9 items-center justify-center rounded-xl border-2"
@@ -307,9 +362,9 @@ export function DeviceListView({
                             </span>
                           )}
                         </span>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 truncate font-medium text-slate-100">
-                            {deviceTitle(d)}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex min-w-0 items-center gap-1.5 font-medium text-slate-100">
+                            <span className="truncate" title={deviceTitle(d)}>{deviceTitle(d)}</span>
                             {d.is_gateway && (
                               <span className="rounded bg-cyan-400/15 px-1.5 py-px text-[9.5px] text-cyan-200">网关</span>
                             )}
@@ -357,72 +412,86 @@ export function DeviceListView({
                               也可能对应局域网设备 {dupLanTitle}
                             </div>
                           )}
-                          {(hint || extras.length > 0) && (
-                            <div
-                              className="mt-0.5 truncate text-[10px] text-slate-500"
-                              title={[hint ? `类型依据：${hint}` : '', ...extras].filter(Boolean).join(' · ')}
-                            >
-                              {hint && <span className="text-slate-400/85">依据：{hint}</span>}
-                              {hint && extras.length > 0 && <span className="mx-1 text-slate-600">·</span>}
-                              {extras.length > 0 && <span className="text-slate-600">{extras.join(' · ')}</span>}
-                            </div>
-                          )}
                         </div>
                       </div>
                     </td>
-                    <td className="px-3 py-3 font-mono text-[11.5px] text-slate-300">
-                      <div>{d.ip || '—'}</div>
+                    <td className="px-2.5 py-3 font-mono text-[11.5px] text-slate-300">
+                      <div className="truncate" title={d.ip}>{d.ip || '—'}</div>
                       {d.mac ? (
-                        <div className="text-[10.5px] text-slate-500">{d.mac}</div>
+                        <div className="truncate text-[10.5px] text-slate-500" title={d.mac}>{d.mac}</div>
                       ) : tailnet ? (
-                        <div className="text-[10.5px] text-teal-300/60" title={d.tailnet_dns_name || d.tailnet_id}>
+                        <div className="truncate text-[10.5px] text-teal-300/60" title={d.tailnet_dns_name || d.tailnet_id}>
                           {d.tailnet_dns_name || 'Tailscale（无 MAC）'}
                         </div>
                       ) : (
                         <div className="text-[10.5px] text-slate-600">—</div>
                       )}
                     </td>
-                    <td className="px-3 py-3 text-[12px] text-slate-400">
+                    <td className="hidden px-2.5 py-3 text-[12px] text-slate-400 xl:table-cell">
                       {tailnet ? (
-                        <span className="inline-flex items-center gap-1 text-teal-200/80">
-                          <OsIcon size={12} className="text-teal-300/80" />
-                          {osName || 'Tailscale'}
+                        <span className="inline-flex max-w-full items-center gap-1 text-teal-200/80">
+                          <OsIcon size={12} className="shrink-0 text-teal-300/80" />
+                          <span className="truncate" title={osName || 'Tailscale'}>{osName || 'Tailscale'}</span>
                         </span>
                       ) : (
-                        d.vendor || '—'
+                        <span className="block truncate" title={d.vendor || undefined}>{d.vendor || '—'}</span>
                       )}
                     </td>
-                    <td className="px-3 py-3">
-                      <select
-                        value={d.type}
-                        aria-label="设备类型"
-                        onClick={(e) => e.stopPropagation()}
-                        onChange={(e) => onSetType(d, e.target.value as DeviceType)}
-                        className="rounded-lg border border-white/10 bg-ink-800 px-2 py-1 text-[11px] text-slate-300 outline-none focus:border-cyan-300/40"
-                        title={
-                          manual
-                            ? '已手动指定类型'
-                            : d.type_reason
-                              ? `自动推断：${d.type_reason}（可修改）`
-                              : '自动推断，可修改'
-                        }
-                      >
-                        {DEVICE_TYPE_OPTIONS.map((t) => (
-                          <option key={t} value={t}>
-                            {deviceMeta(t).label}
-                          </option>
-                        ))}
-                      </select>
-                      {manual ? (
-                        <div className="mt-1 text-[9.5px] text-cyan-200/80">手动指定</div>
-                      ) : (
-                        hint && <div className="mt-1 max-w-[140px] truncate text-[9.5px] text-slate-500" title={hint}>{hint}</div>
+                    <td className="px-2.5 py-3">
+                      <div className="flex items-center gap-0.5">
+                        <select
+                          value={d.type}
+                          aria-label="设备类型"
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => onSetType(d, e.target.value as DeviceType)}
+                          className="min-w-0 flex-1 rounded-lg border border-white/10 bg-ink-800 px-1 py-1 text-[10.5px] text-slate-300 outline-none focus:border-cyan-300/40"
+                          title={
+                            manual
+                              ? '已手动指定类型'
+                              : d.type_reason
+                                ? `自动推断：${d.type_reason}（可修改）`
+                                : '自动推断，可修改'
+                          }
+                        >
+                          {DEVICE_TYPE_OPTIONS.map((t) => (
+                            <option key={t} value={t}>
+                              {deviceMeta(t).label}
+                            </option>
+                          ))}
+                        </select>
+                        {(hint || extras.length > 0 || d.type_reason) && (
+                          <button
+                            type="button"
+                            aria-label={`查看 ${deviceTitle(d)} 的类型依据`}
+                            aria-expanded={infoDevice?.id === d.id}
+                            data-testid="device-type-info"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              if (infoDevice?.id === d.id) closeInfo()
+                              else openInfo(d, e.currentTarget)
+                            }}
+                            onMouseEnter={(e) => openInfo(d, e.currentTarget)}
+                            onMouseLeave={scheduleInfoClose}
+                            onFocus={(e) => openInfo(d, e.currentTarget)}
+                            onBlur={scheduleInfoClose}
+                            className={[
+                              'shrink-0 rounded-md p-1 transition-colors hover:bg-cyan-400/15 hover:text-cyan-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300/60',
+                              manual ? 'text-cyan-300/80' : 'text-slate-500',
+                            ].join(' ')}
+                            title={manual ? '手动指定' : hint ? `类型依据：${hint}` : '查看类型依据'}
+                          >
+                            <Info size={12} />
+                          </button>
+                        )}
+                      </div>
+                      {manual && (
+                        <div className="mt-1 truncate text-[9.5px] text-cyan-200/80">手动指定</div>
                       )}
                     </td>
-                    <td className="px-3 py-3">
+                    <td className="px-2.5 py-3">
                       <span
                         className={[
-                          'inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10.5px]',
+                          'inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-[10.5px]',
                           d.online ? 'bg-emerald-400/12 text-emerald-300' : 'bg-slate-500/15 text-slate-400',
                         ].join(' ')}
                       >
@@ -430,17 +499,17 @@ export function DeviceListView({
                         {d.online ? '在线' : '离线'}
                       </span>
                     </td>
-                    <td className="px-3 py-3 text-[11.5px] text-slate-400">
-                      <div>{d.online ? formatDuration(uptime) : '—'}</div>
-                      <div className="text-[10.5px] text-slate-600">掉线 {d.disconnects ?? 0} 次</div>
+                    <td className="px-2.5 py-3 text-[11.5px] text-slate-400">
+                      <div className="truncate" title={d.online ? formatDuration(uptime) : undefined}>{d.online ? formatDuration(uptime) : '—'}</div>
+                      <div className="truncate text-[10.5px] text-slate-600">掉线 {d.disconnects ?? 0} 次</div>
                     </td>
-                    <td className="px-3 py-3 text-[11.5px] text-slate-400">
-                      <div title={formatTime(d.first_seen)}>{relativeTime(d.first_seen)}</div>
-                      <div className="text-[10.5px] text-slate-600" title={formatTime(d.last_seen)}>
+                    <td className="hidden px-2.5 py-3 text-[11.5px] text-slate-400 xl:table-cell">
+                      <div className="truncate" title={`首次 ${formatTime(d.first_seen)}`}>{relativeTime(d.first_seen)}</div>
+                      <div className="truncate text-[10.5px] text-slate-600" title={`最近 ${formatTime(d.last_seen)}`}>
                         最近 {relativeTime(d.last_seen)}
                       </div>
                     </td>
-                    <td className="px-5 py-3">
+                    <td className="px-4 py-3 xl:px-5">
                       <div className="flex items-center justify-end gap-1" onClick={(e) => e.stopPropagation()}>
                         <IconBtn title="重命名 / 备注 / 类型" onClick={() => onRename(d)}>
                           <Pencil size={13} />
@@ -474,7 +543,107 @@ export function DeviceListView({
           </table>
         )}
       </div>
+
+      {/* Classification info popover */}
+      {infoDevice && infoPos && (
+        <TypeInfoPopover
+          device={infoDevice}
+          pos={infoPos}
+          onClose={closeInfo}
+          onMouseEnter={cancelInfoClose}
+          onMouseLeave={scheduleInfoClose}
+        />
+      )}
     </div>
+  )
+}
+
+function TypeInfoPopover({
+  device: d,
+  pos,
+  onClose,
+  onMouseEnter,
+  onMouseLeave,
+}: {
+  device: Device
+  pos: { x: number; y: number }
+  onClose: () => void
+  onMouseEnter: () => void
+  onMouseLeave: () => void
+}) {
+  const hint = typeHintText(d)
+  const extras = deviceExtras(d)
+  // Clamp inside the viewport.
+  const width = 320
+  const left = Math.max(8, Math.min(pos.x, window.innerWidth - width - 8))
+  const top = Math.max(8, Math.min(pos.y, window.innerHeight - 190))
+  return createPortal(
+    <div
+      className="fixed z-[1100] w-[320px] max-w-[calc(100vw-16px)]"
+      style={{ left, top }}
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
+      onClick={(e) => e.stopPropagation()}
+      data-testid="device-type-info-popover"
+      role="tooltip"
+    >
+      <div className="glass-strong rounded-xl p-3 text-[11px] leading-relaxed text-slate-300 shadow-[0_20px_60px_-20px_rgba(0,0,0,0.9)]">
+        <div className="mb-1.5 flex items-center justify-between gap-2">
+          <span className="min-w-0 truncate text-[12px] font-medium text-slate-100">{deviceTitle(d)}</span>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭类型依据"
+            className="rounded p-0.5 text-slate-500 hover:bg-white/10 hover:text-slate-200"
+          >
+            <X size={12} />
+          </button>
+        </div>
+        <div className="mb-1 flex flex-wrap items-center gap-1.5">
+          <span className="rounded bg-cyan-400/15 px-1.5 py-px text-[10px] text-cyan-200">
+            {deviceMeta(d.type).label}
+          </span>
+          {d.type_source === 'manual' ? (
+            <span className="rounded bg-cyan-400/15 px-1.5 py-px text-[10px] text-cyan-100">手动指定</span>
+          ) : d.type_confidence != null && d.type_confidence > 0 && d.type_confidence < 1 ? (
+            <span className="rounded bg-white/5 px-1.5 py-px font-mono text-[10px] text-slate-400">
+              置信度 {Math.round(d.type_confidence * 100)}%
+            </span>
+          ) : null}
+          {isTailnet(d) && (
+            <span className="inline-flex items-center gap-0.5 rounded bg-teal-400/15 px-1.5 py-px text-[10px] text-teal-200">
+              <Waypoints size={9} /> Tailscale{osLabel(d.os) ? ` · ${osLabel(d.os)}` : ''}
+            </span>
+          )}
+        </div>
+        {d.type_source === 'manual' ? (
+          <div className="text-slate-400">类型由用户手动指定并固定；自动识别不会覆盖。</div>
+        ) : d.type_reason ? (
+          <div>
+            <span className="text-slate-500">识别依据：</span>
+            <span className="text-slate-200">{d.type_reason}</span>
+          </div>
+        ) : hint ? (
+          <div>
+            <span className="text-slate-500">识别提示：</span>
+            <span className="text-slate-200">{hint}</span>
+          </div>
+        ) : (
+          <div className="text-slate-500">暂无识别依据。</div>
+        )}
+        {extras.length > 0 && (
+          <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-0.5 text-slate-400">
+            {extras.map((x) => (
+              <span key={x}>{x}</span>
+            ))}
+          </div>
+        )}
+        <div className="mt-1.5 border-t border-white/5 pt-1.5 text-[10px] text-slate-500">
+          可在左侧「类型」下拉中手动修改并固定。
+        </div>
+      </div>
+    </div>,
+    document.body,
   )
 }
 

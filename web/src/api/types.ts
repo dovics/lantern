@@ -157,6 +157,8 @@ export interface PortMappingErrorBody {
   /** The existing mapping involved in a conflict / rejected delete. */
   existing?: PortMapping
   detail?: string
+  /** 409 target_not_allowed: IPs the router accepts as internal target (e.g. this host only). */
+  allowed_ips?: string[]
 }
 
 export interface RouterStatus {
@@ -173,6 +175,12 @@ export interface RouterStatus {
   /** True when the mapping table is full / writes fail: read-only + keep-alive only. */
   degraded?: boolean
   degraded_reason?: string
+  /** Primary local IPv4 of the LANtern host (e.g. "192.168.1.59"); optional on older backends. */
+  local_ip?: string
+  /** All local IPv4 addresses of the LANtern host. */
+  local_ips?: string[]
+  /** True when this router only accepts mappings targeting the LANtern host itself. */
+  only_local_targets?: boolean
 }
 
 export interface PortMappingsResponse {

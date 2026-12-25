@@ -322,9 +322,10 @@ function TopologyInner({
         },
         {
           id: 'upnp',
-          label: '添加 UPnP 端口映射',
+          label: isTailnet(device) ? '添加 UPnP 端口映射（Tailscale 节点不支持）' : '添加 UPnP 端口映射',
           icon: Plus,
           separatorBefore: true,
+          disabled: isTailnet(device),
           onSelect: () => onAddPortMapping(device),
         },
         {

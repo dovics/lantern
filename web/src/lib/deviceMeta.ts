@@ -138,6 +138,9 @@ export function typeHintText(d: {
 }): string | null {
   if (d.type_source === 'manual') return null
   if (d.type_reason) {
+    // Tailnet type reasons just restate the OS ("Tailscale 节点 OS=linux"),
+    // which is already shown as an OS icon/label — don't repeat the long text.
+    if (d.network === 'tailnet' && /^Tailscale\s*节点\s*OS\s*=/i.test(d.type_reason)) return null
     // Confidence is a coarse 0..1 score; only show when it says something
     // (skip when absent or 1 = manually pinned).
     if (typeof d.type_confidence === 'number' && d.type_confidence > 0 && d.type_confidence < 1) {

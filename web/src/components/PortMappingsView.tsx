@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
@@ -20,13 +20,12 @@ import {
 } from 'lucide-react'
 import {
   ApiError,
-  createPortMapping,
   deletePortMapping,
   errorMessage,
   renewPortMapping,
   syncPortMappings,
 } from '../api/client'
-import type { Device, PortMapping, PortMappingCreateInput, RouterStatus, UpnpSystemStatus } from '../api/types'
+import type { Device, PortMapping, RouterStatus, UpnpSystemStatus } from '../api/types'
 import { usePortMappingsQuery, queryKeys } from '../hooks/queries'
 import {
   deviceTitle,
@@ -36,6 +35,7 @@ import {
   relativeFromDate,
 } from '../lib/deviceMeta'
 import { useNav } from './NavContext'
+import { PortMappingCreateForm } from './PortMappingForm'
 import { useToast } from './Toast'
 
 interface PortMappingsViewProps {
@@ -71,39 +71,10 @@ function resolveTarget(m: PortMapping, devices: Device[], interfaceIp?: string):
   return { kind: 'unknown' }
 }
 
-type ConflictState = { kind: 'conflict'; existing?: PortMapping; message: string } | null
-
-/** Backend validation limit: lease_duration max 604800 s (7 days); 0 = permanent. */
-const MAX_LEASE_SECONDS = 604800
-
-const LEASE_PRESETS: { value: string; label: string }[] = [
-  { value: '0', label: '永久' },
-  { value: '60', label: '60 秒（1 分钟）' },
-  { value: '120', label: '120 秒（2 分钟）' },
-  { value: '600', label: '600 秒（10 分钟）' },
-  { value: '7200', label: '7200 秒（2 小时）' },
-  { value: '86400', label: '86400 秒（1 天）' },
-  { value: 'custom', label: '自定义…' },
-]
-
 function apiErrorCode(err: unknown): string | undefined {
   if (!(err instanceof ApiError)) return undefined
   const body = err.body as { code?: unknown } | undefined
   return body && typeof body.code === 'string' ? body.code : undefined
-}
-
-function apiErrorDetail(err: ApiError): string {
-  const body = err.body as { detail?: unknown } | undefined
-  return body && typeof body.detail === 'string' && body.detail ? `${err.message}（${body.detail}）` : err.message
-}
-
-/**
- * Whether a mapping is NOT owned by LANtern. The backend's `owned` flag is
- * authoritative; `source` ("lantern" | "upnp") is a fallback for older payloads.
- */
-function isExternal(m: PortMapping): boolean {
-  if (typeof m.owned === 'boolean') return !m.owned
-  return !(m.source === 'lantern' || m.source === 'manual')
 }
 
 /** 409 with code=table_full (or table-full wording from older backends). */
@@ -116,18 +87,13 @@ function isTableFullError(err: unknown): boolean {
   return msg.includes('满') || msg.includes('full') || msg.includes('capacity') || msg.includes('limit')
 }
 
-/** 409 with code=conflict: port already mapped by a non-owned entry, can overwrite. */
-function isConflictError(err: unknown): boolean {
-  if (!(err instanceof ApiError) || err.status !== 409) return false
-  const code = apiErrorCode(err)
-  if (code === 'conflict') return true
-  if (code) return false
-  return !isTableFullError(err)
-}
-
-function existingFromError(err: ApiError): PortMapping | undefined {
-  const body = err.body as { existing?: PortMapping } | undefined
-  return body?.existing
+/**
+ * Whether a mapping is NOT owned by LANtern. The backend's `owned` flag is
+ * authoritative; `source` ("lantern" | "upnp") is a fallback for older payloads.
+ */
+function isExternal(m: PortMapping): boolean {
+  if (typeof m.owned === 'boolean') return !m.owned
+  return !(m.source === 'lantern' || m.source === 'manual')
 }
 
 export function PortMappingsView({
@@ -182,103 +148,14 @@ export function PortMappingsView({
   // --- list filters ---
   const [query, setQuery] = useState('')
 
-  // --- form state (prefilled when coming from a device context menu) ---
+  // --- create form visibility (guided form lives in PortMappingCreateForm) ---
   const [formOpen, setFormOpen] = useState(Boolean(prefillDevice))
-  const [protocol, setProtocol] = useState<'TCP' | 'UDP'>('TCP')
-  const [externalPort, setExternalPort] = useState('')
-  const [internalPort, setInternalPort] = useState('')
-  const [internalIP, setInternalIP] = useState(prefillDevice?.ip ?? '')
-  const [name, setName] = useState(prefillDevice ? `${deviceTitle(prefillDevice)} 映射` : '')
-  const [deviceId, setDeviceId] = useState<number | ''>(prefillDevice?.id ?? '')
-  const [leaseChoice, setLeaseChoice] = useState('0')
-  const [customLease, setCustomLease] = useState('')
-  const [conflict, setConflict] = useState<ConflictState>(null)
-  const [formError, setFormError] = useState<string | null>(null)
-
-  // Re-apply prefill if the parent swaps the target while mounted.
-  useEffect(() => {
-    if (!prefillDevice) return
-    setFormOpen(true)
-    setDeviceId(prefillDevice.id)
-    if (prefillDevice.ip) setInternalIP(prefillDevice.ip)
-    setName(`${deviceTitle(prefillDevice)} 映射`)
-  }, [prefillDevice])
-
-  const leaseSeconds = useMemo(() => {
-    if (leaseChoice === 'custom') {
-      const n = Number(customLease)
-      return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
-    }
-    return Number(leaseChoice) || 0
-  }, [leaseChoice, customLease])
-
-  // Client-side guard mirroring the backend validation (max 7 days).
-  const leaseTooLong = leaseSeconds > MAX_LEASE_SECONDS
-  const leaseError = leaseTooLong
-    ? `租约最长 ${MAX_LEASE_SECONDS} 秒（7 天）；0 表示永久`
-    : leaseChoice === 'custom' && customLease !== '' && Number(customLease) === 0
-      ? '自定义租约必须大于 0；需要永久请选择「永久」'
-      : null
-
-  const canSubmit =
-    internalIP.trim() !== '' &&
-    Number(externalPort) > 0 &&
-    Number(externalPort) <= 65535 &&
-    Number(internalPort) > 0 &&
-    Number(internalPort) <= 65535 &&
-    !leaseError &&
-    canWrite
-
-  const create = useMutation({
-    mutationFn: (input: PortMappingCreateInput) => createPortMapping(input),
-    onSuccess: (m) => {
-      onToast(`已创建映射 ${m.protocol} ${m.external_port} → ${m.internal_ip}:${m.internal_port}`, 'success')
-      void queryClient.invalidateQueries({ queryKey: queryKeys.portMappings })
-      void queryClient.invalidateQueries({ queryKey: queryKeys.system })
-      setConflict(null)
-      setFormError(null)
-      setExternalPort('')
-      setInternalPort('')
-      setCustomLease('')
-    },
-    onError: (err: unknown, input) => {
-      if (isConflictError(err)) {
-        const apiErr = err as ApiError
-        setConflict({ kind: 'conflict', existing: existingFromError(apiErr), message: apiErr.message })
-        return
-      }
-      if (isTableFullError(err)) {
-        // Prefer the backend's own wording (e.g. "映射表已满（64 条），请先删除已有映射").
-        setFormError(
-          err instanceof Error && err.message
-            ? `映射表已满：${err.message}`
-            : '映射表已满：路由器端口映射条目已达上限，请先删除不用的映射后再试。',
-        )
-        void queryClient.invalidateQueries({ queryKey: queryKeys.portMappings })
-        return
-      }
-      if (err instanceof ApiError && err.status === 502) {
-        setFormError(`路由器错误：${apiErrorDetail(err)}`)
-        return
-      }
-      if (err instanceof ApiError && err.status === 503) {
-        setFormError('UPnP 服务已禁用或未就绪（503）：无法下发端口映射。请检查后端 UPnP 模块是否启动，或是否设置了 LANTERN_UPNP_DISABLED=1。')
-        return
-      }
-      if (err instanceof ApiError && err.status === 400) {
-        // Backend validation message (e.g. lease_duration too large, invalid IPv4).
-        setFormError(`参数校验失败：${err.message}`)
-        return
-      }
-      if (err instanceof ApiError && err.status === 404) {
-        setFormError('当前后端不支持 UPnP 下发（接口不可用，404），无法创建映射。')
-        return
-      }
-      // Unknown / network errors
-      const msg = err instanceof Error ? err.message : '未知错误'
-      setFormError(`创建失败：${msg}（协议 ${input.protocol}，外部端口 ${input.external_port}）`)
-    },
-  })
+  // Open the form whenever a device context-menu prefill arrives.
+  const [prefillSeen, setPrefillSeen] = useState<Device | null>(prefillDevice)
+  if (prefillDevice !== prefillSeen) {
+    setPrefillSeen(prefillDevice)
+    if (prefillDevice) setFormOpen(true)
+  }
 
   const sync = useMutation({
     mutationFn: syncPortMappings,
@@ -376,21 +253,6 @@ export function PortMappingsView({
       }
     },
   })
-
-  const submit = (overwrite: boolean) => {
-    if (!canSubmit) return
-    setFormError(null)
-    create.mutate({
-      protocol,
-      external_port: Number(externalPort),
-      internal_port: Number(internalPort),
-      internal_ip: internalIP.trim(),
-      name: name.trim() || undefined,
-      lease_duration: leaseSeconds,
-      device_id: deviceId === '' ? undefined : deviceId,
-      overwrite: overwrite || undefined,
-    })
-  }
 
   const handleDelete = async (m: PortMapping) => {
     const nonLocalHint =
@@ -600,195 +462,15 @@ export function PortMappingsView({
         </div>
       )}
 
-      {/* Create form */}
-      {formOpen && !notFound && !demo && (
-        <form
-          className="grid grid-cols-2 gap-3 border-b border-white/8 bg-white/[0.02] px-5 py-4 md:grid-cols-12"
-          onSubmit={(e) => {
-            e.preventDefault()
-            setConflict(null)
-            submit(false)
-          }}
-        >
-          {prefillDevice && (
-            <div className="col-span-2 flex items-center gap-2 rounded-xl border border-cyan-300/20 bg-cyan-400/8 px-3 py-1.5 text-[11.5px] text-cyan-100 md:col-span-12">
-              <Router size={13} />
-              正在为 <span className="font-medium">{deviceTitle(prefillDevice)}</span>（{prefillDevice.ip || '无 IP'}）添加映射
-            </div>
-          )}
-          <Field label="协议" className="md:col-span-1">
-            <select
-              value={protocol}
-              onChange={(e) => setProtocol(e.target.value as 'TCP' | 'UDP')}
-              className="w-full rounded-xl border border-white/10 bg-ink-800 px-2.5 py-2 text-[12.5px] text-slate-200 outline-none focus:border-cyan-300/40"
-            >
-              <option value="TCP">TCP</option>
-              <option value="UDP">UDP</option>
-            </select>
-          </Field>
-          <Field label="外部端口" className="md:col-span-2">
-            <input
-              value={externalPort}
-              onChange={(e) => setExternalPort(e.target.value.replace(/\D/g, '').slice(0, 5))}
-              inputMode="numeric"
-              placeholder="8080"
-              required
-              className="w-full rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-2 font-mono text-[12.5px] text-slate-200 outline-none placeholder:text-slate-600 focus:border-cyan-300/40"
-            />
-          </Field>
-          <Field label="内部端口" className="md:col-span-2">
-            <input
-              value={internalPort}
-              onChange={(e) => setInternalPort(e.target.value.replace(/\D/g, '').slice(0, 5))}
-              inputMode="numeric"
-              placeholder="80"
-              required
-              className="w-full rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-2 font-mono text-[12.5px] text-slate-200 outline-none placeholder:text-slate-600 focus:border-cyan-300/40"
-            />
-          </Field>
-          <Field label="内部 IP" className="md:col-span-2">
-            <input
-              value={internalIP}
-              onChange={(e) => setInternalIP(e.target.value)}
-              placeholder="192.168.1.59"
-              required
-              className="w-full rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-2 font-mono text-[12.5px] text-slate-200 outline-none placeholder:text-slate-600 focus:border-cyan-300/40"
-            />
-          </Field>
-          <Field label="租约" className="md:col-span-2">
-            <select
-              value={leaseChoice}
-              onChange={(e) => setLeaseChoice(e.target.value)}
-              className="w-full rounded-xl border border-white/10 bg-ink-800 px-2.5 py-2 text-[12.5px] text-slate-200 outline-none focus:border-cyan-300/40"
-            >
-              {LEASE_PRESETS.map((p) => (
-                <option key={p.value} value={p.value}>
-                  {p.label}
-                </option>
-              ))}
-            </select>
-          </Field>
-          {leaseChoice === 'custom' && (
-            <Field label="自定义租约（秒，最大 604800）" className="md:col-span-2">
-              <input
-                value={customLease}
-                onChange={(e) => setCustomLease(e.target.value.replace(/\D/g, '').slice(0, 7))}
-                inputMode="numeric"
-                placeholder="3600"
-                aria-invalid={Boolean(leaseError)}
-                className={[
-                  'w-full rounded-xl border bg-white/[0.04] px-2.5 py-2 font-mono text-[12.5px] text-slate-200 outline-none placeholder:text-slate-600',
-                  leaseError ? 'border-rose-400/50 focus:border-rose-300/60' : 'border-white/10 focus:border-cyan-300/40',
-                ].join(' ')}
-              />
-            </Field>
-          )}
-          <Field label="关联设备" className={leaseChoice === 'custom' ? 'md:col-span-3' : 'md:col-span-3'}>
-            <select
-              value={deviceId}
-              onChange={(e) => {
-                const v = e.target.value === '' ? '' : Number(e.target.value)
-                setDeviceId(v)
-                const d = devices.find((x) => x.id === v)
-                if (d?.ip) setInternalIP(d.ip)
-              }}
-              className="w-full rounded-xl border border-white/10 bg-ink-800 px-2.5 py-2 text-[12.5px] text-slate-200 outline-none focus:border-cyan-300/40"
-            >
-              <option value="">不关联</option>
-              {devices.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {deviceTitle(d)} {d.ip ? `（${d.ip}）` : ''}
-                </option>
-              ))}
-            </select>
-          </Field>
-          <Field label="描述（可选）" className={leaseChoice === 'custom' ? 'md:col-span-4' : 'md:col-span-4'}>
-            <input
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="例如：NAS 远程访问"
-              className="w-full rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-2 text-[12.5px] text-slate-200 outline-none placeholder:text-slate-600 focus:border-cyan-300/40"
-            />
-          </Field>
-          <div className="col-span-2 flex items-end justify-end gap-2 md:col-span-12">
-            <button
-              type="submit"
-              disabled={!canSubmit || create.isPending}
-              className="rounded-xl bg-gradient-to-r from-cyan-400 to-blue-500 px-4 py-2 text-[12.5px] font-semibold text-slate-950 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              {create.isPending ? '提交中…' : '创建映射'}
-            </button>
-          </div>
-
-          {leaseError && (
-            <div className="col-span-2 text-[11px] text-rose-300 md:col-span-12" role="alert">
-              {leaseError}
-            </div>
-          )}
-
-          {formError && (
-            <div
-              className="col-span-2 flex items-start gap-2 rounded-xl border border-rose-400/30 bg-rose-500/10 px-3 py-2 text-[12px] text-rose-100 md:col-span-12"
-              role="alert"
-            >
-              <XCircle size={14} className="mt-0.5 shrink-0 text-rose-300" />
-              {formError}
-            </div>
-          )}
-
-          {/* 409 conflict -> overwrite confirmation */}
-          {conflict && (
-            <div
-              className="col-span-2 flex flex-col gap-2 rounded-xl border border-amber-300/35 bg-amber-400/10 px-3 py-2.5 text-[12px] text-amber-100 md:col-span-12"
-              role="alertdialog"
-              aria-label="端口冲突覆盖确认"
-            >
-              <div className="flex items-start gap-2">
-                <AlertTriangle size={15} className="mt-0.5 shrink-0 text-amber-300" />
-                <div>
-                  <div className="font-medium">端口已被占用，是否覆盖？</div>
-                  <div className="mt-0.5 text-amber-200/80">
-                    {conflict.message || '已存在相同协议与外部端口的映射'}
-                    {conflict.existing && (
-                      <span className="mt-1 block font-mono text-[11px] text-amber-200/90">
-                        现有：{conflict.existing.protocol} {conflict.existing.external_port} →{' '}
-                        {conflict.existing.internal_ip}:{conflict.existing.internal_port}
-                        {conflict.existing.name ? `（${conflict.existing.name}）` : ''}
-                        {isExternal(conflict.existing) ? ' · 外部创建' : ''}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </div>
-              {conflict.existing && isExternal(conflict.existing) && (
-                <div className="rounded-lg border border-rose-400/25 bg-rose-500/10 px-2.5 py-1.5 text-[11.5px] text-rose-100">
-                  注意：该端口由外部程序创建（非 LANtern 管理），覆盖可能影响其他服务。
-                </div>
-              )}
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setConflict(null)}
-                  className="rounded-lg px-3 py-1.5 text-[12px] text-slate-300 hover:bg-white/8"
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  disabled={create.isPending}
-                  onClick={() => submit(true)}
-                  className="rounded-lg bg-gradient-to-r from-amber-400 to-orange-500 px-3.5 py-1.5 text-[12px] font-semibold text-slate-950 hover:opacity-90 disabled:opacity-50"
-                >
-                  {create.isPending ? '覆盖中…' : '确认覆盖'}
-                </button>
-              </div>
-            </div>
-          )}
-
-          <p className="col-span-2 text-[11px] text-slate-500 md:col-span-12">
-            端口映射会暴露到公网。请确认内部服务安全（启用认证），不用的映射及时删除。
-          </p>
-        </form>
+      {/* Guided create form */}
+      {formOpen && !notFound && !demo && canWrite && (
+        <PortMappingCreateForm
+          devices={devices}
+          router={router}
+          interfaceIp={interfaceIp}
+          prefillDevice={prefillDevice}
+          onToast={onToast}
+        />
       )}
 
       {/* List */}
@@ -1090,22 +772,5 @@ function RouterStrip({
         </span>
       )}
     </div>
-  )
-}
-
-function Field({
-  label,
-  className,
-  children,
-}: {
-  label: string
-  className?: string
-  children: React.ReactNode
-}) {
-  return (
-    <label className={`block ${className ?? ''}`}>
-      <span className="mb-1 block text-[10.5px] text-slate-500">{label}</span>
-      {children}
-    </label>
   )
 }
