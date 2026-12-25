@@ -143,6 +143,14 @@ type RouterStatus struct {
 	LastError      string `json:"last_error,omitempty"`
 	Degraded       bool   `json:"degraded,omitempty"` // table full / write failures: read-only + keep-alive only
 	DegradedReason string `json:"degraded_reason,omitempty"`
+	// LocalIP is the preferred LAN IPv4 of this host (the SOAP source
+	// address); the only internal target the home Huawei modem accepts.
+	LocalIP string `json:"local_ip"`
+	// LocalIPs lists every local IPv4 used for Deletable/target checks.
+	LocalIPs []string `json:"local_ips"`
+	// OnlyLocalTargets reports whether the router rejects mappings whose
+	// internal client is not this host (Huawei: UPnP 402 Invalid Args).
+	OnlyLocalTargets bool `json:"only_local_targets"`
 }
 
 // ListResponse is the body of GET /api/port-mappings, POST /api/port-mappings/sync
@@ -185,6 +193,10 @@ type SystemStatus struct {
 	PublicIPInterval  int    `json:"public_ip_interval_sec"` // 0 = disabled
 	LastRebuildCount  int    `json:"last_rebuild_count,omitempty"`
 	LastRebuildAt     int64  `json:"last_rebuild_at,omitempty"`
+	// LocalIP is the preferred LAN IPv4 of this host (same as
+	// RouterStatus.LocalIP); the only internal target the home Huawei modem
+	// accepts.
+	LocalIP string `json:"local_ip,omitempty"`
 }
 
 // CreateRequest is the validated POST /api/port-mappings body.

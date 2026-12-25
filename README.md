@@ -59,6 +59,7 @@ cd web && npm run dev                      # http://localhost:5173
 | `LANTERN_UPNP_INTERVAL` | `60s` | UPnP 映射对账/保活/重建周期（钳制 15s–10m） |
 | `LANTERN_PUBLIC_IP_INTERVAL` | `60s` | 公网 IP 轮询周期；`0` 关闭；最小 15s |
 | `LANTERN_UPNP_DISABLED` | 未设置 | 设为 `1` 完全关闭 UPnP 服务（端口映射接口降级） |
+| `LANTERN_UPNP_ONLY_LOCAL_TARGETS` | `true` | 仅允许把端口映射指向本机（`internal_ip ∈ router.local_ips`）；`false`/`0`/`off` 关闭。华为光猫对非本机目标的 AddPortMapping 返回 UPnP 402，LANtern 默认本地预校验直接拒绝（409 `target_not_allowed`） |
 | `LANTERN_TAILSCALE` | `auto` | Tailscale 集成开关：`auto`（socket 可用则启用，否则跳过并在 capabilities 标记原因）/ `off` 关闭 |
 | `LANTERN_TAILSCALE_SOCKET` | `/var/run/tailscale/tailscaled.sock` | tailscaled LocalAPI Unix socket 路径（只读读取 status） |
 | `LANTERN_TAILSCALE_REFRESH` | `60s` | tailnet 状态同步周期（钳制 10s–10m；只读本地 socket，无网络开销） |
@@ -162,12 +163,12 @@ lantern/
 | POST | `/api/wol` | 对任意 MAC 发魔术包（`{"mac":"..."}`） |
 | POST | `/api/scan` | 触发异步手动扫描（返回 `accepted`、`scan_id`、`status`） |
 | GET | `/api/scan/status` | 扫描状态（运行中/阶段/上次结果/下次探活时间） |
-| GET | `/api/port-mappings` | 路由器实时枚举 + 台账合并；`{mappings, count, router{available, capacity, used, control_url, last_sync_at, last_error, degraded}}`；每条映射含 `owned`/`source`/`present`/`deletable`；路由器不可达 200 降级 |
-| POST | `/api/port-mappings` | 新增/更新映射；覆盖保护 409 `conflict` + `existing`（`overwrite:true` 才覆盖非自有）；表满 409 `table_full`；路由器错误 502；201 + 映射 |
+| GET | `/api/port-mappings` | 路由器实时枚举 + 台账合并；`{mappings, count, router{available, capacity, used, control_url, last_sync_at, last_error, degraded, local_ip, local_ips, only_local_targets}}`；每条映射含 `owned`/`source`/`present`/`deletable`；路由器不可达 200 降级 |
+| POST | `/api/port-mappings` | 新增/更新映射；仅允许指向本机（`only_local_targets=true` 时非本机目标预校验 409 `target_not_allowed` + `allowed_ips`；光猫返 402 同样映射为 409 `target_not_allowed` + `upnp_code:402`）；覆盖保护 409 `conflict` + `existing`（`overwrite:true` 才覆盖非自有）；表满 409 `table_full`；路由器错误 502；201 + 映射 |
 | DELETE | `/api/port-mappings/{id}` | 删除映射；`id` 为 GET 返回的 id（正数自有；负数非自有需 `?force=true`）；也可 `?protocol=&external_port=`；删除后重新枚举确认：条目已消失 204，仍在则 409 `delete_rejected`（如华为光猫拒绝删除非本机映射） |
 | POST | `/api/port-mappings/sync` | 立即重新发现 + 枚举 + 对账（重建/续期）+ 公网 IP 检查，返回最新列表/状态 |
 | POST | `/api/port-mappings/{id}/renew` | 立即续期自有映射（重发 AddPortMapping） |
-| GET | `/api/upnp/status` | UPnP 缓存状态：公网 IP/since/ok、used、capacity_estimate、degraded、owned_count、上次重建 |
+| GET | `/api/upnp/status` | UPnP 缓存状态：公网 IP/since/ok、local_ip、used、capacity_estimate、degraded、owned_count、上次重建 |
 | GET | `/api/notifications` | 通知列表 + 未读数 |
 | POST | `/api/notifications/{id}/read`、`/api/notifications/read-all` | 标记已读 |
 | GET/PUT | `/api/settings[/{key}]` | 设置读写 |

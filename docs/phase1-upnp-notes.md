@@ -121,10 +121,18 @@ Phase 0 结论 + 本次实现时在真实光猫上的复测发现：
     "last_sync_at": 1798180686,        // 上次成功枚举的 unix 秒
     "last_error": "",
     "degraded": false,                 // 表满/写失败时 true：只读展示 + 自有映射保活
-    "degraded_reason": ""
+    "degraded_reason": "",
+    "local_ip": "192.168.1.59",         // 首选本机 LAN IPv4（发送 UPnP SOAP 请求的源地址）；始终返回（路由器不可达时也有）
+    "local_ips": ["100.64.0.101", "172.17.0.1", "192.168.1.59"], // 本机全部非回环/非链路本地 IPv4（与 deletable 口径一致，排序）
+    "only_local_targets": true          // 是否启用"仅允许映射指向本机"规则（默认 true，见 §6.9）
   }
 }
 ```
+
+- `router.local_ip`：首选本机 LAN IPv4（`cmd/lantern` 用 `scanner` 识别出的 LAN 接口 IP，如 `192.168.1.59`；`LocalIP` 未设置/非法时回退到 `local_ips` 第一个）。华为光猫只接受 `internalClient` 为此地址的 `AddPortMapping`。
+- `router.local_ips`：本机可用 IPv4 列表，口径与 `port_mapping.deletable` 完全相同（`upnp.Options.LocalIPs` 可覆盖，测试用）；已排序，始终为数组（不会为 null）。
+- `router.only_local_targets`：bool，默认 `true`；环境变量 `LANTERN_UPNP_ONLY_LOCAL_TARGETS=false`（或 `0/off/no`）可关闭。为 true 时 `POST /api/port-mappings` 与 `POST /api/port-mappings/{id}/renew` 仅允许 `internal_ip ∈ local_ips`，否则 409 `target_not_allowed`（见 §6.9）。
+- `/api/system` 的 `upnp` 块（`SystemStatus`）与 `/api/upnp/status` 也新增 `local_ip`（同 `router.local_ip`）。
 
 - `id`：自有映射 = `upnp_owned_mappings.id`（正数）；非自有映射 = `-(1_000_000_000 + external_port*2 + protoBit)`（TCP=0, UDP=1），可由服务端从 id 反解 `(protocol, external_port)`。
 - 非自有映射 `created_at/updated_at` 不可知（0），除非同 key 有历史台账行。
@@ -152,7 +160,7 @@ Phase 0 结论 + 本次实现时在真实光猫上的复测发现：
 }
 ```
 
-流程：发现 → 枚举 + 预查 → 冲突检查 → `AddPortMapping` → 回读确认 → 写台账（`source:"lantern"`, `owned:true`）。
+流程：校验 → **目标预校验**（`only_local_targets=true` 且 `internal_ip ∉ local_ips` → 直接 409 `target_not_allowed`，不调用 `AddPortMapping`、不发现/枚举）→ 发现 → 枚举 + 预查 → 冲突检查 → `AddPortMapping` → 回读确认 → 写台账（`source:"lantern"`, `owned:true`）。
 
 响应：**201** + 单个 `PortMapping`（同 §6.1 元素）。
 
@@ -161,6 +169,7 @@ Phase 0 结论 + 本次实现时在真实光猫上的复测发现：
 | 码 | `code` | 场景 |
 |---|---|---|
 | 400 | — | `error` 字符串：非法协议/端口/`internal_ip`（非 IPv4）/负数或过大租约/`device_id` 不存在/JSON 非法 |
+| 409 | `target_not_allowed` | `internal_ip` 不是本机地址且 `only_local_targets=true`（本地预校验直接拒绝，光猫未被调用）；或 `only_local_targets=false` 时 `AddPortMapping` 被光猫以 `UPnP 402 Invalid Args` 拒绝且 `internal_ip` 非本机；详见 §6.9 |
 | 409 | `conflict` | 该 `(protocol, external_port)` 已有**非自有**映射且未 `overwrite`；`existing` 字段为现有映射（同 §6.1 元素）。用户确认后可带 `overwrite:true` 重试 |
 | 409 | `table_full` | 映射表已满（枚举 `>=64` 条预判，或 `AddPortMapping` 返回 500/728 后回读确认）；`error` 文案 `映射表已满（64 条），请先删除已有映射` |
 | 502 | `router_error` | 发现失败/枚举失败/Add 失败（非表满）/回读不一致；带 `detail` |
@@ -196,6 +205,8 @@ Phase 0 结论 + 本次实现时在真实光猫上的复测发现：
 {"error": "非 LANtern 创建的映射（...）；如需删除请设置 force=true", "code": "not_owned", "existing": { ... }}
 {"error": "光猫拒绝删除该映射（UPnP 714）：目标 192.168.1.100 不是本机，华为光猫只允许映射指向的设备删除自己的条目；请在原设备上删除或在光猫管理页面清理",
  "code": "delete_rejected", "upnp_code": 714, "existing": { ...PortMapping... }}
+{"error": "华为光猫只允许把端口映射指向 LANtern 所在主机（192.168.1.59，即发送 UPnP 请求的地址）；指向其他局域网设备会被光猫拒绝（UPnP 402 Invalid Args）。Tailscale 等工具会自动管理自己的映射，无需手动创建。",
+ "code": "target_not_allowed", "allowed_ips": ["192.168.1.59"]}
 {"error": "路由器 UPnP 操作失败（AddPortMapping）: ...", "code": "router_error", "detail": "..."}
 ```
 
@@ -207,7 +218,32 @@ Phase 0 结论 + 本次实现时在真实光猫上的复测发现：
 
 ### 6.6 `POST /api/port-mappings/{id}/renew`
 
-对自有映射（正数台账 id）立即重新 `AddPortMapping` 续期并更新 `last_applied_at`。成功 200 返回 `PortMapping`；不存在 404；非自有 id 或非法 400；表满 409 `table_full`；路由器失败 502（若返回 500 且为表满类，返回 409）。
+对自有映射（正数台账 id）立即重新 `AddPortMapping` 续期并更新 `last_applied_at`。成功 200 返回 `PortMapping`；不存在 404；非自有 id 或非法 400；`only_local_targets=true` 且台账 `internal_ip` 非本机 409 `target_not_allowed`（不调用 `AddPortMapping`；光猫返回 402 时同样映射为 409 `target_not_allowed`）；表满 409 `table_full`；路由器失败 502（若返回 500 且为表满类，返回 409）。
+
+### 6.9 `target_not_allowed`（HTTP 409，仅允许映射指向本机）
+
+背景：华为光猫只接受 `AddPortMapping` 的 `internalClient` 为本机 LAN IP（发 SOAP 请求的源地址，x99 为 `192.168.1.59`）；指向其他局域网设备会被光猫以 `UPnP 402 Invalid Args` 拒绝（实测，见 §9 第 14 条）。Tailscale/ZeroTier 等工具会自动管理自己的映射，无需手动创建。
+
+- 触发路径 1（本地预校验，默认 `only_local_targets=true`）：`POST /api/port-mappings`（及 renew）在校验后、任何路由器调用前拒绝 `internal_ip ∉ local_ips`，不调用 `AddPortMapping`。
+- 触发路径 2（路由器返回 402）：`only_local_targets=false` 时非本机目标交由光猫判断，`AddPortMapping` 返回 `UPnP 402` 同样映射为 409 `target_not_allowed`；本机目标返回 402 仍按 502 `router_error` 处理。
+- 其他错误（409 conflict + existing、409 table_full、回读确认、台账、SSE `upnp` 事件）语义不变。
+
+响应字段：
+
+```json
+{
+  "error": "华为光猫只允许把端口映射指向 LANtern 所在主机（192.168.1.59，即发送 UPnP 请求的地址）；指向其他局域网设备会被光猫拒绝（UPnP 402 Invalid Args）。Tailscale 等工具会自动管理自己的映射，无需手动创建。",
+  "code": "target_not_allowed",
+  "allowed_ips": ["192.168.1.59"],
+  "upnp_code": 402
+}
+```
+
+- `code`: `"target_not_allowed"`（固定）。
+- `error`: 可读中文说明，前端可直接展示。
+- `allowed_ips`: 允许的目标 IPv4 列表（首选 `local_ip`；`local_ip` 为空时为全部 `local_ips`）。
+- `upnp_code`: 仅路径 2 存在（`402`）；本地预校验拒绝时省略。
+- 前端建议：输入 `internal_ip` 时默认填 `router.local_ip`，下拉选项来自 `router.local_ips`；`only_local_targets=true` 时仅允许选择本机地址（或在提交前直接拦截），并对 409 `target_not_allowed` 展示 `error` 文案。
 
 ### 6.7 `GET /api/upnp/status`
 
@@ -239,7 +275,7 @@ Phase 0 结论 + 本次实现时在真实光猫上的复测发现：
 
 ### 6.8 `/api/system`、`/api/status`、`/api/health` 变更
 
-- `/api/system` 新增 `upnp: SystemStatus`（同上，含 `public_ip/public_ip_since`）。`network.public_ip/public_ip_since/online/checked_at` 由 `monitor.StatusProvider` 填充（`online` 目前恒为 true，`checked_at` 为调用时刻）。顶层 `public_ip` 保留。`degraded` 仍只反映 monitor 的降级（UPnP 状态看 `capabilities.upnp` / `upnp.available`）。
+- `/api/system` 新增 `upnp: SystemStatus`（同上，含 `public_ip/public_ip_since` 与 `local_ip`）。`network.public_ip/public_ip_since/online/checked_at` 由 `monitor.StatusProvider` 填充（`online` 目前恒为 true，`checked_at` 为调用时刻）。顶层 `public_ip` 保留。`degraded` 仍只反映 monitor 的降级（UPnP 状态看 `capabilities.upnp` / `upnp.available`）。
 - `/api/health` 新增 `public_ip`、`upnp`；`capabilities.upnp` 现在反映真实 UPnP 状态（`available:false, reason:"..."` 时给出原因，并在 `capabilities.reasons` 列出 `upnp: ...`）。注意：`degraded` 仍只表示 raw socket（ARP/ICMP）不可用，UPnP 不可用不会把 `degraded` 置位，前端应看 `capabilities.upnp.available` / `upnp.available`。
 - 骨架中 `/api/system` 原有的 `network`/`public_ip` 字段名均保留。
 
@@ -282,6 +318,7 @@ Phase 0 结论 + 本次实现时在真实光猫上的复测发现：
 | `LANTERN_UPNP_INTERVAL` | `60s` | 映射对账/保活/重建周期（接受 `60s` 或秒数 `60`；钳制 15s–10m） |
 | `LANTERN_PUBLIC_IP_INTERVAL` | `60s` | 公网 IP 轮询周期；`0` 关闭；小于 15s 钳制为 15s |
 | `LANTERN_UPNP_DISABLED` | 未设置 | 设为 `1` 完全关闭 UPnP 服务（`capabilities.upnp` 报原因，`/api/port-mappings` 降级到旧骨架本地行为） |
+| `LANTERN_UPNP_ONLY_LOCAL_TARGETS` | `true` | 仅允许把端口映射指向本机（`internal_ip ∈ router.local_ips`）；设为 `false`/`0`/`off`/`no` 关闭。默认开启：华为光猫对非本机目标的 `AddPortMapping` 返回 UPnP 402，LANtern 在本地预校验直接拒绝（409 `target_not_allowed`） |
 
 ## 9. 真实光猫集成验证记录（x99，容器 `--network host --cap-add NET_RAW`，2026-12-25）
 
@@ -316,6 +353,13 @@ Phase 0 结论 + 本次实现时在真实光猫上的复测发现：
     - 自建 `POST {"protocol":"TCP","external_port":45678,"internal_port":45678,"internal_ip":"192.168.1.59","name":"del-fixtest","lease_duration":60}` → **201** `id=1, owned=true, source=lantern, deletable=true, description="lantern: del-fixtest"`；`DELETE /api/port-mappings/1`（不带 force）→ **204**，通知 `端口映射已删除 | TCP 45678 → 192.168.1.59:45678`；随后 `GET` 回到 4 条，探针枚举 `restored_exact: true`（`UDP 54726→.100`、`UDP 14940→.18`、`UDP 30399→.59`、`UDP 41641→.115` 逐字段一致）。
     - 测试容器/临时镜像/临时 DB 已删除；`lantern`（:18080，`lantern:latest`，卷 `lantern_lantern-data`）全程未被停止或修改，验证结束时仍正常返回 4 条映射。
 
+14. **仅允许映射指向本机（`only_local_targets`，2026-12-25 实机只读验证）**：独立临时实例（`LANTERN_ADDR=127.0.0.1:18081` + `mktemp` 临时 DB，未触碰 18080 生产容器/镜像/数据卷）。
+    - 当场光猫基线 **5 条**（UDP 30399→192.168.1.59、41641→.115、19378→.114、42359→.108、14940→.18，全部 `owned=false, source:"upnp"`；`.59` 那条 `deletable=true`，其余 `false`）。
+    - `GET /api/port-mappings` → `router.local_ip="192.168.1.59"`、`router.local_ips=["100.64.0.101","172.17.0.1","172.18.0.1","172.20.0.1","192.168.1.59"]`、`router.only_local_targets=true`；`/api/system` → `upnp.local_ip="192.168.1.59"`。
+    - `POST /api/port-mappings` `{"protocol":"TCP","external_port":45678,"internal_port":45678,"internal_ip":"192.168.1.115","name":"probe-remote","lease_duration":60}` → **409** `{"code":"target_not_allowed","allowed_ips":["192.168.1.59"],"error":"华为光猫只允许把端口映射指向 LANtern 所在主机（192.168.1.59，即发送 UPnP 请求的地址）；指向其他局域网设备会被光猫拒绝（UPnP 402 Invalid Args）。Tailscale 等工具会自动管理自己的映射，无需手动创建。"}`（无 `upnp_code`；`duration_ms=0`，未发现/未调用 `AddPortMapping`）；随后枚举光猫仍为 5 条基线，无新条目。
+    - 同端口改为 `internal_ip="192.168.1.59"` → **201** 自有映射（`desc="lantern: p1-probe"`, `lease_duration:60`, `deletable:true`），枚举 6 条；`DELETE /api/port-mappings/1` → **204**，逐字段比对与基线完全一致（5 条）。
+    - 临时实例与临时文件已清理，18080 生产实例未受影响。
+
 ## 10. 测试
 
 - 单元测试（无网络/无特权）：`go test ./...` 全部通过（9 个包，117 项）。其中 `internal/upnp` 覆盖：
@@ -330,6 +374,7 @@ Phase 0 结论 + 本次实现时在真实光猫上的复测发现：
   - 退避（2^n 封顶 5 分钟、路由器恢复后自动恢复与能力上报、优雅停止）；
   - 删除（自有按 id / 按 query、非自有无 force 409、负数合成 id 自动解码 + force、已消失条目幂等清台账、续期、手机器人 `SetCapabilities` 上报）；
   - 删除回读确认与 `deletable`（`FakeIGD.SimulateHuaweiDeleteRule` 模拟“Delete 返回 714 但枚举仍存在”→ `DeleteRejectedError`；714 且条目已消失 → 成功清理；路由器假成功但条目仍在 → 拒绝；其他 UPnP 错误码且条目仍在 → 拒绝；`deletable` 按本机 IPv4 集合计算、冲突/同步/POST 响应携带；`LocalIPv4s` 过滤回环/链路本地）。
+- `only_local_targets` / `target_not_allowed`：`router.local_ip/local_ips/only_local_targets` 字段（含降级态、`/api/system.upnp.local_ip`）、预校验拒绝（`FakeIGD.Adds()` 为空、无台账/通知）、`OnlyLocalTargets=false` 放行、Fake 返回 `UPnP 402` → `TargetNotAllowedError{UPnPCode:402}` 而本机目标 402 仍为 `RouterError`、renew 预校验；API 侧 409 `code/upnp_code/allowed_ips` 形态（预校验无 `upnp_code`，路由端 402 带 `upnp_code:402`）。
 - API handler 测试（`internal/api/portmappings_test.go`，FakeIGD）：GET 基线/降级、POST 201/409 冲突+existing/覆盖/400/409 table_full/502 router_error、DELETE 204/409 not_owned/404/400/负数 id+force、sync、renew、`/api/upnp/status`、`/api/system` 与 `/api/health` 的 `public_ip`/`upnp`；`deletable` 字段与 DELETE 409 `delete_rejected`（`code/upnp_code/error/existing`）及本机非自有映射可删、自有映射建后删 204。
 - store 测试：迁移版本 [1,2,3]、`upnp_owned_mappings` CRUD/upsert 保留 created_at/device_id 清空/按 key 删除、`FindDeviceIDByIP`。
 - 集成测试：见 §9.11（需真实光猫与 host 网络）。

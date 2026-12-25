@@ -113,6 +113,23 @@ func writeUPnPError(s *Server, w http.ResponseWriter, err error) {
 		})
 		return
 	}
+	var tna *upnp.TargetNotAllowedError
+	if errors.As(err, &tna) {
+		allowed := tna.AllowedIPs
+		if allowed == nil {
+			allowed = []string{}
+		}
+		body := map[string]any{
+			"error":       tna.Error(),
+			"code":        "target_not_allowed",
+			"allowed_ips": allowed,
+		}
+		if tna.UPnPCode != 0 {
+			body["upnp_code"] = tna.UPnPCode
+		}
+		writeJSON(w, http.StatusConflict, body)
+		return
+	}
 	var dre *upnp.DeleteRejectedError
 	if errors.As(err, &dre) {
 		body := map[string]any{

@@ -66,6 +66,11 @@ type Config struct {
 	PublicIPInterval time.Duration
 	// UPnPDisabled disables UPnP entirely (LANTERN_UPNP_DISABLED=1).
 	UPnPDisabled bool
+	// UPnPOnlyLocalTargets rejects port mappings whose internal_ip is not
+	// this host (LANTERN_UPNP_ONLY_LOCAL_TARGETS; default true). The home
+	// Huawei modem only accepts local targets: AddPortMapping to another LAN
+	// host returns UPnP 402 Invalid Args.
+	UPnPOnlyLocalTargets bool
 	// TailscaleMode is "auto" (default) or "off" (LANTERN_TAILSCALE).
 	TailscaleMode string
 	// TailscaleSocket is the tailscaled LocalAPI socket path
@@ -84,15 +89,16 @@ type Config struct {
 func Load() Config {
 	db := envOr("LANTERN_DB", "./data/lantern.db")
 	cfg := Config{
-		Addr:             envOr("LANTERN_ADDR", DefaultAddr),
-		DBPath:           db,
-		Iface:            strings.TrimSpace(os.Getenv("LANTERN_IFACE")),
-		Subnet:           strings.TrimSpace(os.Getenv("LANTERN_SUBNET")),
-		ProbeInterval:    DefaultProbeInterval,
-		ProbeTimeout:     DefaultProbeTimeout,
-		ScanWindow:       DefaultScanWindow,
-		UPnPInterval:     DefaultUPnPInterval,
-		PublicIPInterval: DefaultPublicIPInterval,
+		Addr:                 envOr("LANTERN_ADDR", DefaultAddr),
+		DBPath:               db,
+		Iface:                strings.TrimSpace(os.Getenv("LANTERN_IFACE")),
+		Subnet:               strings.TrimSpace(os.Getenv("LANTERN_SUBNET")),
+		ProbeInterval:        DefaultProbeInterval,
+		ProbeTimeout:         DefaultProbeTimeout,
+		ScanWindow:           DefaultScanWindow,
+		UPnPInterval:         DefaultUPnPInterval,
+		PublicIPInterval:     DefaultPublicIPInterval,
+		UPnPOnlyLocalTargets: true,
 	}
 	// Default the data dir to the DB file's directory so that mounting /data
 	// catches everything LANtern persists.
@@ -183,6 +189,16 @@ func Load() Config {
 		}
 	}
 	cfg.UPnPDisabled = os.Getenv("LANTERN_UPNP_DISABLED") == "1"
+	if raw, ok := os.LookupEnv("LANTERN_UPNP_ONLY_LOCAL_TARGETS"); ok && strings.TrimSpace(raw) != "" {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "0", "false", "off", "no", "disabled":
+			cfg.UPnPOnlyLocalTargets = false
+		case "1", "true", "on", "yes", "enabled":
+			cfg.UPnPOnlyLocalTargets = true
+		default:
+			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_UPNP_ONLY_LOCAL_TARGETS %q; using true", raw))
+		}
+	}
 
 	// Tailscale tailnet discovery: optional enhancement, never affects
 	// degraded mode. "auto" (default) uses the LocalAPI socket when

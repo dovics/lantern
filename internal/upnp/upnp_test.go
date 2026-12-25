@@ -1530,3 +1530,112 @@ func TestDeleteRejectedOnOtherRouterErrorWithEntryStillPresent(t *testing.T) {
 		t.Errorf("entries = %d, want 4", got)
 	}
 }
+
+func TestRouterStatusLocalIPTargetFields(t *testing.T) {
+	e := newTestEnv(t, nil, func(o *Options) {
+		o.LocalIP = "192.168.1.59"
+		o.LocalIPs = []string{"192.168.1.59", "100.64.0.101"}
+		o.OnlyLocalTargets = true
+	})
+	rs := e.svc.RouterStatus()
+	if rs.LocalIP != "192.168.1.59" {
+		t.Errorf("local_ip = %q, want 192.168.1.59", rs.LocalIP)
+	}
+	if len(rs.LocalIPs) != 2 || rs.LocalIPs[0] != "100.64.0.101" || rs.LocalIPs[1] != "192.168.1.59" {
+		t.Errorf("local_ips = %v", rs.LocalIPs)
+	}
+	if !rs.OnlyLocalTargets {
+		t.Error("only_local_targets = false, want true")
+	}
+	if st := e.svc.Status(); st.LocalIP != "192.168.1.59" {
+		t.Errorf("status.local_ip = %q", st.LocalIP)
+	}
+	// local_ip is reported even when the router is unreachable (degradedList).
+	e.igd.SetAvailable(false)
+	list, err := e.svc.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if list.Router.LocalIP != "192.168.1.59" || !list.Router.OnlyLocalTargets || len(list.Router.LocalIPs) != 2 {
+		t.Errorf("degraded router = %+v", list.Router)
+	}
+	// Prefer LocalIP over LocalIPs order; without LocalIP fall back to override.
+	if got := pickLocalIP("", map[string]bool{"10.0.0.5": true}, []string{"10.0.0.5"}); got != "10.0.0.5" {
+		t.Errorf("pickLocalIP fallback = %q", got)
+	}
+	if got := pickLocalIP("bad", map[string]bool{"10.0.0.5": true}, []string{"10.0.0.5"}); got != "10.0.0.5" {
+		t.Errorf("pickLocalIP invalid = %q", got)
+	}
+}
+
+func TestCreatePrecheckRefusesNonLocalTarget(t *testing.T) {
+	e := newTestEnv(t, nil, func(o *Options) {
+		o.LocalIP = "192.168.1.59"
+		o.LocalIPs = []string{"192.168.1.59"}
+		o.OnlyLocalTargets = true
+	})
+	ctx := context.Background()
+	_, err := e.svc.Create(ctx, CreateRequest{Protocol: "TCP", ExternalPort: 45900, InternalPort: 45900, InternalIP: "192.168.1.115", Name: "remote"})
+	var tna *TargetNotAllowedError
+	if !errors.As(err, &tna) {
+		t.Fatalf("want TargetNotAllowedError, got %v", err)
+	}
+	if tna.UPnPCode != 0 {
+		t.Errorf("pre-check UPnPCode = %d, want 0", tna.UPnPCode)
+	}
+	if len(tna.AllowedIPs) != 1 || tna.AllowedIPs[0] != "192.168.1.59" {
+		t.Errorf("allowed = %v", tna.AllowedIPs)
+	}
+	msg := tna.Error()
+	for _, want := range []string{"192.168.1.59", "402", "Tailscale"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error missing %q: %s", want, msg)
+		}
+	}
+	// FakeIGD must not have been called for AddPortMapping; no ledger row.
+	if adds := e.igd.Adds(); len(adds) != 0 {
+		t.Errorf("AddPortMapping called: %+v", adds)
+	}
+	if rows, _ := e.st.ListOwnedMappings(ctx); len(rows) != 0 {
+		t.Errorf("ledger rows = %+v", rows)
+	}
+	if items := e.notifications(); len(items) != 0 {
+		t.Errorf("notifications = %+v", items)
+	}
+	// Switching the flag off allows the same request through (non-local .115).
+	e2 := newTestEnv(t, nil, func(o *Options) {
+		o.LocalIP = "192.168.1.59"
+		o.LocalIPs = []string{"192.168.1.59"}
+		o.OnlyLocalTargets = false
+	})
+	if _, err := e2.svc.Create(ctx, CreateRequest{Protocol: "TCP", ExternalPort: 45901, InternalPort: 45901, InternalIP: "192.168.1.115"}); err != nil {
+		t.Fatalf("only_local_targets=false should allow: %v", err)
+	}
+}
+
+func TestCreateRouter402MapsToTargetNotAllowed(t *testing.T) {
+	e := newTestEnv(t, nil, func(o *Options) {
+		o.LocalIP = "192.168.1.59"
+		o.LocalIPs = []string{"192.168.1.59"}
+		o.OnlyLocalTargets = false // router-side 402 must still be classified
+	})
+	e.igd.FailNext("Add", &UPnPError{Op: "AddPortMapping", Code: CodeInvalidArgs, Desc: "Invalid Args"})
+	_, err := e.svc.Create(context.Background(), CreateRequest{Protocol: "TCP", ExternalPort: 45902, InternalPort: 45902, InternalIP: "192.168.1.115", Name: "remote"})
+	var tna *TargetNotAllowedError
+	if !errors.As(err, &tna) {
+		t.Fatalf("want TargetNotAllowedError, got %v", err)
+	}
+	if tna.UPnPCode != CodeInvalidArgs || tna.Detail != "Invalid Args" {
+		t.Errorf("tna = %+v", tna)
+	}
+	if len(tna.AllowedIPs) != 1 || tna.AllowedIPs[0] != "192.168.1.59" {
+		t.Errorf("allowed = %v", tna.AllowedIPs)
+	}
+	// A 402 for a local target is not target_not_allowed: keep RouterError 502.
+	e.igd.FailNext("Add", &UPnPError{Op: "AddPortMapping", Code: CodeInvalidArgs, Desc: "Invalid Args"})
+	_, err = e.svc.Create(context.Background(), CreateRequest{Protocol: "TCP", ExternalPort: 45903, InternalPort: 45903, InternalIP: "192.168.1.59"})
+	var re *RouterError
+	if !errors.As(err, &re) || errors.As(err, &tna) {
+		t.Errorf("local target 402 want RouterError, got %v", err)
+	}
+}
