@@ -8,9 +8,9 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      // dev server proxies API + SSE to the Go backend on :8080
+      // dev server proxies API + SSE to the Go backend on :18080
       '/api': {
-        target: 'http://127.0.0.1:8080',
+        target: 'http://127.0.0.1:18080',
         changeOrigin: true,
       },
     },

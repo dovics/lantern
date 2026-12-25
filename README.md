@@ -2,15 +2,18 @@
 
 家庭局域网感知与网络健康工具：轻量、单容器、自用。Go 单二进制后端 + 内嵌 React 拓扑图前端 + SQLite，跑在 x99 上持续观测局域网。
 
-> 产品与路线图见 [`docs/product.md`](docs/product.md)、[`docs/tech-stack.md`](docs/tech-stack.md)、[`docs/roadmap.md`](docs/roadmap.md)。
+> 产品与路线图见 [`docs/product.md`](docs/product.md)、[`docs/tech-stack.md`](docs/tech-stack.md)、[`docs/roadmap.md`](docs/roadmap.md)；Phase 0 实测结论见 [`docs/phase0-findings.md`](docs/phase0-findings.md)；Phase 1 后端实现要点见 [`docs/phase1-core-notes.md`](docs/phase1-core-notes.md)。
 
-## 当前状态（项目骨架）
+## 当前状态（Phase 1 后端核心）
 
-这是一个可构建、可运行的骨架，**不包含 Phase 1 的完整功能**：
-
-- 后端：`cmd/lantern`（配置、优雅关闭）、`internal/store`（SQLite + 嵌入式迁移：`devices` / `device_events` / `port_mappings` / `notifications` / `settings`）、`internal/api`（`/api/health`、`/api/devices`、`/api/notifications`、`/api/port-mappings`、`/api/settings`、SSE `/api/events`、内嵌前端 + SPA fallback）、`internal/notify`（通知中心：落库 + SSE 广播）、`internal/{scanner,upnp,monitor}`（类型与接口占位）。
-- 前端 `web/`：React 19 + TypeScript + Vite + Tailwind CSS v4 + framer-motion + lucide-react + React Flow（`@xyflow/react`）+ TanStack Query。暗色玻璃拟态拓扑图（路由器居中放射布局、在线脉冲环 / 离线置灰、在线流光边 / 离线虚线边）、节点与画布右键菜单、设备列表、UPnP 映射占位页、设置占位页、通知铃铛（SSE 实时刷新）。
-- 部署：多阶段 `Dockerfile`（Node 构建前端 → Go 静态二进制 → distroless 运行镜像）、`docker-compose.yml`（`network_mode: host`、`cap_add: [NET_RAW]`、数据卷 `/data`、`restart: unless-stopped`）。
+- **设备发现**：被动读取邻居表（netlink `NeighborList`，回退 `/proc/net/arp`）+ 被动 mDNS/SSDP 监听（启动即开）+ 启动首轮 / 手动触发的一次 /24 ARP 扫描 + 一次主动 mDNS/SSDP 查询窗口。
+- **持续在线感知**：每 45s（可配置）一轮探活；邻居表 REACHABLE 直接确认，疑似/离线设备发单包 raw ICMP，不回 ICMP 时用 TCP 常见端口兜底（80/443/22/445/62078），必要时单包 ARP；连续 2 轮无响应或超过宽限期才判定离线（防抖）。
+- **设备身份与台账**：以 MAC 为主键，记录 IP 历史（同一 MAC 多 IP / IP 变更事件）、内嵌 OUI 厂商库（本地管理位标注“随机 MAC”）、设备类型推断（路由器/电脑/手机/IoT/打印机/NAS）、人工改名/备注/固定类型、CSV/JSON 导出。
+- **在线历史**：上线/下线/IP 变更等事件写入 `device_events`，`/api/devices` 附带 `online_since`、`disconnects`、`uptime_seconds`、`current_uptime_seconds`。
+- **新设备告警**：首次见到陌生 MAC 时创建 `new_device` 站内通知并通过 SSE 推送；启动首轮扫描/短暂基线窗口内发现的设备视为已知不告警（重启不误报）。
+- **Wake-on-LAN**：真实发送 Magic Packet（UDP 9 → `255.255.255.255` + 子网广播），支持按设备 id 或任意 MAC。
+- **能力自检与降级**：启动时检测 ARP/ICMP/邻居表/mDNS/SSDP，缺失原语时进入降级模式（邻居表 + 多播 + TCP 兜底仍可用），通过 `/api/health`、`/api/system` 暴露能力状态。
+- **未包含**：UPnP 端口映射、公网 IP/DDNS（由后续 UPnP worker 实现；`internal/upnp` 占位保留，monitor 已留好 `SetStatusProvider` 与 `SetCapabilities` 扩展点）。前端页面仅做最小适配，拓扑/历史展示仍以既有页面为主。
 
 ## 本地开发
 
@@ -22,45 +25,69 @@ cd web && npm install && npm run build && cd ..
 
 # 2) 构建并运行后端
 go build -o bin/lantern ./cmd/lantern
-LANTERN_SEED_DEMO=1 ./bin/lantern          # 监听 :8080，DB 默认 ./data/lantern.db
+LANTERN_SEED_DEMO=1 ./bin/lantern          # 监听 :18080，DB 默认 ./data/lantern.db
 ```
 
-打开 <http://127.0.0.1:8080> 即可看到拓扑图。也可以前后端分开跑：
+打开 <http://127.0.0.1:18080> 即可看到拓扑图。也可以前后端分开跑：
 
 ```bash
 # 终端 A：后端
 LANTERN_SEED_DEMO=1 LANTERN_DEMO_EVENTS=1 go run ./cmd/lantern
 
-# 终端 B：Vite 开发服务器（/api 代理到 :8080，带 HMR）
+# 终端 B：Vite 开发服务器（/api 代理到 :18080，带 HMR）
 cd web && npm run dev                      # http://localhost:5173
 ```
+
+> 说明：主动 ARP 扫描和 raw ICMP 需要 `CAP_NET_RAW`（root）。普通用户直接运行时会自动进入**降级模式**（仍可读邻居表 + 多播 + TCP 兜底），`/api/health` 会显示 `degraded: true` 及原因。
 
 ### 环境变量
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `LANTERN_ADDR` | `:8080` | HTTP 监听地址（避开 80/443 冲突） |
+| `LANTERN_ADDR` | `:18080` | HTTP 监听地址（80/443 被 traefik、2080 被 totoro-panel 占用，18080 实测空闲） |
 | `LANTERN_DB` | `./data/lantern.db` | SQLite 文件路径；容器内为 `/data/lantern.db` |
 | `LANTERN_DATA_DIR` | DB 所在目录 | 非 DB 持久化数据目录 |
+| `LANTERN_IFACE` | 自动 | 覆盖 LAN 网卡名（默认按 IPv4 默认路由识别，x99 上为 `enp7s0`） |
+| `LANTERN_SUBNET` | 接口地址推导 /24 | 覆盖扫描网段，如 `192.168.1.0/24` |
+| `LANTERN_PROBE_INTERVAL` | `45s` | 探活轮询周期（接受 `45s` 或秒数 `45`；钳制在 5s–10m） |
+| `LANTERN_PROBE_TIMEOUT` | `1s` | 单机探测超时（ICMP / TCP / ARP 单包） |
+| `LANTERN_PROBE_PORTS` | `80,443,22,445,62078` | TCP 兜底探测端口（逗号分隔） |
+| `LANTERN_SCAN_WINDOW` | `3s` | 启动/手动扫描时主动 mDNS/SSDP 查询监听窗口 |
+| `LANTERN_DEGRADED` | 未设置 | 设为 `1` 强制降级模式（禁用主动 ARP/ICMP） |
 | `LANTERN_SEED_DEMO` | 未设置 | 设为 `1` 时，若 `devices` 表为空则写入 7 台演示设备 |
 | `LANTERN_DEMO_EVENTS` | 未设置 | 设为 `1` 时每 30 秒推送一条演示通知（验证 SSE） |
 
 ### 常用命令
 
 ```bash
-make help          # 列出所有 target
-make web-build     # 构建前端并同步到 internal/web/dist
-make build         # 构建静态二进制 bin/lantern
-make vet test      # go vet + go test
-make docker-build  # docker build -t lantern:latest .
+make help              # 列出所有 target
+make web-build         # 构建前端并同步到 internal/web/dist
+make build             # 构建静态二进制 bin/lantern
+make vet test          # go vet + go test（纯单测，无特权/无真实网络依赖）
+make test-integration  # 真实网络集成测试（需 root/CAP_NET_RAW + host 网络 + 真实 LAN）
+make docker-build      # docker build -t lantern:latest .
+```
+
+### 测试
+
+- 单元测试（`go test ./...`）：scanner 解析（ARP 表/路由、mDNS、SSDP、UPnP 描述、OUI、类型推断、WOL 包）、monitor 防抖状态机与告警基线、store 迁移/CRUD/统计/分页、API handlers（临时 SQLite 库）。**不依赖真实网络和特权**。
+- 集成测试（`go test -tags integration ./internal/scanner/`）：真实邻居表、ARP socket、raw ICMP、mDNS/SSDP 收包、/24 ARP 扫描、WOL 发包。在 x99 容器内运行示例：
+
+```bash
+CGO_ENABLED=0 GOTOOLCHAIN=local go test -tags integration -c -o /tmp/scanner-it.test ./internal/scanner/
+docker run --rm --network host --cap-add NET_RAW -v /tmp/scanner-it.test:/it:ro \
+  golang:1.25-alpine /it -test.v
 ```
 
 ### 验证
 
 ```bash
-curl http://127.0.0.1:8080/api/health
-curl http://127.0.0.1:8080/api/devices
-curl -N http://127.0.0.1:8080/api/events      # SSE：hello / heartbeat / notification / device
+curl http://127.0.0.1:18080/api/health          # 含 capabilities / interface / scan / degraded
+curl http://127.0.0.1:18080/api/system          # 汇总（/api/status 同义）
+curl http://127.0.0.1:18080/api/devices         # 设备列表 + 在线统计字段
+curl -X POST http://127.0.0.1:18080/api/scan    # 触发手动扫描（异步）
+curl http://127.0.0.1:18080/api/scan/status
+curl -N http://127.0.0.1:18080/api/events       # SSE：hello / heartbeat / notification / device / scan / public_ip
 ```
 
 ## Docker 部署
@@ -71,53 +98,62 @@ docker compose logs -f lantern
 docker compose down
 ```
 
-- `network_mode: host` + `cap_add: [NET_RAW]`：读取真实 ARP 表、收发 mDNS/SSDP 多播、做 ICMP 探活以及访问光猫 UPnP IGD（后续 Phase 1 使用）。
+**为什么以 root 运行**：Phase 0 实测确认 raw AF_PACKET（ARP）和 raw ICMP socket 需要 `CAP_NET_RAW`；在 distroless 镜像中让非 root 用户持有该能力不稳定，因此运行阶段去掉 `USER nonroot`、以 root 运行，配合 `cap_add: [NET_RAW]`（不需要 `privileged`，不需要 `NET_ADMIN`），`/data` 卷归 root。`network_mode: host` 是硬性要求（bridge 模式下看不到 `enp7s0` 的真实邻居表和多播）。
+
+- 默认监听 `:18080`（`docker-compose.yml` 中通过 `LANTERN_ADDR` 修改）。
 - 数据持久化在命名卷 `lantern-data` 的 `/data/lantern.db`。
-- 默认监听 `:8080`（`docker-compose.yml` 中通过 `LANTERN_ADDR` 修改）。
+- 容器启动会自检能力并在 `/api/health` 的 `capabilities` 中暴露；缺能力时自动降级。
 - 想在容器里看演示数据：取消 compose 中 `LANTERN_SEED_DEMO` / `LANTERN_DEMO_EVENTS` 的注释后重启。
 
 ## 目录结构
 
 ```
 lantern/
-├── cmd/lantern/          # 入口：配置、store、HTTP 服务、优雅关闭
+├── cmd/lantern/          # 入口：配置、store、monitor、HTTP 服务、优雅关闭
 ├── internal/
 │   ├── api/              # HTTP API + SSE + 内嵌前端 SPA
 │   ├── config/           # 环境变量配置
-│   ├── monitor/          # 探活调度 / 公网 IP（占位）
+│   ├── monitor/          # 发现/探活调度、防抖状态机、告警基线、能力自检、状态汇总
 │   ├── notify/           # 站内通知中心（落库 + SSE 广播）
-│   ├── scanner/          # ARP / 主动探测 / mDNS / SSDP（占位）
-│   ├── store/            # SQLite 存储与迁移
-│   ├── upnp/             # UPnP IGD（占位）
+│   ├── scanner/          # 邻居表、ARP、ICMP/TCP 探测、mDNS、SSDP、OUI、类型推断、WOL
+│   ├── store/            # SQLite 存储与迁移（0001 + 0002）
+│   ├── upnp/             # UPnP IGD（占位，留给 UPnP worker）
 │   └── web/              # go:embed 前端产物（internal/web/dist）
 ├── web/                  # React 19 + Vite + Tailwind v4 + React Flow
-├── docs/                 # 产品 / 技术选型 / Roadmap
+├── docs/                 # 产品 / 技术选型 / Roadmap / Phase 0 实测 / Phase 1 笔记
 ├── Dockerfile
 ├── docker-compose.yml
 └── Makefile
 ```
 
-## API 一览（骨架）
+## API 一览
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/health` | 健康检查（DB ping、SSE 订阅者数、uptime） |
-| GET | `/api/devices` | 设备列表（空库返回空数组；前端在空/不可达时回退内置演示数据） |
-| POST | `/api/devices` | 新增/更新设备（供种子数据与后续发现流程使用） |
-| PATCH | `/api/devices/{id}` | 修改名称 / 备注 |
-| DELETE | `/api/devices/{id}` | 删除设备 |
-| POST | `/api/devices/{id}/wol` | Wake-on-LAN（占位：记一条通知） |
-| GET | `/api/devices/{id}/events` | 设备在线历史 |
-| GET/POST/DELETE | `/api/port-mappings[/{id}]` | 端口映射台账（占位：仅本地记录，未下发路由器） |
+| GET | `/api/health` | 健康检查：DB、SSE 订阅者、uptime、`capabilities`、`degraded`、`port`、`interface`、`scan` |
+| GET | `/api/system`（= `/api/status`） | 系统汇总：能力、接口、扫描状态、设备/在线数、网络状态（公网 IP 由 UPnP worker 填充） |
+| GET | `/api/devices` | 设备列表，附带 `online_since`、`disconnects`、`uptime_seconds`、`current_uptime_seconds`、`type_source` |
+| GET | `/api/devices/{id}` | 单个设备 |
+| POST | `/api/devices` | 新增/更新设备（供测试/种子数据） |
+| PATCH | `/api/devices/{id}` | 部分更新 `name` / `note` / `type`（只传的字段才改；改 `type` 标记人工固定） |
+| DELETE | `/api/devices/{id}` | 删除设备（级联事件与 IP 历史） |
+| GET | `/api/devices/{id}/events` | 设备历史分页：`limit`、`before`（事件 id 游标）、`offset`；返回 `total`、`next_before` |
+| GET | `/api/devices/{id}/ips` | 设备 IP 历史 |
+| GET | `/api/devices/export?format=csv\|json` | 导出全部设备（CSV 含统计列；JSON 含 `ip_history`） |
+| POST | `/api/devices/{id}/wol` | Wake-on-LAN：发送魔术包到 `255.255.255.255:9` 与子网广播:9，返回 `ok/mac/broadcast` |
+| POST | `/api/wol` | 对任意 MAC 发魔术包（`{"mac":"..."}`） |
+| POST | `/api/scan` | 触发异步手动扫描（返回 `accepted`、`scan_id`、`status`） |
+| GET | `/api/scan/status` | 扫描状态（运行中/阶段/上次结果/下次探活时间） |
+| GET/POST/DELETE | `/api/port-mappings[/{id}]` | 端口映射台账（占位：仅本地记录，UPnP worker 后续接入） |
 | GET | `/api/notifications` | 通知列表 + 未读数 |
 | POST | `/api/notifications/{id}/read`、`/api/notifications/read-all` | 标记已读 |
 | GET/PUT | `/api/settings[/{key}]` | 设置读写 |
-| GET | `/api/events` | SSE：`hello`、`heartbeat`（25s）、`notification`、`device`、`public_ip` |
+| GET | `/api/events` | SSE：`hello`、`heartbeat`（25s）、`notification`、`device`、`scan`、`public_ip` |
 
-## 尚未实现（Phase 1 及以后）
+> 详细字段语义、事件 payload 与给其他 worker 的接口约定见 [`docs/phase1-core-notes.md`](docs/phase1-core-notes.md)。
 
-- 真实的 ARP / mDNS / SSDP 发现、精准探活、在线历史写入；
-- 真实 Wake-on-LAN 魔术包发送；
-- UPnP IGD 枚举 / 新增 / 删除 / 保活与公网 IP 获取、DDNS；
-- 新设备接入告警、公网 IP 变化提醒等通知来源（目前只有占位操作产生的通知）；
-- 设置页的持久化与后端联动。
+## 尚未实现（后续阶段）
+
+- UPnP IGD 枚举 / 新增 / 删除 / 保活与公网 IP 获取、DDNS（UPnP worker）；
+- 前端：服务目录、健康曲线、IPv6 观测等 Phase 2 内容；
+- 浏览器端展示能力降级提示与在线统计的完整 UI（当前仅最小适配：类型定义、扫描触发、WOL 反馈）。

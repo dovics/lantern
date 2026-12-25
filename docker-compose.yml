@@ -13,19 +13,36 @@ services:
     # Host networking is required for real ARP table / mDNS / SSDP visibility
     # and for reaching the router's UPnP IGD on the LAN.
     network_mode: host
-    # Raw sockets for ARP / ICMP probing (no privileged mode needed).
+    # Raw sockets for ARP / ICMP probing (no privileged mode needed; the
+    # image runs as root inside the container and Phase 0 validated this exact
+    # capability set on x99: host + NET_RAW only).
     cap_add:
       - NET_RAW
     environment:
-      # Listen port: change to e.g. ":8081" if 8080 is taken (or 80/443 conflict).
-      LANTERN_ADDR: ":8080"
+      # Listen port: 80/443 (traefik) and 2080 (totoro-panel) are occupied on
+      # x99; 18080 was verified free in Phase 0.
+      LANTERN_ADDR: ":18080"
       LANTERN_DB: "/data/lantern.db"
       LANTERN_DATA_DIR: "/data"
+      # LAN interface / subnet: auto-detected from the default route (enp7s0
+      # on x99, subnet derived as /24). Uncomment to override:
+      # LANTERN_IFACE: "enp7s0"
+      # LANTERN_SUBNET: "192.168.1.0/24"
+      # Liveness probe round period (default 45s; product target 30-60s):
+      LANTERN_PROBE_INTERVAL: "45s"
+      # Per-host probe timeout (ICMP / TCP fallback):
+      LANTERN_PROBE_TIMEOUT: "1s"
+      # TCP fallback ports for hosts that drop ICMP:
+      LANTERN_PROBE_PORTS: "80,443,22,445,62078"
+      # Active mDNS/SSDP query window during startup / manual scans:
+      LANTERN_SCAN_WINDOW: "3s"
+      # Force degraded mode (neighbor table + multicast + TCP fallback only):
+      # LANTERN_DEGRADED: "1"
       # Optional demo helpers for local evaluation:
       # LANTERN_SEED_DEMO: "1"       # seed a demo topology when the DB is empty
       # LANTERN_DEMO_EVENTS: "1"     # push a demo notification every 30s over SSE
     volumes:
-      # SQLite database + settings.
+      # SQLite database + settings (owned by root).
       - lantern-data:/data
     restart: unless-stopped
 

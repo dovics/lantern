@@ -15,7 +15,7 @@ web-build: ## Build the frontend into web/dist and sync into internal/web/dist
 build: web-build ## Build the static Go binary with embedded frontend
 	CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -ldflags="-s -w" -o $(BINARY) ./cmd/lantern
 
-run: build ## Build and run locally on :8080 (DB at ./data/lantern.db)
+run: build ## Build and run locally on :18080 (DB at ./data/lantern.db)
 	LANTERN_SEED_DEMO=$${LANTERN_SEED_DEMO:-1} $(BINARY)
 
 dev: ## Run backend with `go run` (frontend served from web/dist embed)
@@ -24,8 +24,11 @@ dev: ## Run backend with `go run` (frontend served from web/dist embed)
 vet: ## Run go vet
 	GOTOOLCHAIN=local go vet ./...
 
-test: ## Run Go tests
+test: ## Run Go tests (unit; no privileges or real network needed)
 	GOTOOLCHAIN=local go test ./...
+
+test-integration: ## Run scanner integration tests (needs root/CAP_NET_RAW + host network)
+	GOTOOLCHAIN=local CGO_ENABLED=0 go test -tags integration -v ./internal/scanner/
 
 docker-build: ## Build the Docker image
 	docker build -t $(IMAGE) .

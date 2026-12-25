@@ -10,30 +10,40 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/dovics/lantern/internal/monitor"
 	"github.com/dovics/lantern/internal/notify"
 	"github.com/dovics/lantern/internal/store"
 )
 
 // Server holds the dependencies of the HTTP layer.
 type Server struct {
-	store  *store.Store
-	center *notify.Center
-	log    *slog.Logger
-	mux    *http.ServeMux
-	start  time.Time
+	store   *store.Store
+	center  *notify.Center
+	monitor *monitor.Service
+	log     *slog.Logger
+	mux     *http.ServeMux
+	start   time.Time
+	addr    string
+	version string
 }
 
 // Options configures a Server.
 type Options struct {
 	Store  *store.Store
 	Center *notify.Center
-	Logger *slog.Logger
+	// Monitor is the discovery/probe service; nil disables scan/wol/status
+	// endpoints (degraded to 503) and is used by some tests.
+	Monitor *monitor.Service
+	Logger  *slog.Logger
 	// StaticFS, when non-nil, serves embedded frontend assets (already rooted
 	// at the dist directory) with SPA fallback to index.html.
 	StaticFS staticFS
 	// DemoSeedNotification, when true, pushes a demo notification over SSE
 	// periodically so the UI event stream can be exercised without a scanner.
 	DemoEvents bool
+	// Addr and Version are reported by /api/health and /api/system.
+	Addr    string
+	Version string
 }
 
 // New builds the HTTP handler tree.
@@ -48,11 +58,14 @@ func New(opts Options) (*Server, error) {
 		opts.Logger = slog.Default()
 	}
 	s := &Server{
-		store:  opts.Store,
-		center: opts.Center,
-		log:    opts.Logger,
-		mux:    http.NewServeMux(),
-		start:  time.Now(),
+		store:   opts.Store,
+		center:  opts.Center,
+		monitor: opts.Monitor,
+		log:     opts.Logger,
+		mux:     http.NewServeMux(),
+		start:   time.Now(),
+		addr:    opts.Addr,
+		version: opts.Version,
 	}
 	s.routes(opts.StaticFS)
 	return s, nil
@@ -66,12 +79,22 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) routes(staticFS staticFS) {
 	// --- API ---
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/system", s.handleSystem)
+	s.mux.HandleFunc("GET /api/status", s.handleSystem)
+
 	s.mux.HandleFunc("GET /api/devices", s.handleListDevices)
+	s.mux.HandleFunc("GET /api/devices/export", s.handleExportDevices)
 	s.mux.HandleFunc("POST /api/devices", s.handleCreateDevice)
+	s.mux.HandleFunc("GET /api/devices/{id}", s.handleGetDevice)
 	s.mux.HandleFunc("PATCH /api/devices/{id}", s.handleUpdateDevice)
 	s.mux.HandleFunc("DELETE /api/devices/{id}", s.handleDeleteDevice)
 	s.mux.HandleFunc("POST /api/devices/{id}/wol", s.handleWakeOnLAN)
 	s.mux.HandleFunc("GET /api/devices/{id}/events", s.handleDeviceEvents)
+	s.mux.HandleFunc("GET /api/devices/{id}/ips", s.handleDeviceIPs)
+	s.mux.HandleFunc("POST /api/wol", s.handleWakeOnLANMAC)
+
+	s.mux.HandleFunc("POST /api/scan", s.handleScan)
+	s.mux.HandleFunc("GET /api/scan/status", s.handleScanStatus)
 
 	s.mux.HandleFunc("GET /api/port-mappings", s.handleListPortMappings)
 	s.mux.HandleFunc("POST /api/port-mappings", s.handleCreatePortMapping)
@@ -135,7 +158,46 @@ func (r *statusRecorder) Flush() {
 // Unwrap exposes the underlying ResponseWriter to http.ResponseController.
 func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
-// handleHealth reports process liveness and a few cheap stats.
+// healthResponse is the /api/health payload. Existing fields are kept for
+// compatibility; capabilities/port/interface/degraded are additive.
+type healthResponse struct {
+	Status       string               `json:"status"` // ok | degraded
+	Service      string               `json:"service"`
+	DB           string               `json:"db"` // ok | error
+	UptimeSec    int64                `json:"uptime_sec"`
+	Subscribers  int                  `json:"subscribers"`
+	Time         int64                `json:"time"`
+	Degraded     bool                 `json:"degraded"`
+	Capabilities monitor.Capabilities `json:"capabilities"`
+	Port         string               `json:"port,omitempty"`
+	Interface    *ifaceSummary        `json:"interface,omitempty"`
+	Scan         *monitor.ScanStatus  `json:"scan,omitempty"`
+	Version      string               `json:"version,omitempty"`
+}
+
+// ifaceSummary is the public interface description (no raw hardware bytes).
+type ifaceSummary struct {
+	Name      string `json:"name"`
+	IP        string `json:"ip"`
+	Subnet    string `json:"subnet"`
+	Broadcast string `json:"broadcast"`
+	Gateway   string `json:"gateway"`
+	MAC       string `json:"mac"`
+}
+
+func (s *Server) ifaceSummary() *ifaceSummary {
+	if s.monitor == nil {
+		return nil
+	}
+	i := s.monitor.Interface()
+	return &ifaceSummary{
+		Name: i.Name, IP: i.IP, Subnet: i.Subnet, Broadcast: i.Broadcast,
+		Gateway: i.Gateway, MAC: i.MAC,
+	}
+}
+
+// handleHealth reports process liveness, DB ping, capability self-check and
+// interface/scan summary.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
@@ -143,18 +205,98 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.DB().PingContext(ctx); err != nil {
 		dbOK = false
 	}
+	resp := healthResponse{
+		Status:      map[bool]string{true: "ok", false: "degraded"}[dbOK],
+		Service:     "lantern",
+		DB:          map[bool]string{true: "ok", false: "error"}[dbOK],
+		UptimeSec:   int64(time.Since(s.start).Seconds()),
+		Subscribers: s.center.SubscriberCount(),
+		Time:        time.Now().Unix(),
+		Port:        s.addr,
+		Version:     s.version,
+	}
+	if s.monitor != nil {
+		caps := s.monitor.Capabilities()
+		resp.Capabilities = caps
+		resp.Degraded = !dbOK || caps.Degraded
+		resp.Interface = s.ifaceSummary()
+		st := s.monitor.ScanStatus()
+		resp.Scan = &st
+	} else {
+		resp.Capabilities = monitor.Capabilities{
+			ARP:      monitor.Capability{Available: false, Reason: "monitor 未启动"},
+			ICMP:     monitor.Capability{Available: false, Reason: "monitor 未启动"},
+			Neighbor: monitor.Capability{Available: false, Reason: "monitor 未启动"},
+			MDNS:     monitor.Capability{Available: false, Reason: "monitor 未启动"},
+			SSDP:     monitor.Capability{Available: false, Reason: "monitor 未启动"},
+		}
+		resp.Degraded = true
+	}
 	status := http.StatusOK
 	if !dbOK {
 		status = http.StatusServiceUnavailable
 	}
-	writeJSON(w, status, map[string]any{
-		"status":      map[bool]string{true: "ok", false: "degraded"}[dbOK],
-		"service":     "lantern",
-		"db":          map[bool]string{true: "ok", false: "error"}[dbOK],
-		"uptime_sec":  int64(time.Since(s.start).Seconds()),
-		"subscribers": s.center.SubscriberCount(),
-		"time":        time.Now().Unix(),
-	})
+	writeJSON(w, status, resp)
+}
+
+// systemResponse is the /api/system payload: capabilities, interface, scan
+// state, notification subscriber count and network status (public IP is
+// filled by the UPnP worker's StatusProvider when registered).
+type systemResponse struct {
+	Service      string                 `json:"service"`
+	Version      string                 `json:"version,omitempty"`
+	UptimeSec    int64                  `json:"uptime_sec"`
+	Time         int64                  `json:"time"`
+	Addr         string                 `json:"addr,omitempty"`
+	Degraded     bool                   `json:"degraded"`
+	Capabilities monitor.Capabilities   `json:"capabilities"`
+	Interface    *ifaceSummary          `json:"interface,omitempty"`
+	Scan         *monitor.ScanStatus    `json:"scan,omitempty"`
+	Network      *monitor.NetworkStatus `json:"network,omitempty"`
+	DeviceCount  int                    `json:"device_count"`
+	OnlineCount  int                    `json:"online_count"`
+	Subscribers  int                    `json:"subscribers"`
+	PublicIP     string                 `json:"public_ip,omitempty"`
+}
+
+func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 300*time.Millisecond)
+	defer cancel()
+	_ = ctx
+	devices, err := s.store.ListDevices(r.Context())
+	if err != nil {
+		s.log.Error("system: list devices", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to list devices")
+		return
+	}
+	resp := systemResponse{
+		Service:     "lantern",
+		Version:     s.version,
+		UptimeSec:   int64(time.Since(s.start).Seconds()),
+		Time:        time.Now().Unix(),
+		Addr:        s.addr,
+		DeviceCount: len(devices),
+		Subscribers: s.center.SubscriberCount(),
+	}
+	for _, d := range devices {
+		if d.Online {
+			resp.OnlineCount++
+		}
+	}
+	if s.monitor != nil {
+		caps := s.monitor.Capabilities()
+		resp.Capabilities = caps
+		resp.Degraded = caps.Degraded
+		resp.Interface = s.ifaceSummary()
+		st := s.monitor.ScanStatus()
+		resp.Scan = &st
+		netStatus := s.monitor.Status()
+		resp.Network = &netStatus
+		resp.PublicIP = netStatus.PublicIP
+	} else {
+		resp.Degraded = true
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // handleSSE streams notification-center events to the browser.

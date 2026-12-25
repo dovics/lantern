@@ -14,9 +14,11 @@ import (
 // ErrNotFound is returned when a requested row does not exist.
 var ErrNotFound = errors.New("store: not found")
 
-const deviceColumns = `id, mac, ip, hostname, name, note, vendor, type, online, is_gateway, services, first_seen, last_seen`
+const deviceColumns = `id, mac, ip, hostname, name, note, vendor, type, online, is_gateway, services,
+	first_seen, last_seen, online_since, uptime_seconds, disconnects, type_source`
 
-// ListDevices returns all known devices, gateway first, then by IP.
+// ListDevices returns all known devices, gateway first, then by IP. The
+// dynamic uptime fields are computed relative to now.
 func (s *Store) ListDevices(ctx context.Context) ([]scanner.Device, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+deviceColumns+` FROM devices ORDER BY is_gateway DESC, ip ASC, id ASC`)
@@ -24,7 +26,30 @@ func (s *Store) ListDevices(ctx context.Context) ([]scanner.Device, error) {
 		return nil, fmt.Errorf("store: list devices: %w", err)
 	}
 	defer rows.Close()
-	return scanDevices(rows)
+	devices, err := scanDevices(rows)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().Unix()
+	for i := range devices {
+		fillDynamicStats(&devices[i], now)
+	}
+	return devices, nil
+}
+
+// GetDevice loads one device by id.
+func (s *Store) GetDevice(ctx context.Context, id int64) (scanner.Device, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+deviceColumns+` FROM devices WHERE id = ?`, id)
+	d, err := scanDevice(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return scanner.Device{}, ErrNotFound
+	}
+	if err != nil {
+		return scanner.Device{}, fmt.Errorf("store: get device: %w", err)
+	}
+	fillDynamicStats(&d, time.Now().Unix())
+	return d, nil
 }
 
 // GetDeviceByMAC loads one device by MAC address.
@@ -35,11 +60,33 @@ func (s *Store) GetDeviceByMAC(ctx context.Context, mac string) (scanner.Device,
 	if errors.Is(err, sql.ErrNoRows) {
 		return scanner.Device{}, ErrNotFound
 	}
-	return d, err
+	if err != nil {
+		return scanner.Device{}, fmt.Errorf("store: get device by mac: %w", err)
+	}
+	fillDynamicStats(&d, time.Now().Unix())
+	return d, nil
+}
+
+// fillDynamicStats derives the API's uptime fields from the stored session
+// and cumulative counters.
+func fillDynamicStats(d *scanner.Device, now int64) {
+	if d.Online && d.OnlineSince > 0 && now > d.OnlineSince {
+		d.CurrentUptimeSeconds = now - d.OnlineSince
+		d.UptimeSeconds += d.CurrentUptimeSeconds
+	} else {
+		d.CurrentUptimeSeconds = 0
+	}
+	if d.UptimeSeconds < 0 {
+		d.UptimeSeconds = 0
+	}
 }
 
 // UpsertDevice inserts a device keyed by MAC or updates the mutable fields.
-// user-assigned name/note are preserved on conflict.
+// User-assigned name/note are preserved on conflict. On insert, an online
+// device starts its online session now. On conflict the existing session
+// counters are preserved (the online flag is only flipped via the dedicated
+// transition methods used by the monitor) unless the caller passes online and
+// the device did not exist.
 func (s *Store) UpsertDevice(ctx context.Context, d scanner.Device) (scanner.Device, error) {
 	now := time.Now().Unix()
 	if d.Type == "" {
@@ -55,28 +102,287 @@ func (s *Store) UpsertDevice(ctx context.Context, d scanner.Device) (scanner.Dev
 	if err != nil {
 		return scanner.Device{}, fmt.Errorf("store: marshal services: %w", err)
 	}
+	onlineSince := int64(0)
+	if d.Online {
+		onlineSince = now
+	}
+	typeSource := d.TypeSource
+	if typeSource == "" {
+		typeSource = "auto"
+	}
 	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO devices (mac, ip, hostname, name, note, vendor, type, online, is_gateway, services, first_seen, last_seen, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO devices (mac, ip, hostname, name, note, vendor, type, online, is_gateway, services,
+			first_seen, last_seen, online_since, uptime_seconds, disconnects, type_source, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
 		ON CONFLICT(mac) DO UPDATE SET
 			ip         = CASE WHEN excluded.ip <> '' THEN excluded.ip ELSE devices.ip END,
 			hostname   = CASE WHEN excluded.hostname <> '' THEN excluded.hostname ELSE devices.hostname END,
 			vendor     = CASE WHEN excluded.vendor <> '' THEN excluded.vendor ELSE devices.vendor END,
-			type       = CASE WHEN excluded.type <> 'unknown' THEN excluded.type ELSE devices.type END,
+			type       = CASE WHEN excluded.type <> 'unknown' AND devices.type_source <> 'manual' THEN excluded.type ELSE devices.type END,
 			online     = excluded.online,
+			online_since = CASE
+				WHEN devices.online = excluded.online THEN devices.online_since
+				WHEN excluded.online = 1 THEN excluded.online_since
+				ELSE 0 END,
+			uptime_seconds = devices.uptime_seconds + CASE
+				WHEN devices.online = 1 AND excluded.online = 0
+				THEN MAX(0, CAST(strftime('%s','now') AS INTEGER) - devices.online_since)
+				ELSE 0 END,
+			disconnects = devices.disconnects + CASE
+				WHEN devices.online = 1 AND excluded.online = 0 THEN 1 ELSE 0 END,
 			is_gateway = excluded.is_gateway,
 			services   = excluded.services,
 			last_seen  = MAX(devices.last_seen, excluded.last_seen),
 			updated_at = excluded.updated_at
 	`, d.MAC, d.IP, d.Hostname, d.Name, d.Note, d.Vendor, d.Type, d.Online, d.IsGateway,
-		string(services), d.FirstSeen, d.LastSeen, now, now)
+		string(services), d.FirstSeen, d.LastSeen, onlineSince, typeSource, now, now)
 	if err != nil {
 		return scanner.Device{}, fmt.Errorf("store: upsert device: %w", err)
 	}
 	return s.GetDeviceByMAC(ctx, d.MAC)
 }
 
-// UpdateDeviceMeta updates a device's user-assigned name and note.
+// InsertDeviceIfMissing inserts a device keyed by MAC when it does not exist
+// yet and reports whether it was newly created. Optional identity fields are
+// applied from d; existing devices are left untouched.
+func (s *Store) InsertDeviceIfMissing(ctx context.Context, d scanner.Device) (dev scanner.Device, created bool, err error) {
+	if _, err := s.GetDeviceByMAC(ctx, d.MAC); err == nil {
+		existing, gerr := s.GetDeviceByMAC(ctx, d.MAC)
+		if gerr != nil {
+			return scanner.Device{}, false, gerr
+		}
+		return existing, false, nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return scanner.Device{}, false, err
+	}
+	now := time.Now().Unix()
+	if d.Type == "" {
+		d.Type = scanner.TypeUnknown
+	}
+	if d.FirstSeen == 0 {
+		d.FirstSeen = now
+	}
+	if d.LastSeen == 0 {
+		d.LastSeen = d.FirstSeen
+	}
+	services, err := json.Marshal(nonNil(d.Services))
+	if err != nil {
+		return scanner.Device{}, false, fmt.Errorf("store: marshal services: %w", err)
+	}
+	online := 0
+	onlineSince := int64(0)
+	if d.Online {
+		online = 1
+		onlineSince = now
+	}
+	typeSource := d.TypeSource
+	if typeSource == "" {
+		typeSource = "auto"
+	}
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO devices (mac, ip, hostname, name, note, vendor, type, online, is_gateway, services,
+			first_seen, last_seen, online_since, uptime_seconds, disconnects, type_source, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
+		ON CONFLICT(mac) DO NOTHING
+	`, d.MAC, d.IP, d.Hostname, d.Name, d.Note, d.Vendor, d.Type, online, d.IsGateway,
+		string(services), d.FirstSeen, d.LastSeen, onlineSince, typeSource, now, now)
+	if err != nil {
+		return scanner.Device{}, false, fmt.Errorf("store: insert device: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		existing, gerr := s.GetDeviceByMAC(ctx, d.MAC)
+		return existing, false, gerr
+	}
+	dev, err = s.GetDeviceByMAC(ctx, d.MAC)
+	return dev, err == nil, err
+}
+
+// DeviceIdentity is the set of discovery-derived fields updated by the
+// monitor when a device is observed. Empty zero values leave existing values
+// unchanged (Type is only applied when non-unknown and not manually pinned).
+type DeviceIdentity struct {
+	IP        string
+	Hostname  string
+	Vendor    string
+	Type      scanner.DeviceType
+	Services  []string
+	IsGateway *bool
+	// SeenAt, when non-zero, advances last_seen (never backwards).
+	SeenAt int64
+}
+
+// UpdateDeviceIdentity applies discovery-derived metadata to a device.
+func (s *Store) UpdateDeviceIdentity(ctx context.Context, id int64, in DeviceIdentity) error {
+	d, err := s.GetDevice(ctx, id)
+	if err != nil {
+		return err
+	}
+	ip := d.IP
+	if in.IP != "" {
+		ip = in.IP
+	}
+	hostname := d.Hostname
+	if in.Hostname != "" {
+		hostname = in.Hostname
+	}
+	vendor := d.Vendor
+	if in.Vendor != "" {
+		vendor = in.Vendor
+	}
+	devType := d.Type
+	if in.Type != "" && in.Type != scanner.TypeUnknown && d.TypeSource != "manual" {
+		devType = in.Type
+	}
+	services := scanner.MergeServices(d.Services, in.Services)
+	if services == nil {
+		services = []string{}
+	}
+	isGateway := d.IsGateway
+	if in.IsGateway != nil {
+		isGateway = *in.IsGateway
+	}
+	lastSeen := d.LastSeen
+	if in.SeenAt > lastSeen {
+		lastSeen = in.SeenAt
+	}
+	svcJSON, err := json.Marshal(services)
+	if err != nil {
+		return fmt.Errorf("store: marshal services: %w", err)
+	}
+	_, err = s.db.ExecContext(ctx, `
+		UPDATE devices SET ip = ?, hostname = ?, vendor = ?, type = ?, services = ?, is_gateway = ?,
+			last_seen = ?, updated_at = ? WHERE id = ?`,
+		ip, hostname, vendor, devType, string(svcJSON), isGateway, lastSeen, time.Now().Unix(), id)
+	if err != nil {
+		return fmt.Errorf("store: update device identity: %w", err)
+	}
+	return nil
+}
+
+// SetOnline marks a device online or offline and maintains the session
+// counters. It is idempotent: calling it with the current state is a no-op
+// that only advances last_seen when online is true. Returns whether the state
+// changed and the updated device.
+func (s *Store) SetOnline(ctx context.Context, id int64, online bool, at int64) (bool, scanner.Device, error) {
+	if at == 0 {
+		at = time.Now().Unix()
+	}
+	d, err := s.GetDevice(ctx, id)
+	if err != nil {
+		return false, scanner.Device{}, err
+	}
+	if d.Online == online {
+		if online && at > d.LastSeen {
+			if _, err := s.db.ExecContext(ctx,
+				`UPDATE devices SET last_seen = ?, updated_at = ? WHERE id = ?`, at, at, id); err != nil {
+				return false, scanner.Device{}, fmt.Errorf("store: touch last_seen: %w", err)
+			}
+		}
+		updated, gerr := s.GetDevice(ctx, id)
+		return false, updated, gerr
+	}
+	if online {
+		_, err = s.db.ExecContext(ctx, `
+			UPDATE devices SET online = 1, online_since = ?, last_seen = MAX(last_seen, ?), updated_at = ? WHERE id = ?`,
+			at, at, at, id)
+	} else {
+		// Close the current session: add (at - online_since) to cumulative
+		// uptime and count the disconnect. Guard against clock skew.
+		_, err = s.db.ExecContext(ctx, `
+			UPDATE devices SET
+				online = 0,
+				uptime_seconds = uptime_seconds + MAX(0, ? - CASE WHEN online_since > 0 THEN online_since ELSE ? END),
+				online_since = 0,
+				disconnects = disconnects + 1,
+				updated_at = ?
+			WHERE id = ?`, at, at, at, id)
+	}
+	if err != nil {
+		return false, scanner.Device{}, fmt.Errorf("store: set online: %w", err)
+	}
+	updated, gerr := s.GetDevice(ctx, id)
+	return true, updated, gerr
+}
+
+// RecordIP records an IP association in the history table and updates the
+// device's current IP. Returns changed=true when the device's current IP was
+// non-empty and different (an IP change for the same MAC).
+func (s *Store) RecordIP(ctx context.Context, deviceID int64, ip string, at int64) (changed bool, oldIP string, err error) {
+	if ip == "" {
+		return false, "", nil
+	}
+	if at == 0 {
+		at = time.Now().Unix()
+	}
+	d, err := s.GetDevice(ctx, deviceID)
+	if err != nil {
+		return false, "", err
+	}
+	oldIP = d.IP
+	changed = oldIP != "" && oldIP != ip
+	// Backfill the previous IP into history when it was never recorded (e.g.
+	// the device was created through UpsertDevice / the API / demo seed).
+	if changed {
+		// The old IP was last seen just before the change.
+		prevSeen := at - 1
+		if at <= 0 {
+			prevSeen = d.LastSeen
+		}
+		backfillFirst := d.FirstSeen
+		if backfillFirst > prevSeen {
+			backfillFirst = prevSeen
+		}
+		if _, err := s.db.ExecContext(ctx, `
+			INSERT INTO device_ips (device_id, ip, first_seen, last_seen) VALUES (?, ?, ?, ?)
+			ON CONFLICT(device_id, ip) DO UPDATE SET last_seen = MAX(last_seen, excluded.last_seen)
+		`, deviceID, oldIP, backfillFirst, prevSeen); err != nil {
+			return false, oldIP, fmt.Errorf("store: backfill ip history: %w", err)
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO device_ips (device_id, ip, first_seen, last_seen) VALUES (?, ?, ?, ?)
+		ON CONFLICT(device_id, ip) DO UPDATE SET last_seen = MAX(last_seen, excluded.last_seen)
+	`, deviceID, ip, at, at); err != nil {
+		return false, oldIP, fmt.Errorf("store: record ip history: %w", err)
+	}
+	if oldIP != ip {
+		if _, err := s.db.ExecContext(ctx,
+			`UPDATE devices SET ip = ?, updated_at = ? WHERE id = ?`, ip, at, deviceID); err != nil {
+			return false, oldIP, fmt.Errorf("store: update device ip: %w", err)
+		}
+	}
+	return changed, oldIP, nil
+}
+
+// IPHistoryEntry is one row of a device's IP history.
+type IPHistoryEntry struct {
+	IP        string `json:"ip"`
+	FirstSeen int64  `json:"first_seen"`
+	LastSeen  int64  `json:"last_seen"`
+}
+
+// ListDeviceIPs returns the IP history for a device, most recent first.
+func (s *Store) ListDeviceIPs(ctx context.Context, deviceID int64) ([]IPHistoryEntry, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT ip, first_seen, last_seen FROM device_ips WHERE device_id = ? ORDER BY last_seen DESC, ip ASC`, deviceID)
+	if err != nil {
+		return nil, fmt.Errorf("store: list device ips: %w", err)
+	}
+	defer rows.Close()
+	out := []IPHistoryEntry{}
+	for rows.Next() {
+		var e IPHistoryEntry
+		if err := rows.Scan(&e.IP, &e.FirstSeen, &e.LastSeen); err != nil {
+			return nil, fmt.Errorf("store: scan device ip: %w", err)
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// UpdateDeviceMeta updates a device's user-assigned name and note (both
+// overwritten; kept for compatibility).
 func (s *Store) UpdateDeviceMeta(ctx context.Context, id int64, name, note string) error {
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE devices SET name = ?, note = ?, updated_at = ? WHERE id = ?`,
@@ -85,6 +391,44 @@ func (s *Store) UpdateDeviceMeta(ctx context.Context, id int64, name, note strin
 		return fmt.Errorf("store: update device meta: %w", err)
 	}
 	return requireAffected(res, "device")
+}
+
+// DeviceMetaPatch carries optional metadata updates. Nil fields are left
+// unchanged.
+type DeviceMetaPatch struct {
+	Name *string
+	Note *string
+	Type *scanner.DeviceType
+}
+
+// PatchDeviceMeta applies a partial metadata update. Updating Type marks the
+// type as manually pinned so auto-inference will not override it.
+func (s *Store) PatchDeviceMeta(ctx context.Context, id int64, p DeviceMetaPatch) error {
+	d, err := s.GetDevice(ctx, id)
+	if err != nil {
+		return err
+	}
+	name, note, devType, typeSource := d.Name, d.Note, d.Type, d.TypeSource
+	if p.Name != nil {
+		name = *p.Name
+	}
+	if p.Note != nil {
+		note = *p.Note
+	}
+	if p.Type != nil {
+		if !scanner.ValidDeviceType(*p.Type) {
+			return fmt.Errorf("store: invalid device type %q", *p.Type)
+		}
+		devType = *p.Type
+		typeSource = "manual"
+	}
+	_, err = s.db.ExecContext(ctx,
+		`UPDATE devices SET name = ?, note = ?, type = ?, type_source = ?, updated_at = ? WHERE id = ?`,
+		name, note, devType, typeSource, time.Now().Unix(), id)
+	if err != nil {
+		return fmt.Errorf("store: patch device meta: %w", err)
+	}
+	return nil
 }
 
 // DeleteDevice removes a device and cascades its events.
@@ -135,9 +479,14 @@ func scanDevice(r rowScanner) (scanner.Device, error) {
 		online, gateway     int
 		services            string
 		firstSeen, lastSeen int64
+		onlineSince         int64
+		uptime              int64
+		disconnects         int
+		typeSource          string
 	)
 	err := r.Scan(&d.ID, &d.MAC, &d.IP, &d.Hostname, &d.Name, &d.Note, &d.Vendor, &d.Type,
-		&online, &gateway, &services, &firstSeen, &lastSeen)
+		&online, &gateway, &services, &firstSeen, &lastSeen,
+		&onlineSince, &uptime, &disconnects, &typeSource)
 	if err != nil {
 		return scanner.Device{}, err
 	}
@@ -145,6 +494,10 @@ func scanDevice(r rowScanner) (scanner.Device, error) {
 	d.IsGateway = gateway != 0
 	d.FirstSeen = firstSeen
 	d.LastSeen = lastSeen
+	d.OnlineSince = onlineSince
+	d.UptimeSeconds = uptime
+	d.Disconnects = disconnects
+	d.TypeSource = typeSource
 	if services != "" {
 		_ = json.Unmarshal([]byte(services), &d.Services)
 	}

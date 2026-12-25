@@ -33,23 +33,30 @@ RUN rm -rf internal/web/dist && mkdir -p internal/web/dist
 COPY --from=web-build /src/web/dist/ ./internal/web/dist/
 
 RUN go build -trimpath -ldflags="-s -w" -o /out/lantern ./cmd/lantern \
-    && mkdir -p /out/data \
-    && chown 65532:65532 /out/data
+    && mkdir -p /out/data
 
 # ---------- Stage 3: minimal runtime image ----------
-FROM gcr.io/distroless/static-debian12:nonroot
+# Runs as root on purpose: raw AF_PACKET (ARP) and raw ICMP sockets need
+# CAP_NET_RAW, and Phase 0 validated root + cap_add: [NET_RAW] inside this
+# container (no privileged mode, no NET_ADMIN needed). The /data volume is
+# owned by root accordingly.
+FROM gcr.io/distroless/static-debian12:latest
 WORKDIR /app
 
 COPY --from=go-build /out/lantern /app/lantern
-COPY --from=go-build --chown=65532:65532 /out/data /data
+COPY --from=go-build /out/data /data
 
-ENV LANTERN_ADDR=":8080" \
+# Default port 18080: 80/443 (traefik) and 2080 (totoro-panel) are occupied on
+# x99; 18080 was verified free in Phase 0. Override with LANTERN_ADDR.
+ENV LANTERN_ADDR=":18080" \
     LANTERN_DB="/data/lantern.db" \
-    LANTERN_DATA_DIR="/data"
+    LANTERN_DATA_DIR="/data" \
+    LANTERN_PROBE_INTERVAL="45s" \
+    LANTERN_PROBE_TIMEOUT="1s" \
+    LANTERN_SCAN_WINDOW="3s" \
+    LANTERN_PROBE_PORTS="80,443,22,445,62078"
 
-# Default port 8080 (configurable via LANTERN_ADDR to avoid 80/443 conflicts).
-EXPOSE 8080
+EXPOSE 18080
 VOLUME ["/data"]
 
-USER nonroot:nonroot
 ENTRYPOINT ["/app/lantern"]

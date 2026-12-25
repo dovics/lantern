@@ -93,13 +93,20 @@ export async function updateDevice(
   id: number,
   patch: { name?: string; note?: string },
 ): Promise<Device> {
+  // Send only the fields that are present so a name-only edit never clears
+  // the note (the backend PATCH is a partial update).
+  const body: Record<string, string> = {}
+  if (patch.name !== undefined) body.name = patch.name
+  if (patch.note !== undefined) body.note = patch.note
   return request<Device>(`/api/devices/${id}`, {
     method: 'PATCH',
-    body: JSON.stringify({ name: patch.name ?? '', note: patch.note ?? '' }),
+    body: JSON.stringify(body),
   })
 }
 
-export async function wakeOnLan(id: number): Promise<{ ok: boolean; placeholder?: boolean; mac?: string }> {
+export async function wakeOnLan(
+  id: number,
+): Promise<{ ok: boolean; mac?: string; broadcast?: string[]; error?: string }> {
   return request(`/api/devices/${id}/wol`, { method: 'POST' })
 }
 
@@ -111,18 +118,17 @@ export async function fetchDeviceEvents(id: number, limit = 50): Promise<DeviceE
 }
 
 export interface RefreshScanResult {
-  placeholder: boolean
+  accepted: boolean
   message: string
 }
 
-/** Placeholder for the manual "refresh scan" action (Phase 1 wires the scanner). */
+/** Trigger an asynchronous discovery scan (ARP sweep + mDNS/SSDP query). */
 export async function refreshScan(): Promise<RefreshScanResult> {
-  // Best-effort health ping so the UI reflects whether the backend is reachable.
   try {
-    await fetchHealth()
-    return { placeholder: true, message: '扫描已排队（占位：Phase 1 接入主动探测与被动监听）' }
+    const res = await request<{ accepted: boolean; scan_id: number }>('/api/scan', { method: 'POST' })
+    return { accepted: res.accepted, message: `扫描已开始（#${res.scan_id}），结果稍后刷新` }
   } catch {
-    return { placeholder: true, message: '演示模式：后端不可达，当前显示内置演示拓扑' }
+    return { accepted: false, message: '无法触发扫描：后端不可达或当前处于演示模式' }
   }
 }
 

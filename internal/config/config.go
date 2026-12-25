@@ -3,27 +3,67 @@
 package config
 
 import (
+	"fmt"
 	"os"
+	"strconv"
 	"strings"
+	"time"
+)
+
+// Default values shared with the Dockerfile / docker-compose.yml.
+const (
+	DefaultAddr          = ":18080"
+	DefaultProbeInterval = 45 * time.Second
+	DefaultProbeTimeout  = time.Second
+	DefaultScanWindow    = 3 * time.Second
+	DefaultProbePorts    = "80,443,22,445,62078"
 )
 
 // Config is the resolved runtime configuration.
 type Config struct {
-	// Addr is the HTTP listen address (LANTERN_ADDR). Default ":8080".
+	// Addr is the HTTP listen address (LANTERN_ADDR). Default ":18080"
+	// (80/443 are used by traefik and 2080 by totoro-panel on x99).
 	Addr string
 	// DBPath is the SQLite database file path (LANTERN_DB).
 	// Default "./data/lantern.db"; containers set LANTERN_DB=/data/lantern.db.
 	DBPath string
 	// DataDir is where LANtern keeps non-DB state such as config (LANTERN_DATA_DIR).
 	DataDir string
+
+	// Iface overrides the auto-detected LAN interface (LANTERN_IFACE).
+	Iface string
+	// Subnet overrides the LAN subnet derived from the interface (LANTERN_SUBNET).
+	Subnet string
+	// ProbeInterval is the liveness probe round period (LANTERN_PROBE_INTERVAL,
+	// Go duration like "45s" or a plain number of seconds). Default 45s.
+	ProbeInterval time.Duration
+	// ProbeTimeout is the per-host probe timeout (LANTERN_PROBE_TIMEOUT).
+	// Default 1s.
+	ProbeTimeout time.Duration
+	// TCPProbePorts are the fallback TCP ports tried for hosts that do not
+	// answer ICMP (LANTERN_PROBE_PORTS, comma separated). Default
+	// 80,443,22,445,62078.
+	TCPProbePorts []int
+	// ScanWindow is how long active mDNS/SSDP queries listen for replies
+	// (LANTERN_SCAN_WINDOW). Default 3s.
+	ScanWindow time.Duration
+	// Warnings collects non-fatal configuration problems noticed at load time.
+	Warnings []string
 }
 
-// Load reads configuration from the process environment.
+// Load reads configuration from the process environment. Invalid values fall
+// back to defaults and are reported in Config.Warnings rather than aborting
+// startup.
 func Load() Config {
 	db := envOr("LANTERN_DB", "./data/lantern.db")
 	cfg := Config{
-		Addr:   envOr("LANTERN_ADDR", ":8080"),
-		DBPath: db,
+		Addr:          envOr("LANTERN_ADDR", DefaultAddr),
+		DBPath:        db,
+		Iface:         strings.TrimSpace(os.Getenv("LANTERN_IFACE")),
+		Subnet:        strings.TrimSpace(os.Getenv("LANTERN_SUBNET")),
+		ProbeInterval: DefaultProbeInterval,
+		ProbeTimeout:  DefaultProbeTimeout,
+		ScanWindow:    DefaultScanWindow,
 	}
 	// Default the data dir to the DB file's directory so that mounting /data
 	// catches everything LANtern persists.
@@ -34,7 +74,100 @@ func Load() Config {
 	} else {
 		cfg.DataDir = "."
 	}
+
+	if raw := strings.TrimSpace(os.Getenv("LANTERN_PROBE_INTERVAL")); raw != "" {
+		if d, err := ParseDuration(raw); err == nil && d > 0 {
+			cfg.ProbeInterval = d
+		} else {
+			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_PROBE_INTERVAL %q; using %s", raw, DefaultProbeInterval))
+		}
+	}
+	// Keep the probe interval in a sane range: 30-60s is the product target,
+	// allow 5s..10m for testing/tuning.
+	if cfg.ProbeInterval < 5*time.Second {
+		cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("LANTERN_PROBE_INTERVAL %s too small; clamping to 5s", cfg.ProbeInterval))
+		cfg.ProbeInterval = 5 * time.Second
+	}
+	if cfg.ProbeInterval > 10*time.Minute {
+		cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("LANTERN_PROBE_INTERVAL %s too large; clamping to 10m", cfg.ProbeInterval))
+		cfg.ProbeInterval = 10 * time.Minute
+	}
+	if raw := strings.TrimSpace(os.Getenv("LANTERN_PROBE_TIMEOUT")); raw != "" {
+		if d, err := ParseDuration(raw); err == nil && d > 0 {
+			cfg.ProbeTimeout = d
+		} else {
+			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_PROBE_TIMEOUT %q; using %s", raw, DefaultProbeTimeout))
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("LANTERN_SCAN_WINDOW")); raw != "" {
+		if d, err := ParseDuration(raw); err == nil && d > 0 {
+			cfg.ScanWindow = d
+		} else {
+			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_SCAN_WINDOW %q; using %s", raw, DefaultScanWindow))
+		}
+	}
+	if cfg.ScanWindow < 500*time.Millisecond {
+		cfg.ScanWindow = 500 * time.Millisecond
+	}
+	if cfg.ScanWindow > 30*time.Second {
+		cfg.ScanWindow = 30 * time.Second
+	}
+
+	portsRaw := envOr("LANTERN_PROBE_PORTS", DefaultProbePorts)
+	ports, err := ParsePortList(portsRaw)
+	if err != nil {
+		cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_PROBE_PORTS %q: %v; using %s", portsRaw, err, DefaultProbePorts))
+		ports, _ = ParsePortList(DefaultProbePorts)
+	}
+	cfg.TCPProbePorts = ports
 	return cfg
+}
+
+// ParseDuration accepts a Go duration ("45s", "1m") or a plain integer number
+// of seconds ("45").
+func ParseDuration(raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, fmt.Errorf("empty duration")
+	}
+	if n, err := strconv.Atoi(raw); err == nil {
+		if n <= 0 {
+			return 0, fmt.Errorf("duration must be positive")
+		}
+		return time.Duration(n) * time.Second, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, err
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("duration must be positive")
+	}
+	return d, nil
+}
+
+// ParsePortList parses a comma-separated list of TCP ports.
+func ParsePortList(raw string) ([]int, error) {
+	var out []int
+	seen := map[int]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		n, err := strconv.Atoi(part)
+		if err != nil || n <= 0 || n > 65535 {
+			return nil, fmt.Errorf("invalid port %q", part)
+		}
+		if !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no ports")
+	}
+	return out, nil
 }
 
 func envOr(key, fallback string) string {

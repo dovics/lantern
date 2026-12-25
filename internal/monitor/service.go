@@ -1,0 +1,1083 @@
+// Package monitor owns the liveness probe scheduler, discovery pipeline,
+// online history, new-device alerting and network status summary.
+//
+// It is deliberately decoupled from UPnP: public IP information is exposed
+// through a StatusProvider hook (see SetStatusProvider) so the UPnP worker can
+// plug in without touching the discovery/probe code here.
+package monitor
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/dovics/lantern/internal/notify"
+	"github.com/dovics/lantern/internal/scanner"
+	"github.com/dovics/lantern/internal/store"
+)
+
+// ErrDegraded is returned when an operation requiring raw sockets (ARP scan,
+// ICMP) is attempted while LANtern runs in degraded mode.
+var ErrDegraded = errors.New("monitor: running in degraded mode (missing raw socket capability)")
+
+// Options configures the monitor.
+type Options struct {
+	Store         *store.Store
+	Center        *notify.Center
+	Logger        *slog.Logger
+	Iface         scanner.InterfaceInfo
+	ProbeInterval time.Duration
+	ProbeTimeout  time.Duration
+	TCPProbePorts []int
+	ScanWindow    time.Duration
+	// DisableActive disables ARP/ICMP use entirely (tests / forced degraded
+	// mode via LANTERN_DEGRADED=1).
+	DisableActive bool
+	// SkipFirstScan makes the monitor skip the automatic startup scan (tests).
+	SkipFirstScan bool
+	// BaselineHold keeps the new-device alert baseline active for this long
+	// after the startup scan finishes, so late replies to the first discovery
+	// round after a restart do not raise false "new device" alerts. Default 15s.
+	BaselineHold time.Duration
+}
+
+// ScanState describes the current/last discovery scan.
+type ScanState struct {
+	Running        bool       `json:"running"`
+	ScanID         int64      `json:"scan_id"`
+	Phase          string     `json:"phase,omitempty"` // arp|mdns|ssdp|done
+	Trigger        string     `json:"trigger"`         // startup|manual
+	StartedAt      *time.Time `json:"started_at,omitempty"`
+	FinishedAt     *time.Time `json:"finished_at,omitempty"`
+	LastScanAt     *time.Time `json:"last_scan_at,omitempty"`
+	LastDurationMS int64      `json:"last_duration_ms,omitempty"`
+	LastFound      int        `json:"last_found"`
+	LastNew        int        `json:"last_new"`
+	LastError      string     `json:"last_error,omitempty"`
+}
+
+// ScanStatus is the response of GET /api/scan/status.
+type ScanStatus struct {
+	Running          bool       `json:"running"`
+	ScanID           int64      `json:"scan_id,omitempty"`
+	Phase            string     `json:"phase,omitempty"`
+	Trigger          string     `json:"trigger,omitempty"`
+	StartedAt        *time.Time `json:"started_at,omitempty"`
+	FinishedAt       *time.Time `json:"finished_at,omitempty"`
+	LastScanAt       *time.Time `json:"last_scan_at,omitempty"`
+	LastDurationMS   int64      `json:"last_duration_ms,omitempty"`
+	LastFound        int        `json:"last_found"`
+	LastNew          int        `json:"last_new"`
+	LastError        string     `json:"last_error,omitempty"`
+	NextProbeAt      *time.Time `json:"next_probe_at,omitempty"`
+	ProbeIntervalSec int64      `json:"probe_interval_sec"`
+}
+
+// NetworkStatus is the public-facing summary shown in the top bar. PublicIP
+// fields are filled by the optional StatusProvider (UPnP worker).
+type NetworkStatus struct {
+	PublicIP      string    `json:"public_ip"`
+	PublicIPSince int64     `json:"public_ip_since,omitempty"`
+	Online        bool      `json:"online"`
+	CheckedAt     time.Time `json:"checked_at"`
+}
+
+// StatusProvider supplies public-IP info from another subsystem (UPnP). The
+// UPnP worker can implement this and register it with SetStatusProvider.
+type StatusProvider interface {
+	PublicIP(ctx context.Context) (ip string, since int64, ok bool)
+}
+
+// Monitor schedules discovery and probes and emits online/offline transitions.
+type Monitor interface {
+	Start(ctx context.Context) error
+	Status() NetworkStatus
+}
+
+// Service is the concrete monitor implementation.
+type Service struct {
+	opts Options
+	log  *slog.Logger
+
+	neighbor *scanner.NeighborTable
+	arp      *scanner.ARPScanner
+	icmp     *scanner.ICMPProber
+	tcp      *scanner.TCPProber
+	multi    *scanner.MultiProber
+	mdns     *scanner.MDNS
+	ssdp     *scanner.SSDP
+	wol      *scanner.WOLSender
+
+	capsMu sync.RWMutex
+	caps   Capabilities
+
+	tracker *Tracker
+	policy  *AlertPolicy
+
+	scanMu  sync.Mutex
+	scan    ScanState
+	scanSeq int64
+	scanCh  chan struct{} // buffered(1): pending manual scan request
+
+	// probeLoop bookkeeping
+	nextProbeMu sync.Mutex
+	nextProbeAt time.Time
+	lastRound   time.Time
+	rounds      uint64
+
+	statusMu   sync.RWMutex
+	statusProv StatusProvider
+
+	// discoveredAtomic is a short-lived set of IPs seen in the current scan
+	// so passive multicast and neighbor observations new during the baseline
+	// window are recorded consistently.
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	ingestMu  sync.Mutex
+	pendingMu sync.Mutex
+	pending   map[string]pendingHint
+}
+
+// New constructs the monitor and runs the capability self-check. It does not
+// start goroutines; call Start for that.
+func New(opts Options) (*Service, error) {
+	if opts.Store == nil {
+		return nil, errors.New("monitor: store is required")
+	}
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
+	if opts.ProbeInterval <= 0 {
+		opts.ProbeInterval = 45 * time.Second
+	}
+	if opts.ProbeTimeout <= 0 {
+		opts.ProbeTimeout = time.Second
+	}
+	if opts.ScanWindow <= 0 {
+		opts.ScanWindow = 3 * time.Second
+	}
+	if len(opts.TCPProbePorts) == 0 {
+		opts.TCPProbePorts = scanner.DefaultTCPProbePorts
+	}
+	if opts.BaselineHold <= 0 {
+		opts.BaselineHold = 15 * time.Second
+	}
+	s := &Service{
+		opts:     opts,
+		log:      opts.Logger,
+		neighbor: scanner.NewNeighborTable(),
+		arp:      scanner.NewARPScanner(opts.Iface),
+		icmp:     scanner.NewICMPProber(),
+		tcp:      scanner.NewTCPProber(opts.TCPProbePorts),
+		mdns:     scanner.NewMDNS(opts.Iface),
+		ssdp:     scanner.NewSSDP(opts.Iface),
+		wol:      scanner.NewWOLSender(opts.Iface),
+		tracker:  NewTracker(TrackerConfig{OfflineThreshold: 2, Grace: 3 * opts.ProbeInterval}),
+		policy:   NewAlertPolicy(),
+		scanCh:   make(chan struct{}, 1),
+	}
+	s.icmp.Timeout = opts.ProbeTimeout
+	s.tcp.Timeout = opts.ProbeTimeout
+	s.multi = &scanner.MultiProber{ICMP: s.icmp, TCP: s.tcp}
+	if opts.DisableActive {
+		s.multi = &scanner.MultiProber{TCP: s.tcp}
+	}
+	logf := func(format string, args ...any) { s.log.Debug("mdns: "+format, args...) }
+	s.mdns.Logf = logf
+	s.ssdp.Logf = logf
+	return s, nil
+}
+
+// checkCapabilities probes every primitive once at startup. Failures do not
+// abort startup: LANtern enters degraded mode and reports the reasons.
+func (s *Service) checkCapabilities() Capabilities {
+	caps := Capabilities{}
+	if s.opts.DisableActive {
+		caps.ARP = Capability{Available: false, Reason: "主动探测已通过配置禁用"}
+		caps.ICMP = Capability{Available: false, Reason: "主动探测已通过配置禁用"}
+	} else {
+		if err := s.arp.CheckCapability(); err != nil {
+			caps.ARP = Capability{Available: false, Reason: err.Error()}
+		} else {
+			caps.ARP = Capability{Available: true}
+		}
+		if err := s.icmp.CheckCapability(); err != nil {
+			caps.ICMP = Capability{Available: false, Reason: err.Error()}
+		} else {
+			caps.ICMP = Capability{Available: true}
+		}
+	}
+	if _, err := s.neighbor.Read(s.opts.Iface.Name); err != nil {
+		caps.Neighbor = Capability{Available: false, Reason: err.Error()}
+	} else {
+		caps.Neighbor = Capability{Available: true}
+	}
+	if err := s.mdns.Start(); err != nil {
+		caps.MDNS = Capability{Available: false, Reason: err.Error()}
+	} else {
+		caps.MDNS = Capability{Available: true}
+	}
+	if err := s.ssdp.Start(); err != nil {
+		caps.SSDP = Capability{Available: false, Reason: err.Error()}
+	} else {
+		caps.SSDP = Capability{Available: true}
+	}
+	caps.TCPProbe = Capability{Available: true}
+	// UPnP capability is owned by the UPnP worker; default to "not yet checked".
+	caps.UPnP = Capability{Available: false, Reason: "upnp 尚未初始化"}
+	caps.RawSocket = caps.ARP.Available || caps.ICMP.Available
+	reasons := []string{}
+	for _, c := range []struct {
+		name string
+		cap  Capability
+	}{
+		{"arp", caps.ARP}, {"icmp", caps.ICMP}, {"neighbor", caps.Neighbor},
+		{"mdns", caps.MDNS}, {"ssdp", caps.SSDP},
+	} {
+		if !c.cap.Available {
+			reasons = append(reasons, c.name+": "+c.cap.Reason)
+		}
+	}
+	if !caps.RawSocket {
+		caps.Degraded = true
+	}
+	// Degraded specifically means active probing is unavailable; missing
+	// neighbor/mdns/ssdp is reported but does not block discovery.
+	caps.Reasons = reasons
+	s.capsMu.Lock()
+	s.caps = caps
+	s.capsMu.Unlock()
+	return caps
+}
+
+// Capabilities returns the self-check result.
+func (s *Service) Capabilities() Capabilities {
+	s.capsMu.RLock()
+	defer s.capsMu.RUnlock()
+	return s.caps
+}
+
+// SetCapabilities lets the UPnP worker update its capability flag.
+func (s *Service) SetCapabilities(upnp Capability) {
+	s.capsMu.Lock()
+	s.caps.UPnP = upnp
+	reasons := []string{}
+	for _, c := range []struct {
+		name string
+		cap  Capability
+	}{
+		{"arp", s.caps.ARP}, {"icmp", s.caps.ICMP}, {"neighbor", s.caps.Neighbor},
+		{"mdns", s.caps.MDNS}, {"ssdp", s.caps.SSDP}, {"upnp", s.caps.UPnP},
+	} {
+		if !c.cap.Available {
+			reasons = append(reasons, c.name+": "+c.cap.Reason)
+		}
+	}
+	s.caps.Reasons = reasons
+	s.capsMu.Unlock()
+}
+
+// SetStatusProvider registers the public-IP provider (UPnP worker).
+func (s *Service) SetStatusProvider(p StatusProvider) {
+	s.statusMu.Lock()
+	s.statusProv = p
+	s.statusMu.Unlock()
+}
+
+// Status returns the network status summary including the public IP when a
+// provider is registered.
+func (s *Service) Status() NetworkStatus {
+	st := NetworkStatus{Online: true, CheckedAt: time.Now()}
+	s.statusMu.RLock()
+	p := s.statusProv
+	s.statusMu.RUnlock()
+	if p != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		if ip, since, ok := p.PublicIP(ctx); ok {
+			st.PublicIP = ip
+			st.PublicIPSince = since
+		}
+		cancel()
+	}
+	return st
+}
+
+// Interface returns the LAN interface info.
+func (s *Service) Interface() scanner.InterfaceInfo { return s.opts.Iface }
+
+// WOLSender returns the Wake-on-LAN sender (for the API).
+func (s *Service) WOLSender() *scanner.WOLSender { return s.wol }
+
+// Degraded reports whether active probing is unavailable.
+func (s *Service) Degraded() bool { return s.Capabilities().Degraded }
+
+// ForgetDevice clears the in-process new-device alert memory for a MAC (call
+// when a device is deleted so a later rejoin can alert again).
+func (s *Service) ForgetDevice(mac string) {
+	if m := normalizeMAC(mac); m != "" {
+		s.policy.Forget(m)
+	}
+}
+
+// --- lifecycle ---
+
+// Start runs the capability self-check, binds multicast sockets, launches the
+// passive listeners and the probe loop, and kicks off the startup scan (which
+// acts as the new-device alert baseline). It blocks until the initial setup is
+// done, then returns; all background work stops when ctx is canceled or Stop
+// is called.
+func (s *Service) Start(ctx context.Context) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	s.cancel = cancel
+	caps := s.checkCapabilities()
+	if caps.Degraded {
+		s.log.Warn("degraded mode: active ARP/ICMP probing unavailable",
+			"reasons", caps.Reasons)
+	} else {
+		s.log.Info("capabilities ok", "arp", caps.ARP.Available, "icmp", caps.ICMP.Available,
+			"neighbor", caps.Neighbor.Available, "mdns", caps.MDNS.Available, "ssdp", caps.SSDP.Available)
+	}
+
+	// Passive listeners.
+	if caps.MDNS.Available {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.mdns.Listen(runCtx, func(sit scanner.MDNSSighting) {
+				s.onMulticastSighting(runCtx, sit.IP, sit.Hostname, sit.Vendor, sit.Services, sit.Source)
+			})
+		}()
+	}
+	if caps.SSDP.Available {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.ssdp.Listen(runCtx, func(sit scanner.SSDPSighting) {
+				s.onMulticastSighting(runCtx, sit.IP, sit.Hostname, sit.Vendor, sit.Services, sit.Source)
+			})
+		}()
+	}
+
+	// Probe loop.
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.probeLoop(runCtx)
+	}()
+
+	// Startup scan: enters the alert baseline first so nothing found during
+	// it raises a new_device notification.
+	if !s.opts.SkipFirstScan {
+		s.policy.BeginBaseline()
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.runStartupScan(runCtx)
+		}()
+	} else {
+		s.policy.EndBaseline()
+	}
+	return nil
+}
+
+// Stop cancels background work and waits for it to finish, then closes the
+// multicast sockets.
+func (s *Service) Stop() {
+	if s.cancel != nil {
+		s.cancel()
+	}
+	// Closing sockets unblocks reads/joins.
+	_ = s.mdns.Close()
+	_ = s.ssdp.Close()
+	done := make(chan struct{})
+	go func() { s.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		s.log.Warn("monitor: stop timed out waiting for goroutines")
+	}
+}
+
+func (s *Service) runStartupScan(ctx context.Context) {
+	res, err := s.runScan(ctx, "startup")
+	// Hold the baseline briefly after the scan so late replies to the first
+	// discovery round (slow Wi-Fi devices answering ARP/mDNS/SSDP slightly
+	// after the scan window) are also treated as known. An explicit manual
+	// scan ends the baseline immediately.
+	select {
+	case <-ctx.Done():
+	case <-time.After(s.opts.BaselineHold):
+	}
+	s.policy.EndBaseline()
+	if err != nil {
+		if ctx.Err() == nil {
+			s.log.Warn("startup scan failed", "err", err)
+		}
+		return
+	}
+	// Also run a short passive-neighbor ingest after the scan baseline ends;
+	// devices already present in the DB never alert, so a restart cannot
+	// raise a notification storm.
+	s.log.Info("startup scan complete", "found", res.Found, "new", res.New, "known", res.Known,
+		"duration_ms", res.Duration.Milliseconds())
+}
+
+// --- scan scheduling ---
+
+type scanResult struct {
+	ScanID   int64
+	Found    int
+	Known    int
+	New      int
+	Duration time.Duration
+}
+
+// TriggerScan requests an asynchronous manual scan. It returns the scan id
+// that will be used (or the id of the scan currently running) and whether the
+// request was accepted. A request that arrives while another scan is running
+// is queued and runs right after it.
+func (s *Service) TriggerScan() (scanID int64, accepted bool) {
+	s.scanMu.Lock()
+	if s.scan.Running {
+		id := s.scan.ScanID
+		s.scanMu.Unlock()
+		select {
+		case s.scanCh <- struct{}{}:
+		default:
+		}
+		return id, true
+	}
+	id := s.scanSeq + 1
+	s.scanMu.Unlock()
+	select {
+	case s.scanCh <- struct{}{}:
+	default:
+	}
+	return id, true
+}
+
+// ScanStatus returns the scan state for /api/scan/status.
+func (s *Service) ScanStatus() ScanStatus {
+	s.scanMu.Lock()
+	st := s.scan
+	s.scanMu.Unlock()
+	s.nextProbeMu.Lock()
+	next := s.nextProbeAt
+	s.nextProbeMu.Unlock()
+	out := ScanStatus{
+		Running: st.Running, ScanID: st.ScanID, Phase: st.Phase, Trigger: st.Trigger,
+		StartedAt: st.StartedAt, FinishedAt: st.FinishedAt, LastScanAt: st.LastScanAt,
+		LastDurationMS: st.LastDurationMS, LastFound: st.LastFound, LastNew: st.LastNew,
+		LastError: st.LastError, ProbeIntervalSec: int64(s.opts.ProbeInterval.Seconds()),
+	}
+	if !next.IsZero() {
+		n := next
+		out.NextProbeAt = &n
+	}
+	return out
+}
+
+func (s *Service) setScanPhase(phase string) {
+	s.scanMu.Lock()
+	s.scan.Phase = phase
+	s.scanMu.Unlock()
+	if phase != "" {
+		s.broadcast(notify.EventScan, map[string]any{
+			"phase": phase, "running": phase != "done",
+		})
+	}
+}
+
+// runScan performs one discovery pass: neighbor table snapshot, active ARP
+// /24 sweep (when raw sockets work and not in degraded mode), then an active
+// mDNS/SSDP query window. It ingests every sighting.
+func (s *Service) runScan(ctx context.Context, trigger string) (scanResult, error) {
+	if trigger != "startup" {
+		// Manual scans are never baseline: new MACs alert.
+		s.policy.EndBaseline()
+	}
+	s.scanMu.Lock()
+	if s.scan.Running {
+		s.scanMu.Unlock()
+		return scanResult{}, errors.New("scan already running")
+	}
+	s.scanSeq++
+	id := s.scanSeq
+	start := time.Now()
+	s.scan = ScanState{
+		Running: true, ScanID: id, Trigger: trigger, StartedAt: &start, Phase: "neighbor",
+		LastScanAt: s.scan.LastScanAt, LastDurationMS: s.scan.LastDurationMS,
+		LastFound: s.scan.LastFound, LastNew: s.scan.LastNew, LastError: "",
+	}
+	s.scanMu.Unlock()
+	s.broadcast(notify.EventScan, map[string]any{"scan_id": id, "running": true, "trigger": trigger, "phase": "neighbor"})
+
+	seenMAC := map[string]bool{}
+	seenIP := map[string]bool{}
+	res := scanResult{ScanID: id}
+	recordings := 0
+
+	defer func() {
+		end := time.Now()
+		s.scanMu.Lock()
+		s.scan.Running = false
+		s.scan.Phase = "done"
+		s.scan.FinishedAt = &end
+		s.scan.LastScanAt = &end
+		s.scan.LastDurationMS = end.Sub(start).Milliseconds()
+		if s.scan.LastError == "" {
+			s.scan.LastError = ""
+		}
+		found, newCount := res.Found, res.New
+		s.scan.LastFound = found
+		s.scan.LastNew = newCount
+		s.scanMu.Unlock()
+		res.Duration = end.Sub(start)
+		s.broadcast(notify.EventScan, map[string]any{
+			"scan_id": id, "running": false, "trigger": trigger, "phase": "done",
+			"found": res.Found, "new": res.New, "duration_ms": res.Duration.Milliseconds(),
+		})
+	}()
+
+	// Phase 1: passive neighbor table.
+	s.setScanPhase("neighbor")
+	entries, nerr := s.neighbor.Read(s.opts.Iface.Name)
+	if nerr != nil {
+		s.log.Warn("neighbor table read failed", "err", nerr)
+	}
+	// Use the gateway hint from the interface info even when the neighbor
+	// table is empty.
+	if s.opts.Iface.Gateway != "" {
+		seenIP[s.opts.Iface.Gateway] = true
+	}
+	for _, e := range entries {
+		if !e.Valid() {
+			continue
+		}
+		if e.State == "INCOMPLETE" || e.State == "FAILED" {
+			continue
+		}
+		obs := scanner.Observation{
+			MAC: e.MAC, IP: e.IP, Confirmed: e.Reachable(), Source: "neighbor",
+			IsGateway: e.IsRouter || e.IP == s.opts.Iface.Gateway,
+		}
+		if seenMAC[obs.MAC] && !obs.Confirmed {
+			continue
+		}
+		if rerr := s.ingestObservation(ctx, obs, &res, seenMAC); rerr != nil {
+			s.log.Warn("ingest neighbor observation", "err", rerr)
+		} else {
+			recordings++
+		}
+		seenIP[e.IP] = true
+	}
+
+	// Phase 2: active ARP sweep (skip in degraded mode / no raw sockets).
+	if !s.Degraded() && s.Capabilities().ARP.Available {
+		s.setScanPhase("arp")
+		arpCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		obsList, aerr := s.arp.Scan(arpCtx)
+		cancel()
+		if aerr != nil {
+			s.log.Warn("ARP scan failed", "err", aerr)
+			if errors.Is(aerr, scanner.ErrCapabilityUnavailable) {
+				s.markArpUnavailable(aerr)
+			}
+		} else {
+			for _, obs := range obsList {
+				if rerr := s.ingestObservation(ctx, obs, &res, seenMAC); rerr != nil {
+					s.log.Warn("ingest arp observation", "err", rerr)
+				} else {
+					recordings++
+				}
+				if obs.IP != "" {
+					seenIP[obs.IP] = true
+				}
+			}
+		}
+	}
+
+	// Phase 3: active mDNS query window.
+	if s.Capabilities().MDNS.Available {
+		s.setScanPhase("mdns")
+		qctx, cancel := context.WithTimeout(ctx, s.opts.ScanWindow)
+		sights, qerr := s.mdns.Query(qctx, s.opts.ScanWindow)
+		cancel()
+		if qerr != nil {
+			s.log.Debug("mDNS query failed", "err", qerr)
+		}
+		for _, sit := range sights {
+			if rerr := s.ingestIPServiceSighting(ctx, sit.IP, sit.Hostname, "", sit.Services, sit.Source, &res, seenMAC); rerr != nil {
+				s.log.Warn("ingest mdns sighting", "err", rerr)
+			}
+			seenIP[sit.IP] = true
+		}
+	}
+
+	// Phase 4: active SSDP M-SEARCH window.
+	if s.Capabilities().SSDP.Available {
+		s.setScanPhase("ssdp")
+		qctx, cancel := context.WithTimeout(ctx, s.opts.ScanWindow)
+		sights, qerr := s.ssdp.Query(qctx, s.opts.ScanWindow)
+		cancel()
+		if qerr != nil {
+			s.log.Debug("SSDP query failed", "err", qerr)
+		}
+		for _, sit := range sights {
+			if rerr := s.ingestIPServiceSighting(ctx, sit.IP, sit.Hostname, sit.Vendor, sit.Services, sit.Source, &res, seenMAC); rerr != nil {
+				s.log.Warn("ingest ssdp sighting", "err", rerr)
+			}
+			seenIP[sit.IP] = true
+		}
+	}
+
+	// Resolve multicast-only IPs to MACs via the neighbor table (an SSDP
+	// response does not update the ARP table by itself; a single ICMP/ARP
+	// packet will). Best-effort and bounded.
+	s.resolveIPsToMACs(ctx, seenIP, seenMAC, &res)
+
+	if recordings == 0 {
+		s.log.Info("scan finished with no observations", "trigger", trigger, "duration_ms", res.Duration.Milliseconds())
+	}
+	return res, nil
+}
+
+func (s *Service) markArpUnavailable(err error) {
+	s.capsMu.Lock()
+	s.caps.ARP = Capability{Available: false, Reason: err.Error()}
+	s.caps.RawSocket = s.caps.ARP.Available || s.caps.ICMP.Available
+	s.caps.Degraded = !s.caps.RawSocket
+	s.capsMu.Unlock()
+}
+
+// resolveIPsToMACs maps IP-only sightings (mDNS/SSDP) to MACs using the
+// neighbor table, probing those IPs with a single ICMP/ARP packet when they
+// are not yet in the table.
+func (s *Service) resolveIPsToMACs(ctx context.Context, seenIP, seenMAC map[string]bool, res *scanResult) {
+	var missing []string
+	// First, re-read the neighbor table (multicast/unicast traffic may have
+	// populated it).
+	entries, err := s.neighbor.Read(s.opts.Iface.Name)
+	if err == nil {
+		for _, e := range entries {
+			if !e.Valid() || e.State == "INCOMPLETE" || e.State == "FAILED" {
+				continue
+			}
+			if seenIP[e.IP] && !seenMAC[e.MAC] {
+				obs := scanner.Observation{MAC: e.MAC, IP: e.IP, Confirmed: e.Reachable(), Source: "neighbor"}
+				if rerr := s.ingestObservation(ctx, obs, res, seenMAC); rerr == nil {
+					seenMAC[e.MAC] = true
+				}
+			}
+			if seenIP[e.IP] {
+				seenMAC[e.MAC] = true
+			}
+		}
+	}
+	for ip := range seenIP {
+		if ip == "" || ip == s.opts.Iface.IP {
+			continue
+		}
+		if s.ipKnownWithMAC(ctx, ip) {
+			continue
+		}
+		missing = append(missing, ip)
+	}
+	if len(missing) == 0 {
+		return
+	}
+	// One packet to each missing IP: prefer ARP (populates kernel table), else
+	// ICMP. In degraded mode skip.
+	if s.Degraded() {
+		return
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if s.Capabilities().ARP.Available {
+		obsList, perr := s.arp.Probe(probeCtx, missing, 1500*time.Millisecond)
+		if perr == nil {
+			for _, obs := range obsList {
+				if rerr := s.ingestObservation(ctx, obs, res, seenMAC); rerr == nil {
+					seenMAC[obs.MAC] = true
+				}
+			}
+		}
+	} else if s.Capabilities().ICMP.Available {
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 16)
+		for _, ip := range missing {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(ip string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				_, _ = s.icmp.Probe(probeCtx, ip)
+			}(ip)
+		}
+		wg.Wait()
+	}
+	// Re-read the neighbor table after probing.
+	entries, err = s.neighbor.Read(s.opts.Iface.Name)
+	if err == nil {
+		for _, e := range entries {
+			if !e.Valid() || e.State == "INCOMPLETE" || e.State == "FAILED" {
+				continue
+			}
+			if seenIP[e.IP] && !seenMAC[e.MAC] {
+				obs := scanner.Observation{MAC: e.MAC, IP: e.IP, Confirmed: e.Reachable(), Source: "neighbor"}
+				if rerr := s.ingestObservation(ctx, obs, res, seenMAC); rerr == nil {
+					seenMAC[e.MAC] = true
+				}
+			}
+		}
+	}
+}
+
+// ipKnownWithMAC reports whether the device at ip already has a MAC assigned
+// in the store (so no ARP probe is needed for it).
+func (s *Service) ipKnownWithMAC(ctx context.Context, ip string) bool {
+	devices, err := s.opts.Store.ListDevices(ctx)
+	if err != nil {
+		return false
+	}
+	for _, d := range devices {
+		if d.IP == ip && d.MAC != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// --- ingest pipeline ---
+
+// ingestObservation applies one MAC-bearing observation: creates the device if
+// needed, alerts on new MACs, updates identity/IP history, records online/
+// offline transitions, and broadcasts SSE device events.
+func (s *Service) ingestObservation(ctx context.Context, obs scanner.Observation, res *scanResult, seenMAC map[string]bool) error {
+	return s.ingest(ctx, obs, res, seenMAC)
+}
+
+// ingestIPServiceSighting applies an IP-only sighting (mDNS/SSDP): if a device
+// with that IP exists, it enriches it; otherwise the sighting is kept in a
+// small pending map until the neighbor table reveals the MAC.
+func (s *Service) ingestIPServiceSighting(ctx context.Context, ip, hostname, vendor string, services []string, source string, res *scanResult, seenMAC map[string]bool) error {
+	if ip == "" {
+		return nil
+	}
+	if ip == s.opts.Iface.IP {
+		return nil
+	}
+	// Find an existing device by IP.
+	devices, err := s.opts.Store.ListDevices(ctx)
+	if err != nil {
+		return err
+	}
+	var match *scanner.Device
+	for i := range devices {
+		if devices[i].IP == ip {
+			match = &devices[i]
+			break
+		}
+	}
+	if match == nil {
+		// Remember IP-only info so when the MAC is learned (neighbor/ARP)
+		// the services are attached. Stored in-memory only; it is a hint.
+		s.rememberPending(ip, hostname, vendor, services)
+		return nil
+	}
+	obs := scanner.Observation{
+		MAC: match.MAC, IP: ip, Hostname: hostname, Vendor: vendor, Services: services,
+		Source: source, Confirmed: true,
+	}
+	if match.IsGateway || ip == s.opts.Iface.Gateway {
+		obs.IsGateway = true
+	}
+	return s.ingest(ctx, obs, res, seenMAC)
+}
+
+type pendingHint struct {
+	hostname string
+	vendor   string
+	services []string
+	at       time.Time
+}
+
+func (s *Service) rememberPending(ip, hostname, vendor string, services []string) {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	if s.pending == nil {
+		s.pending = map[string]pendingHint{}
+	}
+	h := s.pending[ip]
+	if hostname != "" {
+		h.hostname = hostname
+	}
+	if vendor != "" {
+		h.vendor = vendor
+	}
+	h.services = scanner.MergeServices(h.services, services)
+	h.at = time.Now()
+	s.pending[ip] = h
+}
+
+func (s *Service) takePending(ip string) (pendingHint, bool) {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	h, ok := s.pending[ip]
+	if ok {
+		delete(s.pending, ip)
+	}
+	return h, ok
+}
+
+// ingest is the single write path for observations (both MAC and IP-only with
+// a resolved MAC). It is serialized by ingestMu.
+func (s *Service) ingest(ctx context.Context, obs scanner.Observation, res *scanResult, seenMAC map[string]bool) error {
+	mac := normalizeMAC(obs.MAC)
+	if mac == "" || scanner.IsZeroMAC(mac) || scanner.IsBroadcastMAC(mac) || scanner.IsMulticastMAC(mac) {
+		return nil
+	}
+	obs.MAC = mac
+	if obs.IP == "" {
+		return nil
+	}
+	if ip, ok := scanner.ParseIdentityIP(obs.IP); !ok {
+		return nil
+	} else {
+		obs.IP = ip.String()
+	}
+	if obs.IP == s.opts.Iface.IP && mac == normalizeMAC(s.opts.Iface.MAC) {
+		return nil // ourselves
+	}
+	obs.Source = defaultSource(obs.Source)
+	isGateway := obs.IsGateway || obs.IP == s.opts.Iface.Gateway
+
+	s.ingestMu.Lock()
+	defer s.ingestMu.Unlock()
+
+	now := time.Now().Unix()
+	var existing scanner.Device
+	exists := false
+	if d, err := s.opts.Store.GetDeviceByMAC(ctx, mac); err == nil {
+		existing = d
+		exists = true
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+
+	// Merge any pending IP-only hints (mDNS/SSDP info learned before the MAC).
+	hint, hasHint := s.takePending(obs.IP)
+	if hasHint {
+		if obs.Hostname == "" {
+			obs.Hostname = hint.hostname
+		}
+		if obs.Vendor == "" {
+			obs.Vendor = hint.vendor
+		}
+		obs.Services = scanner.MergeServices(obs.Services, hint.services)
+	}
+
+	vendor := obs.Vendor
+	if vendor == "" {
+		vendor = scanner.LookupVendor(mac)
+	}
+	if vendor == "" && exists {
+		vendor = existing.Vendor
+	}
+
+	devType := obs.Type
+	if devType == "" || devType == scanner.TypeUnknown {
+		hostname := obs.Hostname
+		if hostname == "" && exists {
+			hostname = existing.Hostname
+		}
+		services := obs.Services
+		if exists {
+			services = scanner.MergeServices(existing.Services, services)
+		}
+		devType = scanner.InferType(isGateway, hostname, vendor, services)
+	}
+
+	// Create or enrich the device.
+	var dev scanner.Device
+	var created bool
+	var err error
+	if !exists {
+		dev, created, err = s.opts.Store.InsertDeviceIfMissing(ctx, scanner.Device{
+			MAC: mac, IP: obs.IP, Hostname: obs.Hostname, Vendor: vendor, Type: devType,
+			Online: false, IsGateway: isGateway, Services: obs.Services,
+			FirstSeen: now, LastSeen: now,
+		})
+		if err != nil {
+			return err
+		}
+		if created {
+			res.New++
+			s.log.Info("new device discovered", "mac", mac, "ip", obs.IP, "vendor", vendor, "source", obs.Source)
+			// Alert only when not in baseline and not pre-seeded by the
+			// explicit DB-insert path.
+			if s.policy.ShouldAlert(mac, false) {
+				s.emitNewDeviceAlert(ctx, dev)
+			}
+			// Record creation event.
+			_, _ = s.opts.Store.AddDeviceEventAt(ctx, dev.ID, "seen",
+				"首次发现 · "+obs.IP+" · 来源 "+obs.Source, "", now)
+		}
+	} else {
+		dev = existing
+		// Track presence of a MAC that was seeded/created earlier but whose
+		// events are empty (for example demo seed or API-created).
+	}
+
+	// IP history + ip_change event. RecordIP compares against the stored IP,
+	// so it must run before UpdateDeviceIdentity overwrites the device's IP.
+	ipChanged, oldIP, err := s.opts.Store.RecordIP(ctx, dev.ID, obs.IP, now)
+	if err != nil {
+		return err
+	}
+	if ipChanged {
+		meta, _ := json.Marshal(map[string]any{"ip": obs.IP, "old_ip": oldIP})
+		_, _ = s.opts.Store.AddDeviceEventAt(ctx, dev.ID, "ip_change",
+			"IP 变更 "+oldIP+" → "+obs.IP, string(meta), now)
+		s.log.Info("device ip changed", "mac", mac, "old_ip", oldIP, "new_ip", obs.IP)
+	}
+
+	// Identity update (IP/hostname/vendor/type/services/gateway).
+	isGW := isGateway
+	if err := s.opts.Store.UpdateDeviceIdentity(ctx, dev.ID, store.DeviceIdentity{
+		IP: obs.IP, Hostname: obs.Hostname, Vendor: vendor, Type: devType,
+		Services: obs.Services, IsGateway: &isGW, SeenAt: now,
+	}); err != nil {
+		return err
+	}
+
+	// Online state transitions via the debounce tracker.
+	onlineFlipped := false
+	if obs.Confirmed {
+		s.tracker.Sync(dev.ID, dev.Online, timeFromUnix(dev.LastSeen))
+		flipped := s.tracker.Confirm(dev.ID, time.Now())
+		if flipped || !dev.Online {
+			changedState, updated, serr := s.opts.Store.SetOnline(ctx, dev.ID, true, now)
+			if serr != nil {
+				return serr
+			}
+			if changedState {
+				onlineFlipped = true
+				_, _ = s.opts.Store.AddDeviceEventAt(ctx, dev.ID, "online",
+					"上线 · "+obs.IP+" · 来源 "+obs.Source, "", now)
+				s.broadcastDeviceEvent(updated, "")
+				s.log.Info("device online", "mac", mac, "ip", obs.IP)
+			}
+		}
+	} else {
+		s.tracker.Sync(dev.ID, dev.Online, timeFromUnix(dev.LastSeen))
+		s.tracker.Maybe(dev.ID, time.Now())
+	}
+
+	res.Found++
+	if seenMAC != nil {
+		if !seenMAC[mac] {
+			res.Known++
+		}
+		seenMAC[mac] = true
+	}
+
+	// Broadcast the device update so the UI refreshes (throttled: only on
+	// created, IP change, online flip, or newly learned hostname/services).
+	if created || ipChanged || onlineFlipped || !exists {
+		updated, gerr := s.opts.Store.GetDevice(ctx, dev.ID)
+		if gerr == nil {
+			s.broadcastDeviceEvent(updated, "")
+		}
+	}
+	return nil
+}
+
+func (s *Service) emitNewDeviceAlert(ctx context.Context, dev scanner.Device) {
+	title := "发现新设备"
+	body := dev.IP + " · " + dev.MAC
+	if dev.Vendor != "" {
+		body += " · " + dev.Vendor
+	}
+	_, err := s.opts.Center.Notify(ctx, "new_device", title, body, &dev.ID)
+	if err != nil {
+		s.log.Warn("new device notification failed", "err", err)
+		return
+	}
+	s.log.Info("new device alert sent", "mac", dev.MAC, "ip", dev.IP)
+}
+
+func (s *Service) broadcastDeviceEvent(dev scanner.Device, reason string) {
+	payload := map[string]any{"id": dev.ID, "online": dev.Online, "device": dev}
+	if reason != "" {
+		payload["reason"] = reason
+	}
+	s.broadcast(notify.EventDevice, payload)
+}
+
+func (s *Service) broadcast(eventType string, payload any) {
+	if s.opts.Center == nil {
+		return
+	}
+	s.opts.Center.Broadcast(notify.Event{Type: eventType, Payload: payload, At: time.Now().Unix()})
+}
+
+// onMulticastSighting handles a passive mDNS/SSDP sighting: it confirms the
+// device is alive (creating it if a MAC can be resolved from the neighbor
+// table) and enriches hostname/vendor/services.
+func (s *Service) onMulticastSighting(ctx context.Context, ip, hostname, vendor string, services []string, source string) {
+	if ip == "" || ip == s.opts.Iface.IP {
+		return
+	}
+	// It is a live sighting: feed the probe-loop online evidence through the
+	// normal ingest path if a device exists for this IP, else remember a hint
+	// and try a single ARP/ICMP probe to learn its MAC (cheap, one packet,
+	// only for IPs we don't know yet).
+	st := &scanResult{}
+	if err := s.ingestIPServiceSighting(ctx, ip, hostname, vendor, services, source, st, nil); err == nil && st.Found > 0 {
+		return
+	}
+	// Known IP without device is a candidate for MAC resolution via the
+	// neighbor table (usually already there after the device sends multicast).
+	entries, err := s.neighbor.Read(s.opts.Iface.Name)
+	if err == nil {
+		for _, e := range entries {
+			if e.IP == ip && e.Valid() && e.State != "INCOMPLETE" && e.State != "FAILED" {
+				obs := scanner.Observation{
+					MAC: e.MAC, IP: ip, Hostname: hostname, Vendor: vendor, Services: services,
+					Source: source, Confirmed: true, IsGateway: ip == s.opts.Iface.Gateway,
+				}
+				if ierr := s.ingest(ctx, obs, st, nil); ierr == nil {
+					return
+				}
+			}
+		}
+	}
+	s.rememberPending(ip, hostname, vendor, services)
+}
+
+func normalizeMAC(raw string) string {
+	m, err := scanner.NormalizeMAC(raw)
+	if err != nil {
+		return ""
+	}
+	return m
+}
+
+func defaultSource(s string) string {
+	if s == "" {
+		return "unknown"
+	}
+	return s
+}
+
+func timeFromUnix(sec int64) time.Time {
+	if sec <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(sec, 0)
+}

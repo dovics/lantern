@@ -1,12 +1,15 @@
 // Package scanner contains the device discovery primitives for LANtern:
-// ARP table reading, active probing, and passive mDNS/SSDP listening.
+// ARP table reading, active probing, passive mDNS/SSDP listening, OUI vendor
+// lookup, device type inference and Wake-on-LAN.
 //
-// Phase 0 validation of the underlying network capabilities on x99 is tracked
-// separately; this package currently only defines the shared domain types and
-// the interfaces the monitor and API layers will program against.
+// All active packet paths (ARP, raw ICMP) require CAP_NET_RAW (root in the
+// container); neighbor table reading and multicast reception work without it.
 package scanner
 
-import "context"
+import (
+	"context"
+	"fmt"
+)
 
 // DeviceType classifies a device for the topology view and icon selection.
 type DeviceType string
@@ -20,6 +23,21 @@ const (
 	TypeNAS      DeviceType = "nas"
 	TypeUnknown  DeviceType = "unknown"
 )
+
+// AllDeviceTypes lists the valid device type values.
+var AllDeviceTypes = []DeviceType{
+	TypeRouter, TypeComputer, TypePhone, TypeIoT, TypePrinter, TypeNAS, TypeUnknown,
+}
+
+// ValidDeviceType reports whether t is one of the known device types.
+func ValidDeviceType(t DeviceType) bool {
+	switch t {
+	case TypeRouter, TypeComputer, TypePhone, TypeIoT, TypePrinter, TypeNAS, TypeUnknown:
+		return true
+	default:
+		return false
+	}
+}
 
 // Device is a LAN host known to LANtern. It is the canonical domain type used
 // by the store and the HTTP API.
@@ -37,6 +55,16 @@ type Device struct {
 	Services  []string   `json:"services"`
 	FirstSeen int64      `json:"first_seen"` // unix seconds, UTC
 	LastSeen  int64      `json:"last_seen"`  // unix seconds, UTC
+
+	// Statistics maintained by the monitor/store (read-only via the API).
+	OnlineSince          int64 `json:"online_since"`           // start of the current online session; 0 when offline
+	Disconnects          int   `json:"disconnects"`            // number of online -> offline transitions
+	UptimeSeconds        int64 `json:"uptime_seconds"`         // cumulative online seconds, including the current session
+	CurrentUptimeSeconds int64 `json:"current_uptime_seconds"` // current session seconds; 0 when offline
+
+	// TypeSource is "" / "auto" for inferred types and "manual" when the user
+	// pinned the type via PATCH.
+	TypeSource string `json:"type_source,omitempty"`
 }
 
 // DisplayName returns the best available human-readable name for the device.
@@ -53,16 +81,26 @@ func (d Device) DisplayName() string {
 	}
 }
 
-// Observation is a single sighting reported by a Scanner implementation.
+// Observation is a single sighting reported by a scanner component (ARP,
+// neighbor table, mDNS, SSDP) or by a manual/startup scan.
 type Observation struct {
-	MAC      string
-	IP       string
-	Hostname string
-	Services []string
+	MAC       string
+	IP        string
+	Hostname  string
+	Vendor    string
+	Services  []string
+	Type      DeviceType // optional type hint from the source
+	IsGateway bool       // hint: this device is the gateway
+	// Confirmed means the observation is positive proof that the device is
+	// reachable right now (ARP reply, multicast packet, reachable neighbor
+	// entry). A stale neighbor-table entry is not confirmed.
+	Confirmed bool
+	// Source identifies where the observation came from, e.g. "arp",
+	// "neighbor", "mdns", "ssdp", "scan", "probe". Stored in event details.
+	Source string
 }
 
-// Scanner discovers devices or services on the local network. Phase 1
-// implementations will cover ARP, active probing, mDNS and SSDP.
+// Scanner discovers devices or services on the local network.
 type Scanner interface {
 	// Name identifies the discovery mechanism (e.g. "arp", "mdns", "ssdp").
 	Name() string
@@ -74,3 +112,7 @@ type Scanner interface {
 type WakeOnLAN interface {
 	Wake(ctx context.Context, mac string) error
 }
+
+// ErrCapabilityUnavailable is returned when an operation needs a network
+// capability that is missing (for example raw sockets without CAP_NET_RAW).
+var ErrCapabilityUnavailable = fmt.Errorf("scanner: capability unavailable")

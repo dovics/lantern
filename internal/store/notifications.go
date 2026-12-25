@@ -12,30 +12,60 @@ import (
 type DeviceEvent struct {
 	ID         int64  `json:"id"`
 	DeviceID   int64  `json:"device_id"`
-	Kind       string `json:"kind"`
+	Kind       string `json:"kind"` // online|offline|seen|ip_change|note
 	Detail     string `json:"detail"`
+	Meta       string `json:"meta,omitempty"` // optional JSON object with structured detail
 	OccurredAt int64  `json:"occurred_at"`
 }
 
-// AddDeviceEvent appends a history event for a device.
+// AddDeviceEvent appends a history event for a device using the current time.
 func (s *Store) AddDeviceEvent(ctx context.Context, deviceID int64, kind, detail string) (DeviceEvent, error) {
-	now := time.Now().Unix()
-	if _, err := s.db.ExecContext(ctx,
-		`INSERT INTO device_events (device_id, kind, detail, occurred_at) VALUES (?, ?, ?, ?)`,
-		deviceID, kind, detail, now); err != nil {
+	return s.AddDeviceEventAt(ctx, deviceID, kind, detail, "", time.Now().Unix())
+}
+
+// AddDeviceEventMeta appends a history event with a structured JSON meta blob
+// (for example {"ip":"192.168.1.34","old_ip":"192.168.1.35"}). metaJSON must be
+// valid JSON or empty.
+func (s *Store) AddDeviceEventMeta(ctx context.Context, deviceID int64, kind, detail, metaJSON string, at int64) (DeviceEvent, error) {
+	return s.AddDeviceEventAt(ctx, deviceID, kind, detail, metaJSON, at)
+}
+
+// AddDeviceEventAt appends a history event with an explicit timestamp.
+func (s *Store) AddDeviceEventAt(ctx context.Context, deviceID int64, kind, detail, metaJSON string, at int64) (DeviceEvent, error) {
+	if at == 0 {
+		at = time.Now().Unix()
+	}
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO device_events (device_id, kind, detail, meta, occurred_at) VALUES (?, ?, ?, ?, ?)`,
+		deviceID, kind, detail, metaJSON, at)
+	if err != nil {
 		return DeviceEvent{}, fmt.Errorf("store: add device event: %w", err)
 	}
-	return DeviceEvent{DeviceID: deviceID, Kind: kind, Detail: detail, OccurredAt: now}, nil
+	id, _ := res.LastInsertId()
+	return DeviceEvent{ID: id, DeviceID: deviceID, Kind: kind, Detail: detail, Meta: metaJSON, OccurredAt: at}, nil
 }
 
 // ListDeviceEvents returns the most recent events for a device (newest first).
 func (s *Store) ListDeviceEvents(ctx context.Context, deviceID int64, limit int) ([]DeviceEvent, error) {
+	return s.ListDeviceEventsPage(ctx, deviceID, limit, 0, 0)
+}
+
+// ListDeviceEventsPage returns events for a device newest first. limit <= 0
+// or > 500 defaults to 100. before (>0) returns events with id < before (for
+// cursor pagination) and offset (>0) skips that many rows (for offset
+// pagination). The two can be combined but typically one is used.
+func (s *Store) ListDeviceEventsPage(ctx context.Context, deviceID int64, limit int, before, offset int64) ([]DeviceEvent, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
+	if offset < 0 {
+		offset = 0
+	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, device_id, kind, detail, occurred_at FROM device_events WHERE device_id = ? ORDER BY occurred_at DESC, id DESC LIMIT ?`,
-		deviceID, limit)
+		`SELECT id, device_id, kind, detail, meta, occurred_at FROM device_events
+		 WHERE device_id = ? AND (? = 0 OR id < ?)
+		 ORDER BY id DESC LIMIT ? OFFSET ?`,
+		deviceID, before, before, limit, offset)
 	if err != nil {
 		return nil, fmt.Errorf("store: list device events: %w", err)
 	}
@@ -43,7 +73,7 @@ func (s *Store) ListDeviceEvents(ctx context.Context, deviceID int64, limit int)
 	out := []DeviceEvent{}
 	for rows.Next() {
 		var e DeviceEvent
-		if err := rows.Scan(&e.ID, &e.DeviceID, &e.Kind, &e.Detail, &e.OccurredAt); err != nil {
+		if err := rows.Scan(&e.ID, &e.DeviceID, &e.Kind, &e.Detail, &e.Meta, &e.OccurredAt); err != nil {
 			return nil, fmt.Errorf("store: scan device event: %w", err)
 		}
 		out = append(out, e)
@@ -52,6 +82,15 @@ func (s *Store) ListDeviceEvents(ctx context.Context, deviceID int64, limit int)
 		return nil, fmt.Errorf("store: iterate device events: %w", err)
 	}
 	return out, nil
+}
+
+// CountDeviceEvents returns the number of history events for a device.
+func (s *Store) CountDeviceEvents(ctx context.Context, deviceID int64) (int, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM device_events WHERE device_id = ?`, deviceID).Scan(&n); err != nil {
+		return 0, fmt.Errorf("store: count device events: %w", err)
+	}
+	return n, nil
 }
 
 // --- notifications ---

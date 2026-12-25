@@ -25,6 +25,7 @@ type Event struct {
 const (
 	EventNotification = "notification"
 	EventDevice       = "device"
+	EventScan         = "scan"
 	EventPublicIP     = "public_ip"
 	EventHeartbeat    = "heartbeat"
 )

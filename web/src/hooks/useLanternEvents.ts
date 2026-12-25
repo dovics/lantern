@@ -44,6 +44,10 @@ export function useLanternEvents({ onEvent, onStatus }: UseLanternEventsOptions 
             void queryClient.invalidateQueries({ queryKey: queryKeys.devices })
             void queryClient.invalidateQueries({ queryKey: queryKeys.deviceEvents })
             break
+          case 'scan':
+            void queryClient.invalidateQueries({ queryKey: queryKeys.devices })
+            void queryClient.invalidateQueries({ queryKey: queryKeys.health })
+            break
           case 'public_ip':
             void queryClient.invalidateQueries({ queryKey: queryKeys.health })
             break
@@ -53,7 +57,7 @@ export function useLanternEvents({ onEvent, onStatus }: UseLanternEventsOptions 
         onEvent?.(parsed)
       }
 
-      const named = ['notification', 'device', 'public_ip', 'heartbeat', 'hello'] as const
+      const named = ['notification', 'device', 'scan', 'public_ip', 'heartbeat', 'hello'] as const
       for (const name of named) {
         source.addEventListener(name, handle as EventListener)
       }

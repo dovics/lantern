@@ -1,5 +1,6 @@
 // Command lantern is the LANtern backend: a single static binary that serves
-// the HTTP API, the SSE event stream and the embedded web frontend.
+// the HTTP API, the SSE event stream and the embedded web frontend, and runs
+// the LAN discovery / liveness monitor.
 package main
 
 import (
@@ -7,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -15,7 +17,9 @@ import (
 
 	"github.com/dovics/lantern/internal/api"
 	"github.com/dovics/lantern/internal/config"
+	"github.com/dovics/lantern/internal/monitor"
 	"github.com/dovics/lantern/internal/notify"
+	"github.com/dovics/lantern/internal/scanner"
 	"github.com/dovics/lantern/internal/store"
 	"github.com/dovics/lantern/internal/web"
 )
@@ -33,6 +37,9 @@ func run() error {
 	slog.SetDefault(logger)
 
 	logger.Info("starting lantern", "addr", cfg.Addr, "db", cfg.DBPath)
+	for _, w := range cfg.Warnings {
+		logger.Warn("config warning", "msg", w)
+	}
 
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {
@@ -51,6 +58,34 @@ func run() error {
 
 	center := notify.NewCenter(st)
 
+	// Resolve the LAN interface. Failure to detect one is not fatal: LANtern
+	// still serves the API and the neighbor/multicast-less degraded mode.
+	iface, ifaceErr := scanner.DetectInterface(cfg.Iface, cfg.Subnet)
+	if ifaceErr != nil {
+		logger.Warn("LAN interface detection failed; running without LAN observation", "err", ifaceErr)
+		iface = scanner.InterfaceInfo{Name: cfg.Iface}
+	} else {
+		logger.Info("LAN interface detected",
+			"iface", iface.Name, "ip", iface.IP, "subnet", iface.Subnet,
+			"gateway", iface.Gateway, "mac", iface.MAC)
+	}
+
+	disableActive := os.Getenv("LANTERN_DEGRADED") == "1"
+	mon, err := monitor.New(monitor.Options{
+		Store:         st,
+		Center:        center,
+		Logger:        logger,
+		Iface:         iface,
+		ProbeInterval: cfg.ProbeInterval,
+		ProbeTimeout:  cfg.ProbeTimeout,
+		TCPProbePorts: cfg.TCPProbePorts,
+		ScanWindow:    cfg.ScanWindow,
+		DisableActive: disableActive,
+	})
+	if err != nil {
+		return err
+	}
+
 	// Embedded frontend. It may be only a placeholder when built without
 	// running the web build first; the SPA handler reports that clearly.
 	staticFS, err := web.DistFS()
@@ -61,8 +96,11 @@ func run() error {
 	srv, err := api.New(api.Options{
 		Store:    st,
 		Center:   center,
+		Monitor:  mon,
 		Logger:   logger,
 		StaticFS: staticFS,
+		Addr:     cfg.Addr,
+		Version:  version,
 	})
 	if err != nil {
 		return err
@@ -75,22 +113,34 @@ func run() error {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	// Bind the listener first so a port conflict is reported clearly.
+	ln, err := listenTCP(cfg.Addr)
+	if err != nil {
+		return fmt.Errorf("http listen on %s: %w", cfg.Addr, err)
+	}
+
 	// Demo event ticker: pushes an in-app notification periodically so the
-	// SSE stream / notification bell can be exercised before real scanners
-	// exist. Disabled by default; enable with LANTERN_DEMO_EVENTS=1.
+	// SSE stream / notification bell can be exercised. Disabled by default;
+	// enable with LANTERN_DEMO_EVENTS=1.
 	stopDemo := startDemoEvents(logger, center, os.Getenv("LANTERN_DEMO_EVENTS") == "1")
 	defer stopDemo()
+
+	// Start the LAN monitor (capability self-check, passive listeners, probe
+	// loop, startup scan).
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := mon.Start(ctx); err != nil {
+		logger.Warn("monitor start failed; continuing degraded", "err", err)
+	}
+	defer mon.Stop()
 
 	errCh := make(chan error, 1)
 	go func() {
 		logger.Info("http server listening", "addr", cfg.Addr)
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- fmt.Errorf("http listen: %w", err)
+		if err := httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("http serve: %w", err)
 		}
 	}()
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	select {
 	case err := <-errCh:
@@ -106,6 +156,19 @@ func run() error {
 	}
 	logger.Info("lantern stopped")
 	return nil
+}
+
+// version is reported by /api/health and /api/system. It can be overridden at
+// build time with -ldflags "-X main.version=...".
+var version = "0.2.0-phase1"
+
+// listenTCP binds the HTTP listen address (with a clear error message).
+func listenTCP(addr string) (net.Listener, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	return ln, nil
 }
 
 // startDemoEvents periodically emits a demo notification. Returns a stop func.

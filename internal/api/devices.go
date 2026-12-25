@@ -1,6 +1,8 @@
 package api
 
 import (
+	"encoding/csv"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -24,8 +26,26 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// createDeviceReq is the body for POST /api/devices (used by tests/seeding
-// and later by discovery integrations).
+func (s *Server) handleGetDevice(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid device id")
+		return
+	}
+	d, err := s.store.GetDevice(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "device not found")
+			return
+		}
+		s.log.Error("get device", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to load device")
+		return
+	}
+	writeJSON(w, http.StatusOK, d)
+}
+
+// createDeviceReq is the body for POST /api/devices (used by tests/seeding).
 type createDeviceReq struct {
 	MAC      string   `json:"mac"`
 	IP       string   `json:"ip"`
@@ -44,13 +64,16 @@ func (s *Server) handleCreateDevice(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	req.MAC = strings.ToLower(strings.TrimSpace(req.MAC))
-	if req.MAC == "" {
+	mac, err := scanner.NormalizeMAC(req.MAC)
+	if err != nil || mac == "" {
 		writeError(w, http.StatusBadRequest, "mac is required")
 		return
 	}
+	if req.Vendor == "" {
+		req.Vendor = scanner.LookupVendor(mac)
+	}
 	d, err := s.store.UpsertDevice(r.Context(), scanner.Device{
-		MAC: req.MAC, IP: req.IP, Hostname: req.Hostname, Name: req.Name, Note: req.Note,
+		MAC: mac, IP: req.IP, Hostname: req.Hostname, Name: req.Name, Note: req.Note,
 		Vendor: req.Vendor, Type: scanner.DeviceType(req.Type), Online: req.Online,
 		IsGateway: req.Gateway, Services: req.Services,
 	})
@@ -59,13 +82,18 @@ func (s *Server) handleCreateDevice(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to save device")
 		return
 	}
-	s.center.Broadcast(notify.Event{Type: notify.EventDevice, Payload: d})
+	s.center.Broadcast(notify.Event{Type: notify.EventDevice, Payload: map[string]any{
+		"id": d.ID, "online": d.Online, "device": d, "reason": "create",
+	}})
 	writeJSON(w, http.StatusCreated, d)
 }
 
+// updateDeviceReq carries a partial PATCH body. Pointer fields let callers
+// update only the fields they send: {"name":"x"} will not clear the note.
 type updateDeviceReq struct {
-	Name string `json:"name"`
-	Note string `json:"note"`
+	Name *string `json:"name"`
+	Note *string `json:"note"`
+	Type *string `json:"type"`
 }
 
 func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
@@ -78,7 +106,16 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if err := s.store.UpdateDeviceMeta(r.Context(), id, req.Name, req.Note); err != nil {
+	patch := store.DeviceMetaPatch{Name: req.Name, Note: req.Note}
+	if req.Type != nil {
+		t := scanner.DeviceType(strings.ToLower(strings.TrimSpace(*req.Type)))
+		if !scanner.ValidDeviceType(t) {
+			writeError(w, http.StatusBadRequest, "invalid device type")
+			return
+		}
+		patch.Type = &t
+	}
+	if err := s.store.PatchDeviceMeta(r.Context(), id, patch); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "device not found")
 			return
@@ -87,15 +124,16 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to update device")
 		return
 	}
-	devices, _ := s.store.ListDevices(r.Context())
-	for _, d := range devices {
-		if d.ID == id {
-			s.center.Broadcast(notify.Event{Type: notify.EventDevice, Payload: d})
-			writeJSON(w, http.StatusOK, d)
-			return
-		}
+	d, err := s.store.GetDevice(r.Context(), id)
+	if err != nil {
+		s.log.Error("reload device after update", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to load device")
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	s.center.Broadcast(notify.Event{Type: notify.EventDevice, Payload: map[string]any{
+		"id": d.ID, "online": d.Online, "device": d, "reason": "update",
+	}})
+	writeJSON(w, http.StatusOK, d)
 }
 
 func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
@@ -103,6 +141,10 @@ func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid device id")
 		return
+	}
+	var mac string
+	if d, gerr := s.store.GetDevice(r.Context(), id); gerr == nil {
+		mac = d.MAC
 	}
 	if err := s.store.DeleteDevice(r.Context(), id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -113,55 +155,228 @@ func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to delete device")
 		return
 	}
+	if s.monitor != nil && mac != "" {
+		s.monitor.ForgetDevice(mac)
+	}
 	s.center.Broadcast(notify.Event{Type: notify.EventDevice, Payload: map[string]any{"deleted_id": id}})
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// handleWakeOnLAN is a placeholder until Phase 1 wires the magic packet
-// sender. It records the intent as an in-app notification.
+// handleWakeOnLAN sends a real Wake-on-LAN magic packet for the device MAC.
 func (s *Server) handleWakeOnLAN(w http.ResponseWriter, r *http.Request) {
 	id, err := pathID(r, "id")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid device id")
 		return
 	}
-	devices, err := s.store.ListDevices(r.Context())
+	d, err := s.store.GetDevice(r.Context(), id)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load devices")
-		return
-	}
-	for _, d := range devices {
-		if d.ID == id {
-			_, _ = s.center.Notify(r.Context(), "system", "Wake-on-LAN（占位）",
-				"已请求唤醒 "+d.DisplayName()+" ("+d.MAC+")；Magic Packet 将在 Phase 1 实现。", &d.ID)
-			writeJSON(w, http.StatusAccepted, map[string]any{
-				"ok": true, "placeholder": true, "mac": d.MAC,
-			})
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "device not found")
 			return
 		}
+		s.log.Error("wol: load device", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to load device")
+		return
 	}
-	writeError(w, http.StatusNotFound, "device not found")
+	s.sendWOL(w, r, d.MAC, d.DisplayName(), &d.ID)
 }
 
+type wolMACReq struct {
+	MAC string `json:"mac"`
+}
+
+// handleWakeOnLANMAC sends a magic packet to an arbitrary MAC (POST /api/wol).
+func (s *Server) handleWakeOnLANMAC(w http.ResponseWriter, r *http.Request) {
+	var req wolMACReq
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	s.sendWOL(w, r, req.MAC, "", nil)
+}
+
+func (s *Server) sendWOL(w http.ResponseWriter, r *http.Request, mac, label string, deviceID *int64) {
+	mac, err := scanner.NormalizeMAC(mac)
+	if err != nil || mac == "" {
+		writeError(w, http.StatusBadRequest, "invalid mac")
+		return
+	}
+	if IsBroadcastOrMulticast(mac) {
+		writeError(w, http.StatusBadRequest, "mac must be a unicast address")
+		return
+	}
+	if s.monitor == nil {
+		writeError(w, http.StatusServiceUnavailable, "wake-on-lan unavailable: monitor not running")
+		return
+	}
+	sent, err := s.monitor.WOLSender().Wake(r.Context(), mac)
+	if err != nil {
+		s.log.Warn("wol send failed", "mac", mac, "err", err)
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"ok": false, "error": "failed to send magic packet: " + err.Error(), "mac": mac,
+		})
+		return
+	}
+	if label == "" {
+		label = mac
+	}
+	_, _ = s.center.Notify(r.Context(), "system", "Wake-on-LAN 已发送",
+		"已向 "+label+" ("+mac+") 发送魔术包 → "+strings.Join(sent, ", "), deviceID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "mac": mac, "broadcast": sent, "targets": sent,
+	})
+}
+
+// IsBroadcastOrMulticast reports whether mac is broadcast or multicast.
+func IsBroadcastOrMulticast(mac string) bool {
+	return scanner.IsBroadcastMAC(mac) || scanner.IsMulticastMAC(mac)
+}
+
+// handleDeviceEvents paginates a device's history. Query: limit (1..500,
+// default 100), before (event id cursor, returns events with id < before),
+// offset (rows to skip). The response adds count (this page) and total.
 func (s *Server) handleDeviceEvents(w http.ResponseWriter, r *http.Request) {
 	id, err := pathID(r, "id")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid device id")
 		return
 	}
+	if _, err := s.store.GetDevice(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "device not found")
+			return
+		}
+		s.log.Error("list device events: device lookup", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to load device")
+		return
+	}
 	limit := 100
 	if q := r.URL.Query().Get("limit"); q != "" {
-		if v, err := strconv.Atoi(q); err == nil {
+		if v, err := strconv.Atoi(q); err == nil && v > 0 {
 			limit = v
 		}
 	}
-	events, err := s.store.ListDeviceEvents(r.Context(), id, limit)
+	if limit > 500 {
+		limit = 500
+	}
+	var before, offset int64
+	if q := r.URL.Query().Get("before"); q != "" {
+		if v, err := strconv.ParseInt(q, 10, 64); err == nil && v > 0 {
+			before = v
+		}
+	}
+	if q := r.URL.Query().Get("offset"); q != "" {
+		if v, err := strconv.ParseInt(q, 10, 64); err == nil && v > 0 {
+			offset = v
+		}
+	}
+	events, err := s.store.ListDeviceEventsPage(r.Context(), id, limit, before, offset)
 	if err != nil {
 		s.log.Error("list device events", "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to list device events")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"events": events, "count": len(events)})
+	total, err := s.store.CountDeviceEvents(r.Context(), id)
+	if err != nil {
+		s.log.Warn("count device events", "err", err)
+	}
+	resp := map[string]any{"events": events, "count": len(events), "total": total}
+	if len(events) > 0 {
+		// next_before is the cursor to pass as ?before= for the next older page.
+		resp["next_before"] = events[len(events)-1].ID
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleDeviceIPs returns the IP history for a device.
+func (s *Server) handleDeviceIPs(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid device id")
+		return
+	}
+	if _, err := s.store.GetDevice(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "device not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to load device")
+		return
+	}
+	ips, err := s.store.ListDeviceIPs(r.Context(), id)
+	if err != nil {
+		s.log.Error("list device ips", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to list ip history")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ips": ips, "count": len(ips)})
+}
+
+// exportDevice is the JSON export row (device fields plus its IP history).
+type exportDevice struct {
+	scanner.Device
+	IPs []store.IPHistoryEntry `json:"ip_history,omitempty"`
+}
+
+// handleExportDevices exports all devices as CSV (?format=csv, default) or
+// JSON (?format=json). CSV columns: mac,ip,hostname,name,note,vendor,type,
+// online,is_gateway,services,first_seen,last_seen,online_since,disconnects,
+// uptime_seconds,current_uptime_seconds,type_source.
+func (s *Server) handleExportDevices(w http.ResponseWriter, r *http.Request) {
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	if format == "" {
+		format = "csv"
+	}
+	devices, err := s.store.ListDevices(r.Context())
+	if err != nil {
+		s.log.Error("export devices", "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to list devices")
+		return
+	}
+	switch format {
+	case "json":
+		rows := make([]exportDevice, 0, len(devices))
+		for _, d := range devices {
+			ed := exportDevice{Device: d}
+			if ips, ierr := s.store.ListDeviceIPs(r.Context(), d.ID); ierr == nil {
+				ed.IPs = ips
+			}
+			rows = append(rows, ed)
+		}
+		w.Header().Set("Content-Disposition", `attachment; filename="lantern-devices.json"`)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"exported_at": nowRFC3339(),
+			"count":       len(rows),
+			"devices":     rows,
+		})
+	case "csv":
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="lantern-devices.csv"`)
+		w.Header().Set("Cache-Control", "no-store")
+		cw := csv.NewWriter(w)
+		_ = cw.Write([]string{
+			"mac", "ip", "hostname", "name", "note", "vendor", "type", "online", "is_gateway",
+			"services", "first_seen", "last_seen", "online_since", "disconnects",
+			"uptime_seconds", "current_uptime_seconds", "type_source",
+		})
+		for _, d := range devices {
+			svcs, _ := json.Marshal(d.Services)
+			_ = cw.Write([]string{
+				d.MAC, d.IP, d.Hostname, d.Name, d.Note, d.Vendor, string(d.Type),
+				strconv.FormatBool(d.Online), strconv.FormatBool(d.IsGateway),
+				string(svcs), strconv.FormatInt(d.FirstSeen, 10), strconv.FormatInt(d.LastSeen, 10),
+				strconv.FormatInt(d.OnlineSince, 10), strconv.Itoa(d.Disconnects),
+				strconv.FormatInt(d.UptimeSeconds, 10), strconv.FormatInt(d.CurrentUptimeSeconds, 10),
+				d.TypeSource,
+			})
+		}
+		cw.Flush()
+		if err := cw.Error(); err != nil {
+			s.log.Warn("export csv flush", "err", err)
+		}
+	default:
+		writeError(w, http.StatusBadRequest, "unsupported format (use csv or json)")
+	}
 }
 
 func pathID(r *http.Request, name string) (int64, error) {

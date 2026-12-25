@@ -60,9 +60,14 @@ export default function App() {
         }
       }
       if (ev.type === 'device') {
-        const payload = ev.payload as Device | undefined
-        if (payload && typeof payload.id === 'number' && payload.mac) {
-          toast.push(`设备状态更新：${deviceTitle(payload)}`, 'success')
+        const payload = ev.payload as { id?: number; reason?: string; device?: Device } | undefined
+        if (payload?.device && typeof payload.device.id === 'number' && payload.device.mac) {
+          const d = payload.device
+          if (payload.reason === 'online' || payload.reason === 'offline') {
+            toast.push(`设备${payload.reason === 'online' ? '上线' : '离线'}：${deviceTitle(d)}`, 'info')
+          } else {
+            toast.push(`设备状态更新：${deviceTitle(d)}`, 'success')
+          }
         }
       }
     },
@@ -100,14 +105,15 @@ export default function App() {
     async (device: Device) => {
       try {
         const res = await wakeOnLan(device.id)
-        if (res.placeholder) {
-          toast.push(`Wake-on-LAN（占位）：已请求唤醒 ${deviceTitle(device)}，Magic Packet 将在 Phase 1 实现`, 'info')
-        } else {
+        if (res.ok) {
           toast.push(`已发送 Wake-on-LAN 到 ${device.mac}`, 'success')
           void queryClient.invalidateQueries({ queryKey: queryKeys.devices })
+        } else {
+          toast.push(`Wake-on-LAN 失败：${res.error ?? '未知错误'}`, 'warn')
         }
-      } catch {
-        toast.push(`Wake-on-LAN（占位）：${deviceTitle(device)} 的魔术包将在 Phase 1 实现`, 'info')
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : '未知错误'
+        toast.push(`Wake-on-LAN 失败：${deviceTitle(device)}（${detail}）`, 'warn')
       }
     },
     [queryClient, toast],

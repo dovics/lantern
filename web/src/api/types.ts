@@ -21,6 +21,12 @@ export interface Device {
   services: string[]
   first_seen: number
   last_seen: number
+  // Phase 1 statistics (present on real backend responses).
+  online_since?: number
+  disconnects?: number
+  uptime_seconds?: number
+  current_uptime_seconds?: number
+  type_source?: string
 }
 
 export interface NotificationItem {
@@ -63,6 +69,49 @@ export interface PortMappingsResponse {
   count: number
 }
 
+export interface Capability {
+  available: boolean
+  reason?: string
+}
+
+export interface Capabilities {
+  arp: Capability
+  icmp: Capability
+  neighbor: Capability
+  mdns: Capability
+  ssdp: Capability
+  tcp_probe: Capability
+  upnp: Capability
+  raw_sockets: boolean
+  degraded: boolean
+  reasons?: string[]
+}
+
+export interface InterfaceSummary {
+  name: string
+  ip: string
+  subnet: string
+  broadcast: string
+  gateway: string
+  mac: string
+}
+
+export interface ScanStatus {
+  running: boolean
+  scan_id?: number
+  phase?: string
+  trigger?: string
+  started_at?: string
+  finished_at?: string
+  last_scan_at?: string
+  last_duration_ms?: number
+  last_found: number
+  last_new: number
+  last_error?: string
+  next_probe_at?: string
+  probe_interval_sec: number
+}
+
 export interface HealthResponse {
   status: string
   service: string
@@ -70,6 +119,12 @@ export interface HealthResponse {
   uptime_sec: number
   subscribers: number
   time: number
+  degraded?: boolean
+  capabilities?: Capabilities
+  port?: string
+  interface?: InterfaceSummary
+  scan?: ScanStatus
+  version?: string
 }
 
 export interface DeviceEvent {
@@ -77,11 +132,12 @@ export interface DeviceEvent {
   device_id: number
   kind: string
   detail: string
+  meta?: string
   occurred_at: number
 }
 
 export interface LanternEvent {
-  type: 'notification' | 'device' | 'public_ip' | 'heartbeat' | string
+  type: 'notification' | 'device' | 'scan' | 'public_ip' | 'heartbeat' | string
   payload?: unknown
   at: number
 }
