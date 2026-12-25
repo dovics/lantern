@@ -1,5 +1,16 @@
-import { List, Map as MapIcon, Network, Settings, SlidersHorizontal } from 'lucide-react'
+import {
+  Activity,
+  AlertTriangle,
+  Globe,
+  List,
+  Network,
+  Radar,
+  Settings,
+  SlidersHorizontal,
+} from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
+import type { ScanStatus } from '../api/types'
+import { parseServerTime, relativeFromDate, scanPhaseLabel } from '../lib/deviceMeta'
 
 export type ViewKey = 'topology' | 'devices' | 'upnp' | 'settings'
 
@@ -15,11 +26,17 @@ interface SidebarProps {
   onChange: (key: ViewKey) => void
   deviceCount: number
   unread: number
+  scan?: ScanStatus
+  degraded?: boolean
+  publicIp?: string
 }
 
-export function Sidebar({ active, onChange, deviceCount, unread }: SidebarProps) {
+export function Sidebar({ active, onChange, deviceCount, unread, scan, degraded, publicIp }: SidebarProps) {
+  const running = scan?.running ?? false
+  const lastDate = parseServerTime(scan?.last_scan_at)
+
   return (
-    <nav className="glass flex w-[68px] shrink-0 flex-col items-center gap-1.5 rounded-2xl py-4 xl:w-[188px] xl:items-stretch xl:px-3">
+    <nav className="glass flex w-[68px] shrink-0 flex-col items-center gap-1.5 rounded-2xl py-4 xl:w-[204px] xl:items-stretch xl:px-3">
       <div className="mb-2 hidden px-2 text-[10px] font-semibold tracking-[0.2em] text-slate-500 uppercase xl:block">
         导航
       </div>
@@ -32,6 +49,8 @@ export function Sidebar({ active, onChange, deviceCount, unread }: SidebarProps)
             type="button"
             onClick={() => onChange(v.key)}
             title={v.label}
+            aria-label={v.label}
+            aria-current={isActive ? 'page' : undefined}
             className={[
               'group relative flex items-center gap-3 rounded-xl px-3 py-2.5 transition-all',
               'justify-center xl:justify-start',
@@ -60,12 +79,43 @@ export function Sidebar({ active, onChange, deviceCount, unread }: SidebarProps)
 
       <div className="flex-1" />
 
-      <div className="hidden rounded-xl border border-white/6 bg-white/[0.02] px-3 py-2.5 text-[10.5px] leading-relaxed text-slate-500 xl:block">
-        <div className="mb-1 flex items-center gap-1.5 text-slate-400">
-          <MapIcon size={12} />
-          <span>Phase 1 骨架</span>
+      {/* Compact live status card */}
+      <div className="hidden w-full flex-col gap-1.5 rounded-xl border border-white/6 bg-white/[0.02] px-3 py-2.5 text-[10.5px] leading-relaxed text-slate-500 xl:flex">
+        <div className="flex items-center gap-1.5 text-slate-300">
+          {running ? (
+            <Radar size={12} className="animate-spin text-cyan-300 [animation-duration:2.6s]" />
+          ) : (
+            <Activity size={12} className="text-slate-400" />
+          )}
+          {running ? (
+            <span className="truncate text-cyan-200">扫描中 · {scanPhaseLabel(scan?.phase)}</span>
+          ) : lastDate ? (
+            <span className="truncate">上次扫描 {relativeFromDate(lastDate)}</span>
+          ) : (
+            <span className="truncate">等待首轮扫描</span>
+          )}
         </div>
-        发现 / 探活 / UPnP 将在后续接入。
+        {!running && scan?.last_scan_at && (
+          <div className="flex items-center justify-between text-[10px] text-slate-600">
+            <span>发现 {scan.last_found}</span>
+            {scan.last_new > 0 && <span className="text-emerald-300/80">新 {scan.last_new}</span>}
+            <span>探活 {scan.probe_interval_sec}s</span>
+          </div>
+        )}
+        {degraded && (
+          <div className="flex items-center gap-1 rounded-lg border border-amber-300/25 bg-amber-400/10 px-2 py-1 text-amber-200">
+            <AlertTriangle size={11} className="shrink-0" />
+            <span className="truncate">能力降级</span>
+          </div>
+        )}
+        <div className="flex items-center gap-1.5 text-[10px] text-slate-500">
+          <Globe size={11} className="shrink-0" />
+          <span className="truncate font-mono">{publicIp || '公网 IP 未知'}</span>
+        </div>
+      </div>
+
+      <div className="rounded-xl border border-white/6 bg-white/[0.02] px-2.5 py-2 text-[10px] leading-relaxed text-slate-500 xl:hidden" title="LANtern Phase 1">
+        <Network size={12} />
       </div>
     </nav>
   )

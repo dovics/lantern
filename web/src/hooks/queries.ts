@@ -1,19 +1,34 @@
-import { useQuery } from '@tanstack/react-query'
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import {
+  ApiError,
   fetchDeviceEvents,
+  fetchDeviceIPs,
   fetchDevices,
   fetchHealth,
   fetchNotifications,
   fetchPortMappings,
+  fetchScanStatus,
+  fetchSettings,
+  fetchSystem,
 } from '../api/client'
 
 export const queryKeys = {
   devices: ['devices'] as const,
   notifications: ['notifications'] as const,
   health: ['health'] as const,
+  system: ['system'] as const,
+  scan: ['scan-status'] as const,
   portMappings: ['port-mappings'] as const,
   deviceEvents: ['device-events'] as const,
   deviceEventsFor: (id: number) => ['device-events', id] as const,
+  deviceIPs: ['device-ips'] as const,
+  deviceIPsFor: (id: number) => ['device-ips', id] as const,
+  settings: ['settings'] as const,
+}
+
+/** True when a query failed because the backend could not be reached at all. */
+export function isUnreachableError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 0
 }
 
 export function useDevicesQuery() {
@@ -21,7 +36,7 @@ export function useDevicesQuery() {
     queryKey: queryKeys.devices,
     queryFn: fetchDevices,
     refetchInterval: 30_000,
-    staleTime: 10_000,
+    staleTime: 8_000,
     retry: 1,
   })
 }
@@ -40,8 +55,29 @@ export function useHealthQuery() {
   return useQuery({
     queryKey: queryKeys.health,
     queryFn: fetchHealth,
-    refetchInterval: 60_000,
+    refetchInterval: 30_000,
     retry: 1,
+  })
+}
+
+/** /api/system is the aggregate status endpoint (network, upnp, scan, caps). */
+export function useSystemQuery() {
+  return useQuery({
+    queryKey: queryKeys.system,
+    queryFn: fetchSystem,
+    refetchInterval: 30_000,
+    staleTime: 8_000,
+    retry: 1,
+  })
+}
+
+export function useScanStatusQuery() {
+  return useQuery({
+    queryKey: queryKeys.scan,
+    queryFn: fetchScanStatus,
+    refetchInterval: (query) => (query.state.data?.running ? 1_500 : 20_000),
+    staleTime: 1_000,
+    retry: 0,
   })
 }
 
@@ -50,16 +86,43 @@ export function usePortMappingsQuery() {
     queryKey: queryKeys.portMappings,
     queryFn: fetchPortMappings,
     refetchInterval: 60_000,
+    retry: 0,
+  })
+}
+
+export function useSettingsQuery() {
+  return useQuery({
+    queryKey: queryKeys.settings,
+    queryFn: fetchSettings,
     retry: 1,
   })
 }
 
 export function useDeviceEventsQuery(id: number | null) {
-  return useQuery({
+  return useInfiniteQuery({
     queryKey: queryKeys.deviceEventsFor(id ?? 0),
-    queryFn: () => fetchDeviceEvents(id as number),
+    queryFn: ({ pageParam }) =>
+      fetchDeviceEvents(id as number, { limit: 30, before: pageParam || undefined }),
+    initialPageParam: 0,
+    getNextPageParam: (lastPage, allPages) => {
+      if (!lastPage.next_before || lastPage.events.length === 0) return undefined
+      const loaded = allPages.reduce((n, p) => n + p.events.length, 0)
+      // Stop once every event the server knows about has been delivered.
+      if (loaded >= lastPage.total) return undefined
+      return lastPage.next_before
+    },
     enabled: id != null,
     staleTime: 5_000,
+    retry: 0,
+  })
+}
+
+export function useDeviceIPsQuery(id: number | null) {
+  return useQuery({
+    queryKey: queryKeys.deviceIPsFor(id ?? 0),
+    queryFn: () => fetchDeviceIPs(id as number),
+    enabled: id != null,
+    staleTime: 30_000,
     retry: 0,
   })
 }

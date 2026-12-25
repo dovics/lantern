@@ -1,9 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import type { Device, LanternEvent } from './api/types'
-import { exportDevices, refreshScan, updateDevice, wakeOnLan } from './api/client'
+import { AnimatePresence, motion } from 'framer-motion'
+import type {
+  Device,
+  DeviceEventPayload,
+  DeviceType,
+  LanternEvent,
+  NotificationEventPayload,
+  NotificationItem,
+  PublicIpEventPayload,
+  ScanEventPayload,
+  ScanStatus,
+} from './api/types'
+import { ApiError, downloadDevicesExport, triggerScan, updateDevice, wakeOnLan } from './api/client'
 import { DeviceListView } from './components/DeviceListView'
+import { DegradedBanner } from './components/DegradedBanner'
 import { HistoryDrawer } from './components/HistoryDrawer'
+import { NavProvider, type NotificationTarget, useNav } from './components/NavContext'
 import { NotificationBell } from './components/NotificationBell'
 import { PortMappingsView } from './components/PortMappingsView'
 import { RenameDialog } from './components/RenameDialog'
@@ -12,66 +25,252 @@ import { Sidebar, type ViewKey } from './components/Sidebar'
 import { TopBar } from './components/TopBar'
 import { TopologyView } from './components/TopologyView'
 import { useToast } from './components/Toast'
-import { queryKeys, useDevicesQuery, useHealthQuery, useNotificationsQuery } from './hooks/queries'
+import {
+  queryKeys,
+  useDevicesQuery,
+  useHealthQuery,
+  useNotificationsQuery,
+  useScanStatusQuery,
+  useSettingsQuery,
+  useSystemQuery,
+} from './hooks/queries'
 import { useLanternEvents, type SseStatus } from './hooks/useLanternEvents'
 import type { LayoutMode } from './lib/layout'
 import { deviceTitle } from './lib/deviceMeta'
+import { MOCK_DEVICES } from './lib/mock'
+
+function readBoolSetting(settings: Record<string, string> | undefined, key: string): boolean {
+  const v = settings?.[key]
+  if (v === undefined) return true
+  return v === 'true' || v === '1' || v === 'on'
+}
 
 export default function App() {
+  return <AppShell />
+}
+
+function AppShell() {
+  const [view, setView] = useState<ViewKey>('topology')
+  const [focusRequest, setFocusRequest] = useState<{ deviceId: number; key: number } | null>(null)
+
+  const openDevice = useCallback((t: NotificationTarget) => {
+    if (t.view) setView(t.view)
+    if (t.deviceId != null) setFocusRequest({ deviceId: t.deviceId, key: Date.now() })
+  }, [])
+
+  return (
+    <NavProvider onOpenDevice={openDevice}>
+      <AppInner view={view} setView={setView} focusRequest={focusRequest} />
+    </NavProvider>
+  )
+}
+
+function AppInner({
+  view,
+  setView,
+  focusRequest,
+}: {
+  view: ViewKey
+  setView: (v: ViewKey) => void
+  focusRequest: { deviceId: number; key: number } | null
+}) {
   const toast = useToast()
+  const nav = useNav()
   const queryClient = useQueryClient()
 
-  const [view, setView] = useState<ViewKey>('topology')
   const [layoutMode, setLayoutMode] = useState<LayoutMode>('radial')
   const [renameTarget, setRenameTarget] = useState<Device | null>(null)
   const [historyTarget, setHistoryTarget] = useState<Device | null>(null)
   const [prefillDevice, setPrefillDevice] = useState<Device | null>(null)
-  const [localPatch, setLocalPatch] = useState<Record<number, { name: string; note: string }>>({})
+  const [localPatch, setLocalPatch] = useState<Record<number, { name: string; note: string; type: DeviceType }>>({})
   const [liveUnread, setLiveUnread] = useState(0)
+  const [liveNotifications, setLiveNotifications] = useState<NotificationItem[]>([])
   const [sseStatus, setSseStatus] = useState<SseStatus>('connecting')
+  const [pulseKeys, setPulseKeys] = useState<Record<number, number>>({})
+  const [scanPatch, setScanPatch] = useState<Partial<ScanStatus> | null>(null)
+  const [scanBusy, setScanBusy] = useState(false)
+  const [publicIpFlash, setPublicIpFlash] = useState(false)
+  const publicIpPrev = useRef<string | undefined>(undefined)
+  void nav
 
   const devicesQuery = useDevicesQuery()
   const healthQuery = useHealthQuery()
+  const systemQuery = useSystemQuery()
+  const scanQuery = useScanStatusQuery()
   const notificationsQuery = useNotificationsQuery()
+  const settingsQuery = useSettingsQuery()
 
-  const rawDevices = devicesQuery.data?.devices ?? []
-  const demo = devicesQuery.data?.demo ?? false
+  // Backend unreachable (network error, status 0) = demo fallback (mock).
+  // An empty device list from a reachable backend is a REAL empty state.
+  const demo = devicesQuery.isError && devicesQuery.error instanceof ApiError && devicesQuery.error.status === 0
+  const rawDevices = useMemo<Device[]>(() => {
+    if (demo) return MOCK_DEVICES
+    return devicesQuery.data ?? []
+  }, [demo, devicesQuery.data])
+  const empty = !demo && !devicesQuery.isLoading && !devicesQuery.isError && rawDevices.length === 0
+  const loading = devicesQuery.isLoading && !demo
+  const loadError =
+    devicesQuery.isError && !demo
+      ? devicesQuery.error instanceof Error
+        ? devicesQuery.error.message
+        : '无法读取设备列表'
+      : null
 
-  // Apply optimistic local patches (used when the backend is unreachable and
-  // the rename only lives in memory).
   const devices = useMemo(
     () =>
       rawDevices.map((d) => {
         const patch = localPatch[d.id]
-        return patch ? { ...d, name: patch.name, note: patch.note } : d
+        return patch ? { ...d, name: patch.name, note: patch.note, type: patch.type } : d
       }),
     [rawDevices, localPatch],
   )
+
+  const settings = settingsQuery.data
+
+  // --- effective scan status: live SSE patch over polled data ---
+  const baseScan: ScanStatus | undefined = scanQuery.data ?? systemQuery.data?.scan ?? healthQuery.data?.scan
+  const scan: ScanStatus | undefined = useMemo(() => {
+    if (!baseScan && !scanPatch) return undefined
+    return {
+      running: false,
+      last_found: 0,
+      last_new: 0,
+      probe_interval_sec: 0,
+      ...(baseScan ?? {}),
+      ...(scanPatch ?? {}),
+    }
+  }, [baseScan, scanPatch])
+
+  const capabilities = systemQuery.data?.capabilities ?? healthQuery.data?.capabilities
+  const degraded = systemQuery.data?.degraded ?? healthQuery.data?.degraded ?? capabilities?.degraded ?? false
+
+  const publicIp = systemQuery.data?.network?.public_ip || systemQuery.data?.public_ip || undefined
+  const publicIpSince =
+    systemQuery.data?.network?.public_ip_since || systemQuery.data?.upnp?.public_ip_since || undefined
+
+  // Flash the public IP chip when a new IP arrives.
+  useEffect(() => {
+    if (!publicIp) return
+    if (publicIpPrev.current && publicIpPrev.current !== publicIp) {
+      setPublicIpFlash(true)
+      window.setTimeout(() => setPublicIpFlash(false), 6000)
+    }
+    publicIpPrev.current = publicIp
+  }, [publicIp])
 
   // --- SSE ---
   const onEvent = useCallback(
     (ev: LanternEvent) => {
       if (ev.type === 'notification') {
-        const payload = ev.payload as { title?: string; body?: string; read_all?: number; read_id?: number } | undefined
-        if (payload?.read_all !== undefined || payload?.read_id !== undefined) return
-        if (payload?.title) {
-          toast.push(payload.body ? `${payload.title}：${payload.body}` : payload.title, 'info')
-          setLiveUnread((n) => n + 1)
+        const payload = ev.payload as NotificationEventPayload | undefined
+        if (!payload || typeof payload !== 'object') return
+        if ('read_all' in payload && payload.read_all !== undefined) {
+          setLiveNotifications([])
+          return
         }
+        if ('read_id' in payload && payload.read_id !== undefined) return
+        const n = payload as NotificationItem
+        if (typeof n.id !== 'number' || !n.title) return
+        setLiveNotifications((prev) => [n, ...prev.filter((x) => x.id !== n.id)].slice(0, 20))
+        setLiveUnread((u) => u + 1)
+        const allowed =
+          n.kind === 'new_device'
+            ? readBoolSetting(settings, 'notify.new_device')
+            : n.kind === 'public_ip'
+              ? readBoolSetting(settings, 'notify.public_ip')
+              : n.kind === 'upnp'
+                ? readBoolSetting(settings, 'notify.upnp')
+                : true
+        if (allowed) {
+          toast.push(n.body ? `${n.title}：${n.body}` : n.title, 'info')
+        }
+        return
       }
       if (ev.type === 'device') {
-        const payload = ev.payload as { id?: number; reason?: string; device?: Device } | undefined
-        if (payload?.device && typeof payload.device.id === 'number' && payload.device.mac) {
-          const d = payload.device
+        const payload = ev.payload as DeviceEventPayload | undefined
+        if (!payload) return
+        if (payload.deleted_id != null) {
+          const deleted = payload.deleted_id
+          setLocalPatch((prev) => {
+            const next = { ...prev }
+            delete next[deleted]
+            return next
+          })
+          return
+        }
+        const d = payload.device
+        if (d && typeof d.id === 'number') {
+          setPulseKeys((prev) => ({ ...prev, [d.id]: (prev[d.id] ?? 0) + 1 }))
           if (payload.reason === 'online' || payload.reason === 'offline') {
-            toast.push(`设备${payload.reason === 'online' ? '上线' : '离线'}：${deviceTitle(d)}`, 'info')
-          } else {
-            toast.push(`设备状态更新：${deviceTitle(d)}`, 'success')
+            if (readBoolSetting(settings, 'notify.device_status')) {
+              toast.push(`设备${payload.reason === 'online' ? '上线' : '离线'}：${deviceTitle(d)}`, 'info')
+            }
+          } else if (payload.reason === 'create') {
+            toast.push(`发现新设备：${deviceTitle(d)}（${d.ip || d.mac}）`, 'success')
           }
         }
+        return
+      }
+      if (ev.type === 'scan') {
+        const p = (ev.payload ?? {}) as ScanEventPayload
+        if (!p || typeof p !== 'object') return
+        setScanPatch((prev) => {
+          const next: Partial<ScanStatus> = { ...(prev ?? {}) }
+          if (p.running !== undefined) next.running = p.running
+          if (p.phase !== undefined) next.phase = p.phase
+          if (p.scan_id !== undefined) next.scan_id = p.scan_id
+          if (p.trigger !== undefined) next.trigger = p.trigger
+          if (p.found !== undefined) next.last_found = p.found
+          if (p.new !== undefined) next.last_new = p.new
+          if (p.duration_ms !== undefined) next.last_duration_ms = p.duration_ms
+          if (p.running === true) {
+            next.started_at = new Date().toISOString()
+            next.last_error = undefined
+          }
+          if (p.running === false) {
+            next.finished_at = new Date().toISOString()
+            next.last_scan_at = new Date().toISOString()
+          }
+          return next
+        })
+        if (p.running === false) {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.scan })
+          void queryClient.invalidateQueries({ queryKey: queryKeys.devices })
+          if (p.found !== undefined) {
+            toast.push(
+              `扫描完成：发现 ${p.found} 台${p.new ? `，新增 ${p.new} 台` : ''}${p.duration_ms ? ` · ${(p.duration_ms / 1000).toFixed(1)}s` : ''}`,
+              p.new ? 'success' : 'info',
+            )
+          }
+        } else if (p.running === true && p.trigger === 'manual' && p.phase === 'neighbor' && p.scan_id) {
+          toast.push(`手动扫描已开始（#${p.scan_id}）`, 'info')
+        }
+        return
+      }
+      if (ev.type === 'public_ip') {
+        const p = (ev.payload ?? {}) as PublicIpEventPayload
+        if (p.ip) {
+          setPublicIpFlash(true)
+          window.setTimeout(() => setPublicIpFlash(false), 6000)
+          if (readBoolSetting(settings, 'notify.public_ip')) {
+            toast.push(p.prev_ip ? `公网 IP 变化：${p.prev_ip} → ${p.ip}` : `公网 IP：${p.ip}`, 'warn')
+          }
+        }
+        void queryClient.invalidateQueries({ queryKey: queryKeys.system })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.health })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.notifications })
+        return
+      }
+      if (ev.type === 'hello') {
+        // After a (re)connect, re-sync everything the stream may have missed.
+        void queryClient.invalidateQueries({ queryKey: queryKeys.devices })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.scan })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.system })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.notifications })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.health })
       }
     },
-    [toast],
+    [queryClient, settings, toast],
   )
 
   useLanternEvents({ onEvent, onStatus: setSseStatus })
@@ -79,12 +278,20 @@ export default function App() {
   // Clear SSE-bumped unread count once the notification query refetches.
   useEffect(() => {
     setLiveUnread(0)
+    setLiveNotifications([])
   }, [notificationsQuery.dataUpdatedAt])
+
+  // Clear stale scan patch once the server poll agrees (not running anymore).
+  useEffect(() => {
+    if (scanPatch && scanQuery.data && scanPatch.running === false && scanQuery.data.running === false) {
+      setScanPatch(null)
+    }
+  }, [scanPatch, scanQuery.data])
 
   // --- actions ---
   const renameMutation = useMutation({
-    mutationFn: ({ id, name, note }: { id: number; name: string; note: string }) =>
-      updateDevice(id, { name, note }),
+    mutationFn: ({ id, patch }: { id: number; patch: { name: string; note: string; type: DeviceType } }) =>
+      updateDevice(id, patch),
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.devices }),
   })
 
@@ -103,10 +310,18 @@ export default function App() {
 
   const handleWake = useCallback(
     async (device: Device) => {
+      if (demo) {
+        toast.push('演示模式：无法发送真实 Wake-on-LAN 魔术包', 'warn')
+        return
+      }
       try {
         const res = await wakeOnLan(device.id)
         if (res.ok) {
-          toast.push(`已发送 Wake-on-LAN 到 ${device.mac}`, 'success')
+          const targets = res.targets ?? res.broadcast ?? []
+          toast.push(
+            `已发送 Wake-on-LAN 魔术包 → ${device.mac}${targets.length ? `（广播 ${targets.join('、')}）` : ''}`,
+            'success',
+          )
           void queryClient.invalidateQueries({ queryKey: queryKeys.devices })
         } else {
           toast.push(`Wake-on-LAN 失败：${res.error ?? '未知错误'}`, 'warn')
@@ -116,26 +331,56 @@ export default function App() {
         toast.push(`Wake-on-LAN 失败：${deviceTitle(device)}（${detail}）`, 'warn')
       }
     },
-    [queryClient, toast],
+    [demo, queryClient, toast],
   )
 
-  // Quick WOL action from the node hover button.
+  // Quick WOL / history actions from node hover buttons.
   useEffect(() => {
     const onWolEvent = (e: Event) => {
       const d = (e as CustomEvent<Device>).detail
       if (d) void handleWake(d)
     }
+    const onHistoryEvent = (e: Event) => {
+      const d = (e as CustomEvent<Device>).detail
+      if (d) setHistoryTarget(d)
+    }
     window.addEventListener('lantern:wol', onWolEvent)
-    return () => window.removeEventListener('lantern:wol', onWolEvent)
+    window.addEventListener('lantern:history', onHistoryEvent)
+    return () => {
+      window.removeEventListener('lantern:wol', onWolEvent)
+      window.removeEventListener('lantern:history', onHistoryEvent)
+    }
   }, [handleWake])
 
-  const handleAddPortMapping = useCallback(
-    (device: Device) => {
-      setPrefillDevice(device)
-      setView('upnp')
+  const handleSetType = useCallback(
+    async (device: Device, type: DeviceType) => {
+      if (device.type === type) return
+      if (demo) {
+        setLocalPatch((prev) => ({
+          ...prev,
+          [device.id]: {
+            name: prev[device.id]?.name ?? device.name,
+            note: prev[device.id]?.note ?? device.note,
+            type,
+          },
+        }))
+        toast.push(`演示模式：已在本地修改 ${deviceTitle(device)} 类型为 ${type}`, 'warn')
+        return
+      }
+      try {
+        await renameMutation.mutateAsync({ id: device.id, patch: { name: device.name, note: device.note, type } })
+        toast.push(`已将 ${deviceTitle(device)} 类型设为「${type}」并固定`, 'success')
+      } catch (err) {
+        toast.push(`修改类型失败：${err instanceof Error ? err.message : '未知错误'}`, 'warn')
+      }
     },
-    [],
+    [demo, renameMutation, toast],
   )
+
+  const handleAddPortMapping = useCallback((device: Device) => {
+    setPrefillDevice(device)
+    setView('upnp')
+  }, [setView])
 
   // Leaving the UPnP tab clears the one-shot prefill so the form starts fresh
   // next time.
@@ -144,30 +389,67 @@ export default function App() {
   }, [view, prefillDevice])
 
   const handleRefreshScan = useCallback(async () => {
-    const res = await refreshScan()
-    toast.push(res.message, 'info')
-    void queryClient.invalidateQueries({ queryKey: queryKeys.devices })
-  }, [queryClient, toast])
+    if (demo) {
+      toast.push('演示模式：无法触发真实扫描', 'warn')
+      return
+    }
+    setScanBusy(true)
+    try {
+      const res = await triggerScan()
+      if (res.scan_id) {
+        setScanPatch({
+          running: true,
+          scan_id: res.scan_id,
+          phase: 'neighbor',
+          trigger: 'manual',
+          started_at: new Date().toISOString(),
+        })
+      }
+      const st = res.status
+      toast.push(
+        res.accepted === false
+          ? '已有扫描在进行中，已排队一次'
+          : `手动扫描已开始${res.scan_id ? `（#${res.scan_id}）` : ''}${st?.probe_interval_sec ? ` · 探活间隔 ${st.probe_interval_sec}s` : ''}`,
+        'info',
+      )
+      void queryClient.invalidateQueries({ queryKey: queryKeys.scan })
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : '未知错误'
+      toast.push(`无法触发扫描：${detail}`, 'warn')
+    } finally {
+      window.setTimeout(() => setScanBusy(false), 400)
+    }
+  }, [demo, queryClient, toast])
 
-  const handleExport = useCallback(async () => {
-    await exportDevices(devices)
-    toast.push(`已导出 ${devices.length} 台设备为 JSON`, 'success')
-  }, [devices, toast])
-
-  const handleSaveRename = useCallback(
-    async (device: Device, name: string, note: string) => {
-      // Optimistically patch local state so the change is always visible.
-      setLocalPatch((prev) => ({ ...prev, [device.id]: { name, note } }))
+  const handleExport = useCallback(
+    async (format: 'csv' | 'json') => {
       try {
-        await renameMutation.mutateAsync({ id: device.id, name, note })
-        setRenameTarget(null)
-        toast.push(`已更新 ${name || device.hostname || device.ip}`, 'success')
-      } catch {
-        setRenameTarget(null)
-        toast.push('后端不可达：修改仅保存在当前页面（演示模式）', 'warn')
+        const count = await downloadDevicesExport(format, demo ? devices : undefined)
+        toast.push(`已导出 ${count} 台设备为 ${format.toUpperCase()}`, 'success')
+      } catch (err) {
+        toast.push(`导出失败：${err instanceof Error ? err.message : '未知错误'}`, 'warn')
       }
     },
-    [renameMutation, toast],
+    [demo, devices, toast],
+  )
+
+  const handleSaveRename = useCallback(
+    async (device: Device, patch: { name: string; note: string; type: DeviceType }) => {
+      if (demo) {
+        setLocalPatch((prev) => ({ ...prev, [device.id]: patch }))
+        setRenameTarget(null)
+        toast.push('演示模式：修改仅保存在当前页面', 'warn')
+        return
+      }
+      try {
+        await renameMutation.mutateAsync({ id: device.id, patch })
+        setRenameTarget(null)
+        toast.push(`已更新 ${patch.name || device.hostname || device.ip}`, 'success')
+      } catch (err) {
+        toast.push(`保存失败：${err instanceof Error ? err.message : '未知错误'}`, 'warn')
+      }
+    },
+    [demo, renameMutation, toast],
   )
 
   const onlineCount = devices.filter((d) => d.online).length
@@ -182,20 +464,49 @@ export default function App() {
     }
   }, [demo])
 
+  const unreadCount = Math.max(
+    notificationsQuery.data?.unread ?? 0,
+    liveUnread,
+  )
+
   return (
     <div className="relative flex h-full flex-col gap-3 overflow-hidden p-3 text-slate-200">
       {/* Full-page ambient backdrop */}
       <div className="pointer-events-none fixed inset-0 -z-10 bg-[radial-gradient(ellipse_at_top,rgba(30,58,138,0.28),transparent_55%),radial-gradient(ellipse_at_bottom_right,rgba(8,145,178,0.14),transparent_50%)]" />
 
       <TopBar
-        onlineCount={onlineCount}
-        totalCount={devices.length}
+        onlineCount={demo ? devices.filter((d) => d.online).length : (systemQuery.data?.online_count ?? onlineCount)}
+        totalCount={demo ? devices.length : (systemQuery.data?.device_count ?? devices.length)}
         sseStatus={sseStatus}
-        actions={<NotificationBell liveUnread={liveUnread > 0 ? liveUnread : null} />}
+        publicIp={demo ? undefined : publicIp}
+        publicIpSince={demo ? undefined : publicIpSince}
+        publicIpFlash={publicIpFlash}
+        degraded={demo ? false : degraded}
+        scan={demo ? undefined : scan}
+        scanRunning={scan?.running ?? false}
+        scanPhase={scan?.phase}
+        scanBusy={scanBusy}
+        onRefreshScan={() => void handleRefreshScan()}
+        actions={
+          <NotificationBell
+            liveUnread={liveUnread > 0 ? liveUnread : null}
+            liveItems={liveNotifications}
+          />
+        }
       />
 
+      {!demo && <DegradedBanner capabilities={capabilities} degraded={degraded} />}
+
       <div className="flex min-h-0 flex-1 gap-3">
-        <Sidebar active={view} onChange={setView} deviceCount={devices.length} unread={0} />
+        <Sidebar
+          active={view}
+          onChange={setView}
+          deviceCount={devices.length}
+          unread={unreadCount}
+          scan={demo ? undefined : scan}
+          degraded={demo ? false : degraded}
+          publicIp={demo ? undefined : publicIp}
+        />
 
         <main className="relative min-w-0 flex-1">
           {/* Topology stays mounted (preserves viewport) but hidden on other tabs */}
@@ -203,6 +514,9 @@ export default function App() {
             <TopologyView
               devices={devices}
               demo={demo}
+              empty={empty}
+              loadError={loadError}
+              loading={loading}
               layoutMode={layoutMode}
               onLayoutModeChange={setLayoutMode}
               onRename={setRenameTarget}
@@ -210,8 +524,13 @@ export default function App() {
               onAddPortMapping={handleAddPortMapping}
               onViewHistory={setHistoryTarget}
               onCopy={(t, l) => void handleCopy(t, l)}
+              onSetType={(d, t) => void handleSetType(d, t)}
               onRefreshScan={() => void handleRefreshScan()}
-              onExport={() => void handleExport()}
+              onExport={(f) => void handleExport(f)}
+              scanRunning={scan?.running ?? false}
+              scanPhase={scan?.phase}
+              pulseKeys={pulseKeys}
+              focusRequest={focusRequest}
             />
           </div>
 
@@ -219,11 +538,15 @@ export default function App() {
             <DeviceListView
               devices={devices}
               demo={demo}
+              empty={empty}
+              loadError={loadError}
+              loading={loading}
               onRename={setRenameTarget}
               onWake={(d) => void handleWake(d)}
               onViewHistory={setHistoryTarget}
               onCopy={(t, l) => void handleCopy(t, l)}
-              onSelect={(d) => setHistoryTarget(d)}
+              onSetType={(d, t) => void handleSetType(d, t)}
+              onExport={(f) => void handleExport(f)}
             />
           )}
 
@@ -233,12 +556,21 @@ export default function App() {
               devices={devices}
               demo={demo}
               prefillDevice={prefillDevice}
+              upnpCapability={capabilities?.upnp}
+              systemUpnp={systemQuery.data?.upnp}
               onToast={(m, k) => toast.push(m, k ?? 'info')}
             />
           )}
 
           {view === 'settings' && (
-            <SettingsView health={healthQuery.data} healthError={healthQuery.isError} demo={demo} />
+            <SettingsView
+              health={healthQuery.data}
+              system={systemQuery.data}
+              scan={scan}
+              healthError={healthQuery.isError}
+              systemError={systemQuery.isError}
+              demo={demo}
+            />
           )}
         </main>
       </div>
@@ -248,10 +580,43 @@ export default function App() {
         saving={renameMutation.isPending}
         liveUpdateFailed={demo}
         onCancel={() => setRenameTarget(null)}
-        onSave={(d, name, note) => void handleSaveRename(d, name, note)}
+        onSave={(d, patch) => void handleSaveRename(d, patch)}
       />
 
-      <HistoryDrawer device={historyTarget} onClose={() => setHistoryTarget(null)} />
+      <HistoryDrawer device={historyTarget} demo={demo} onClose={() => setHistoryTarget(null)} />
+
+      {/* Connection-lost toast (only once per transition) */}
+      <ConnectionLostNotice open={demo} />
     </div>
+  )
+}
+
+function ConnectionLostNotice({ open }: { open: boolean }) {
+  const [dismissed, setDismissed] = useState(false)
+  useEffect(() => {
+    if (!open) setDismissed(false)
+  }, [open])
+  return (
+    <AnimatePresence>
+      {open && !dismissed && (
+        <motion.div
+          initial={{ opacity: 0, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: 8 }}
+          className="fixed bottom-5 left-1/2 z-[700] flex -translate-x-1/2 items-center gap-3 rounded-xl border border-amber-300/35 bg-amber-500/15 px-4 py-2.5 text-[12px] text-amber-100 shadow-[0_16px_40px_-12px_rgba(0,0,0,0.9)] backdrop-blur"
+          role="status"
+        >
+          <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-300" />
+          无法连接后端服务（/api/*）。当前展示内置演示数据，不反映真实网络状态。
+          <button
+            type="button"
+            onClick={() => setDismissed(true)}
+            className="rounded px-1.5 py-0.5 text-amber-200/80 hover:bg-amber-400/20 hover:text-amber-50"
+          >
+            知道了
+          </button>
+        </motion.div>
+      )}
+    </AnimatePresence>
   )
 }

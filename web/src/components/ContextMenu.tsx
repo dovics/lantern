@@ -35,22 +35,25 @@ export function ContextMenu({ point, items, onClose, title }: ContextMenuProps) 
   const ref = useRef<HTMLDivElement>(null)
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null)
   const [openSub, setOpenSub] = useState<string | null>(null)
+  const pointKey = point ? `${point.x}:${point.y}` : null
+  const prevKey = useRef<string | null>(null)
 
-  // Reset submenu when the menu is reopened elsewhere.
-  useEffect(() => {
-    setOpenSub(null)
-    setPos(null)
-  }, [point?.x, point?.y])
-
-  // Clamp position inside the viewport once rendered.
+  // Reset submenu + position when the menu is reopened elsewhere, then clamp
+  // the menu inside the viewport once it has been measured.
   useLayoutEffect(() => {
+    if (prevKey.current !== pointKey) {
+      prevKey.current = pointKey
+      setOpenSub(null)
+      setPos(null)
+    }
     if (!point || !ref.current) return
     const rect = ref.current.getBoundingClientRect()
     const pad = 8
     const x = Math.min(point.x, window.innerWidth - rect.width - pad)
     const y = Math.min(point.y, window.innerHeight - rect.height - pad)
-    setPos({ x: Math.max(pad, x), y: Math.max(pad, y) })
-  }, [point, items.length])
+    const next = { x: Math.max(pad, x), y: Math.max(pad, y) }
+    setPos((prev) => (prev && prev.x === next.x && prev.y === next.y ? prev : next))
+  }, [point, pointKey, items.length])
 
   useEffect(() => {
     if (!point) return
@@ -107,6 +110,8 @@ export function ContextMenu({ point, items, onClose, title }: ContextMenuProps) 
                 type="button"
                 role="menuitem"
                 disabled={item.disabled}
+                aria-haspopup={item.children ? 'menu' : undefined}
+                aria-expanded={item.children ? openSub === item.id : undefined}
                 className={[
                   'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] transition-colors',
                   item.disabled
@@ -119,7 +124,10 @@ export function ContextMenu({ point, items, onClose, title }: ContextMenuProps) 
                 onClick={(e) => {
                   e.stopPropagation()
                   if (item.children) {
-                    setOpenSub(openSub === item.id ? null : item.id)
+                    // Hover already opens the submenu on pointer devices; a
+                    // click keeps it open (never toggles it shut) so touch /
+                    // keyboard users can open it too.
+                    setOpenSub(item.id)
                     return
                   }
                   onClose()
@@ -128,12 +136,18 @@ export function ContextMenu({ point, items, onClose, title }: ContextMenuProps) 
               >
                 {Icon ? <Icon size={14} className="shrink-0 opacity-80" /> : <span className="w-[14px]" />}
                 <span className="flex-1 truncate">{item.label}</span>
-                {item.hint && <span className="text-[10.5px] text-slate-500">{item.hint}</span>}
-                {item.children && <ChevronRight size={13} className="text-slate-500" />}
+                {item.hint && <span className="shrink-0 text-[10.5px] text-slate-500">{item.hint}</span>}
+                {item.children && <ChevronRight size={13} className="shrink-0 text-slate-500" />}
               </button>
 
               {item.children && openSub === item.id && (
-                <div className="glass-strong absolute top-0 left-full ml-1 min-w-[180px] rounded-xl p-1.5">
+                <div
+                  className={[
+                    'glass-strong absolute top-0 min-w-[190px] rounded-xl p-1.5',
+                    pos && pos.x + 420 > window.innerWidth ? 'right-full mr-1' : 'left-full ml-1',
+                  ].join(' ')}
+                  role="menu"
+                >
                   {item.children.map((sub) => {
                     const SubIcon = sub.icon
                     return (
@@ -141,7 +155,8 @@ export function ContextMenu({ point, items, onClose, title }: ContextMenuProps) 
                         key={sub.id}
                         type="button"
                         role="menuitem"
-                        className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] text-slate-200 transition-colors hover:bg-cyan-400/12 hover:text-cyan-100"
+                        disabled={sub.disabled}
+                        className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] text-slate-200 transition-colors hover:bg-cyan-400/12 hover:text-cyan-100 disabled:cursor-not-allowed disabled:text-slate-600"
                         onClick={(e) => {
                           e.stopPropagation()
                           onClose()
@@ -150,6 +165,7 @@ export function ContextMenu({ point, items, onClose, title }: ContextMenuProps) 
                       >
                         {SubIcon ? <SubIcon size={14} className="shrink-0 opacity-80" /> : null}
                         <span className="flex-1 truncate">{sub.label}</span>
+                        {sub.hint && <span className="shrink-0 text-[10px] text-slate-500">{sub.hint}</span>}
                       </button>
                     )
                   })}

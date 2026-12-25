@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Background,
   BackgroundVariant,
@@ -16,16 +16,20 @@ import '@xyflow/react/dist/style.css'
 import {
   Copy,
   Download,
+  FileJson,
+  FileSpreadsheet,
   History,
   LayoutGrid,
   Pencil,
   Plus,
   Power,
+  Radar,
   RefreshCw,
   ScanLine,
+  Tag,
 } from 'lucide-react'
-import type { Device } from '../api/types'
-import { deviceTitle } from '../lib/deviceMeta'
+import type { Device, DeviceType } from '../api/types'
+import { DEVICE_TYPE_OPTIONS, deviceMeta, deviceTitle, scanPhaseLabel } from '../lib/deviceMeta'
 import { layoutDevices, LAYOUT_LABELS, pickHandles, type LayoutMode } from '../lib/layout'
 import { ContextMenu, type MenuItem } from './ContextMenu'
 import { DeviceNode, type DeviceNodeData } from './DeviceNode'
@@ -40,16 +44,29 @@ export interface TopologyActions {
   onAddPortMapping: (device: Device) => void
   onViewHistory: (device: Device) => void
   onCopy: (text: string, label: string) => void
+  onSetType: (device: Device, type: DeviceType) => void
   onRefreshScan: () => void
-  onExport: () => void
+  onExport: (format: 'csv' | 'json') => void
 }
 
 interface TopologyViewProps extends TopologyActions {
   devices: Device[]
-  /** Set when devices come from the built-in mock fallback. */
+  /** true only when devices are built-in demo data (backend unreachable). */
   demo: boolean
+  /** true when the backend responded but has no devices yet. */
+  empty: boolean
+  /** non-null when the devices request failed (non-demo error) */
+  loadError?: string | null
+  /** true while the first devices query is loading. */
+  loading: boolean
   layoutMode: LayoutMode
   onLayoutModeChange: (mode: LayoutMode) => void
+  scanRunning: boolean
+  scanPhase?: string
+  /** device id -> counter bumped on every SSE update for pulse animation */
+  pulseKeys: Record<number, number>
+  /** request to focus/select a device (e.g. from a notification click) */
+  focusRequest?: { deviceId: number; key: number } | null
 }
 
 interface ContextState {
@@ -62,6 +79,7 @@ function buildGraph(
   layoutMode: LayoutMode,
   hoveredId: number | null,
   focusedId: number | null,
+  pulseKeys: Record<number, number>,
 ): { nodes: Node<DeviceNodeData>[]; edges: Edge<LanternEdgeData>[] } {
   const { positions, centres } = layoutDevices(devices, layoutMode)
   const gateway = devices.find((d) => d.is_gateway)
@@ -76,6 +94,7 @@ function buildGraph(
         device: d,
         highlighted: hoveredId === d.id || focusedId === d.id,
         dimmed: hoveredId != null && hoveredId !== d.id && !d.is_gateway && hoveredId !== gateway?.id,
+        pulseKey: pulseKeys[d.id] ?? 0,
       },
       draggable: true,
       selectable: true,
@@ -116,6 +135,9 @@ function buildGraph(
 function TopologyInner({
   devices,
   demo,
+  empty,
+  loadError,
+  loading,
   layoutMode,
   onLayoutModeChange,
   onRename,
@@ -123,93 +145,141 @@ function TopologyInner({
   onAddPortMapping,
   onViewHistory,
   onCopy,
+  onSetType,
   onRefreshScan,
   onExport,
+  scanRunning,
+  scanPhase,
+  pulseKeys,
+  focusRequest,
 }: TopologyViewProps) {
   const { fitView } = useReactFlow()
   const [hoveredId, setHoveredId] = useState<number | null>(null)
   const [focusedId, setFocusedId] = useState<number | null>(null)
   const [ctx, setCtx] = useState<ContextState | null>(null)
+  // Track which device ids the user has dragged, so refits don't undo manual
+  // positions on minor data refreshes.
+  const draggedIds = useRef<Set<string>>(new Set())
 
   const { nodes, edges } = useMemo(
-    () => buildGraph(devices, layoutMode, hoveredId, focusedId),
-    [devices, layoutMode, hoveredId, focusedId],
+    () => buildGraph(devices, layoutMode, hoveredId, focusedId, pulseKeys),
+    [devices, layoutMode, hoveredId, focusedId, pulseKeys],
   )
+
+  // Drop stale focus/hover if a device disappears.
+  useEffect(() => {
+    if (focusedId != null && !devices.some((d) => d.id === focusedId)) setFocusedId(null)
+    if (hoveredId != null && !devices.some((d) => d.id === hoveredId)) setHoveredId(null)
+  }, [devices, focusedId, hoveredId])
 
   // Refit whenever the layout mode or device count changes.
   const deviceCount = devices.length
   const refit = useCallback(() => {
-    window.setTimeout(() => void fitView({ padding: 0.18, duration: 450 }), 30)
+    window.setTimeout(() => void fitView({ padding: 0.16, duration: 450, maxZoom: 1.1 }), 40)
   }, [fitView])
 
   useEffect(() => {
-    // Refit after React Flow applies the new positions.
+    draggedIds.current.clear()
     refit()
   }, [layoutMode, deviceCount, refit])
+
+  // Focus a device when requested (notification click / device list jump).
+  useEffect(() => {
+    if (!focusRequest) return
+    const exists = devices.some((d) => d.id === focusRequest.deviceId)
+    if (!exists) return
+    setFocusedId(focusRequest.deviceId)
+    window.setTimeout(() => {
+      void fitView({
+        nodes: [{ id: String(focusRequest.deviceId) }],
+        padding: 0.6,
+        duration: 500,
+        maxZoom: 1.3,
+      })
+    }, 60)
+  }, [focusRequest, devices, fitView])
 
   const closeCtx = useCallback(() => setCtx(null), [])
 
   const deviceMenu = useCallback(
-    (device: Device): MenuItem[] => [
-      {
-        id: 'rename',
-        label: '重命名 / 备注',
-        icon: Pencil,
-        onSelect: () => onRename(device),
-      },
-      {
-        id: 'wol',
-        label: 'Wake-on-LAN',
-        icon: Power,
-        hint: '占位',
-        onSelect: () => onWake(device),
-      },
-      {
-        id: 'upnp',
-        label: '添加 UPnP 端口映射',
-        icon: Plus,
-        hint: '占位',
-        onSelect: () => onAddPortMapping(device),
-      },
-      {
-        id: 'history',
-        label: '查看历史',
-        icon: History,
-        onSelect: () => onViewHistory(device),
-      },
-      {
-        id: 'copy-ip',
-        label: `复制 IP${device.ip ? `（${device.ip}）` : ''}`,
-        icon: Copy,
-        separatorBefore: true,
-        disabled: !device.ip,
-        onSelect: () => onCopy(device.ip, 'IP'),
-      },
-      {
-        id: 'copy-mac',
-        label: `复制 MAC（${device.mac}）`,
-        icon: Copy,
-        disabled: !device.mac,
-        onSelect: () => onCopy(device.mac, 'MAC'),
-      },
-    ],
-    [onRename, onWake, onAddPortMapping, onViewHistory, onCopy],
+    (device: Device): MenuItem[] => {
+      const typeChildren: MenuItem[] = DEVICE_TYPE_OPTIONS.map((t) => ({
+        id: `type-${t}`,
+        label: deviceMeta(t).label,
+        icon: Tag,
+        hint: device.type === t ? (device.type_source === 'manual' ? '已手动指定' : '当前') : undefined,
+        onSelect: () => onSetType(device, t),
+      }))
+      return [
+        {
+          id: 'rename',
+          label: '重命名 / 备注',
+          icon: Pencil,
+          onSelect: () => onRename(device),
+        },
+        {
+          id: 'type',
+          label: `设备类型：${deviceMeta(device.type).label}`,
+          icon: Tag,
+          children: typeChildren,
+        },
+        {
+          id: 'wol',
+          label: 'Wake-on-LAN',
+          icon: Power,
+          onSelect: () => onWake(device),
+        },
+        {
+          id: 'upnp',
+          label: '添加 UPnP 端口映射',
+          icon: Plus,
+          separatorBefore: true,
+          onSelect: () => onAddPortMapping(device),
+        },
+        {
+          id: 'history',
+          label: '查看在线历史',
+          icon: History,
+          onSelect: () => onViewHistory(device),
+        },
+        {
+          id: 'copy-ip',
+          label: `复制 IP${device.ip ? `（${device.ip}）` : ''}`,
+          icon: Copy,
+          separatorBefore: true,
+          disabled: !device.ip,
+          onSelect: () => onCopy(device.ip, 'IP'),
+        },
+        {
+          id: 'copy-mac',
+          label: `复制 MAC（${device.mac}）`,
+          icon: Copy,
+          disabled: !device.mac,
+          onSelect: () => onCopy(device.mac, 'MAC'),
+        },
+      ]
+    },
+    [onRename, onWake, onAddPortMapping, onViewHistory, onCopy, onSetType],
   )
 
   const paneMenu = useMemo<MenuItem[]>(
     () => [
       {
         id: 'refresh',
-        label: '刷新扫描',
+        label: scanRunning ? '刷新扫描（进行中…）' : '刷新扫描',
         icon: RefreshCw,
-        hint: '占位',
+        hint: scanRunning ? scanPhaseLabel(scanPhase) : undefined,
         onSelect: onRefreshScan,
       },
       {
         id: 'export',
-        label: '导出设备清单（JSON）',
+        label: '导出设备清单',
         icon: Download,
-        onSelect: onExport,
+        separatorBefore: true,
+        children: [
+          { id: 'export-csv', label: '导出 CSV', icon: FileSpreadsheet, onSelect: () => onExport('csv') },
+          { id: 'export-json', label: '导出 JSON', icon: FileJson, onSelect: () => onExport('json') },
+        ],
       },
       {
         id: 'layout-radial',
@@ -234,11 +304,12 @@ function TopologyInner({
         onSelect: () => onLayoutModeChange('grid'),
       },
     ],
-    [layoutMode, onLayoutModeChange, onExport, onRefreshScan],
+    [layoutMode, onLayoutModeChange, onExport, onRefreshScan, scanRunning, scanPhase],
   )
 
-  const ctxItems = ctx?.device ? deviceMenu(ctx.device) : paneMenu
-  const ctxTitle = ctx?.device ? deviceTitle(ctx.device) : '画布'
+  const ctxDevice = ctx?.device ? (devices.find((d) => d.id === ctx.device?.id) ?? ctx.device) : null
+  const ctxItems = ctxDevice ? deviceMenu(ctxDevice) : paneMenu
+  const ctxTitle = ctxDevice ? deviceTitle(ctxDevice) : '画布'
 
   return (
     <div className="relative h-full w-full">
@@ -249,73 +320,121 @@ function TopologyInner({
         <div className="absolute -bottom-32 left-1/3 h-[360px] w-[360px] rounded-full bg-violet-600/10 blur-[120px]" />
       </div>
 
-      <ReactFlow
-        nodes={nodes}
-        edges={edges}
-        nodeTypes={nodeTypes}
-        edgeTypes={edgeTypes}
-        fitView
-        fitViewOptions={{ padding: 0.18, maxZoom: 1.15 }}
-        minZoom={0.35}
-        maxZoom={1.8}
-        nodesConnectable={false}
-        edgesFocusable={false}
-        elementsSelectable
-        proOptions={{ hideAttribution: true }}
-        defaultEdgeOptions={{ type: 'lantern' }}
-        onNodeMouseEnter={(_, n) => setHoveredId(Number(n.id))}
-        onNodeMouseLeave={() => setHoveredId(null)}
-        onNodeClick={(_, n) => setFocusedId((prev) => (prev === Number(n.id) ? null : Number(n.id)))}
-        onNodeDoubleClick={(_, n) => {
-          const d = devices.find((x) => x.id === Number(n.id))
-          if (d) onRename(d)
-        }}
-        onNodeContextMenu={(e, n) => {
-          e.preventDefault()
-          const d = devices.find((x) => x.id === Number(n.id))
-          if (!d) return
-          setFocusedId(d.id)
-          setCtx({ point: { x: e.clientX, y: e.clientY }, device: d })
-        }}
-        onPaneContextMenu={(e) => {
-          e.preventDefault()
-          setCtx({ point: { x: e.clientX, y: e.clientY }, device: null })
-        }}
-        onPaneClick={() => {
-          setFocusedId(null)
-          closeCtx()
-        }}
-        onEdgeMouseEnter={(_, edge) => {
-          const src = Number(edge.source)
-          setHoveredId(Number.isFinite(src) ? src : null)
-        }}
-        onEdgeMouseLeave={() => setHoveredId(null)}
-        className="relative z-[1]"
-      >
-        <Background variant={BackgroundVariant.Dots} gap={26} size={1.2} color="rgb(148 163 184 / 0.22)" />
-        <Controls showInteractive={false} position="bottom-right" />
-        <MiniMap
-          pannable
-          zoomable
-          position="bottom-left"
-          maskColor="rgb(5 8 16 / 0.72)"
-          nodeColor={(n) => {
-            const d = (n.data as DeviceNodeData | undefined)?.device
-            if (!d) return '#475569'
-            if (!d.online) return '#334155'
-            return d.is_gateway ? '#67e8f9' : '#60a5fa'
+      {devices.length > 0 && (
+        <ReactFlow
+          nodes={nodes}
+          edges={edges}
+          nodeTypes={nodeTypes}
+          edgeTypes={edgeTypes}
+          fitView
+          fitViewOptions={{ padding: 0.16, maxZoom: 1.1 }}
+          minZoom={0.25}
+          maxZoom={1.8}
+          nodesConnectable={false}
+          edgesFocusable={false}
+          elementsSelectable
+          proOptions={{ hideAttribution: true }}
+          defaultEdgeOptions={{ type: 'lantern' }}
+          onNodeMouseEnter={(_, n) => setHoveredId(Number(n.id))}
+          onNodeMouseLeave={() => setHoveredId(null)}
+          onNodeClick={(_, n) => setFocusedId((prev) => (prev === Number(n.id) ? null : Number(n.id)))}
+          onNodeDoubleClick={(_, n) => {
+            const d = devices.find((x) => x.id === Number(n.id))
+            if (d) onRename(d)
           }}
-          nodeStrokeWidth={0}
-          nodeBorderRadius={4}
-          style={{ width: 168, height: 112 }}
-        />
-      </ReactFlow>
+          onNodeDragStart={(_, n) => {
+            draggedIds.current.add(n.id)
+          }}
+          onNodeContextMenu={(e, n) => {
+            e.preventDefault()
+            const d = devices.find((x) => x.id === Number(n.id))
+            if (!d) return
+            setFocusedId(d.id)
+            setCtx({ point: { x: e.clientX, y: e.clientY }, device: d })
+          }}
+          onPaneContextMenu={(e) => {
+            e.preventDefault()
+            setCtx({ point: { x: e.clientX, y: e.clientY }, device: null })
+          }}
+          onPaneClick={() => {
+            setFocusedId(null)
+            closeCtx()
+          }}
+          onEdgeMouseEnter={(_, edge) => {
+            const src = Number(edge.source)
+            setHoveredId(Number.isFinite(src) ? src : null)
+          }}
+          onEdgeMouseLeave={() => setHoveredId(null)}
+          className="relative z-[1]"
+        >
+          <Background variant={BackgroundVariant.Dots} gap={26} size={1.2} color="rgb(148 163 184 / 0.22)" />
+          <Controls showInteractive={false} position="bottom-right" />
+          <MiniMap
+            pannable
+            zoomable
+            position="bottom-left"
+            maskColor="rgb(5 8 16 / 0.72)"
+            nodeColor={(n) => {
+              const d = (n.data as DeviceNodeData | undefined)?.device
+              if (!d) return '#475569'
+              if (!d.online) return '#334155'
+              return d.is_gateway ? '#67e8f9' : '#60a5fa'
+            }}
+            nodeStrokeWidth={0}
+            nodeBorderRadius={4}
+            style={{ width: 168, height: 112 }}
+          />
+        </ReactFlow>
+      )}
 
-      {/* Demo-mode badge */}
+      {/* Empty state: backend reachable, no devices discovered yet */}
+      {!loading && !demo && (empty || loadError) && (
+        <div className="absolute inset-0 z-[2] flex items-center justify-center p-6">
+          <div className="glass flex max-w-[440px] flex-col items-center gap-3 rounded-2xl px-7 py-8 text-center">
+            <div className="relative flex h-14 w-14 items-center justify-center rounded-full border border-cyan-300/30 bg-cyan-400/10 text-cyan-200">
+              {scanRunning ? (
+                <Radar size={26} className="animate-spin [animation-duration:3s]" />
+              ) : (
+                <Radar size={26} />
+              )}
+            </div>
+            {loadError ? (
+              <>
+                <div className="text-[15px] font-semibold text-rose-200">读取设备列表失败</div>
+                <div className="text-[12px] leading-relaxed text-slate-400">{loadError}</div>
+              </>
+            ) : (
+              <>
+                <div className="text-[15px] font-semibold text-slate-100">
+                  {scanRunning ? '正在执行首轮扫描…' : '尚未发现设备'}
+                </div>
+                <div className="text-[12px] leading-relaxed text-slate-400">
+                  {scanRunning
+                    ? `当前阶段：${scanPhaseLabel(scanPhase)}。扫描完成后设备会自动出现在这里。`
+                    : '后端已连接，但设备表还是空的。可以点击「刷新扫描」重新发现局域网设备；若刚启动，请等待首轮扫描完成。'}
+                </div>
+              </>
+            )}
+            <div className="mt-1 flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onRefreshScan}
+                disabled={scanRunning}
+                className="flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-cyan-400 to-blue-500 px-4 py-2 text-[12.5px] font-semibold text-slate-950 hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <RefreshCw size={14} className={scanRunning ? 'animate-spin' : ''} />
+                {scanRunning ? '扫描中…' : '刷新扫描'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Demo-mode banner (backend unreachable) */}
       {demo && (
-        <div className="glass absolute top-4 left-1/2 z-10 -translate-x-1/2 rounded-full px-3.5 py-1.5 text-[11.5px] text-amber-200/90">
+        <div className="absolute top-3 left-1/2 z-10 -translate-x-1/2 rounded-full border border-amber-300/30 bg-amber-500/15 px-3.5 py-1.5 text-[11.5px] text-amber-100 shadow-[0_8px_30px_-10px_rgba(0,0,0,0.8)] backdrop-blur">
           <span className="mr-1.5 inline-block h-1.5 w-1.5 rounded-full bg-amber-300 align-middle" />
-          内置演示数据 · 后端未返回设备或不可达
+          演示数据 · 无法连接后端（仅展示本地示例，不可操作真实设备）
         </div>
       )}
 

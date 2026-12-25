@@ -1,22 +1,140 @@
-import { useState } from 'react'
-import { Database, Globe, Info, Server, Wifi } from 'lucide-react'
-import type { HealthResponse } from '../api/types'
+import { useEffect, useState } from 'react'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
+import {
+  Activity,
+  Bell,
+  CheckCircle2,
+  Clock,
+  Database,
+  Globe,
+  Info,
+  Network,
+  RefreshCw,
+  Save,
+  Server,
+  ShieldAlert,
+  ShieldCheck,
+  Timer,
+  Wifi,
+  XCircle,
+} from 'lucide-react'
+import { saveSetting } from '../api/client'
+import type { Capabilities, HealthResponse, ScanStatus, SystemResponse } from '../api/types'
+import { queryKeys, useSettingsQuery } from '../hooks/queries'
+import {
+  formatDateTime,
+  parseServerTime,
+  relativeFromDate,
+} from '../lib/deviceMeta'
 
 interface SettingsViewProps {
   health: HealthResponse | undefined
+  system: SystemResponse | undefined
+  scan: ScanStatus | undefined
   healthError: boolean
+  systemError: boolean
   demo: boolean
 }
 
-/** Placeholder settings page: shows live runtime facts and planned options. */
-export function SettingsView({ health, healthError, demo }: SettingsViewProps) {
-  const [pollInterval, setPollInterval] = useState('30')
-  const [ddnsEnabled, setDdnsEnabled] = useState(false)
-  const [savedHint, setSavedHint] = useState(false)
+/** Preference keys persisted via PUT /api/settings/{key}. */
+interface PrefDef {
+  key: string
+  label: string
+  description: string
+}
+
+const NOTIFY_PREFS: PrefDef[] = [
+  {
+    key: 'notify.new_device',
+    label: '新设备接入告警',
+    description: '发现未知 MAC 时弹出 toast 提示（通知中心始终记录）',
+  },
+  {
+    key: 'notify.public_ip',
+    label: '公网 IP 变化提醒',
+    description: 'UPnP 检测到公网 IP 变化时弹出提示',
+  },
+  {
+    key: 'notify.upnp',
+    label: 'UPnP 映射事件',
+    description: '映射重建 / 冲突 / 路由器错误等提示',
+  },
+  {
+    key: 'notify.device_status',
+    label: '设备上下线提示',
+    description: '设备上线 / 离线状态翻转时弹出 toast',
+  },
+]
+
+function readBool(settings: Record<string, string>, key: string, fallback: boolean): boolean {
+  const v = settings[key]
+  if (v === undefined) return fallback
+  return v === 'true' || v === '1' || v === 'on'
+}
+
+const CAP_LABELS: { key: keyof Capabilities; label: string; note: string }[] = [
+  { key: 'arp', label: 'ARP 主动扫描', note: 'AF_PACKET 原始套接字，用于 /24 发现与单包解析' },
+  { key: 'icmp', label: 'ICMP 探测', note: 'raw ICMP，主探活方式' },
+  { key: 'neighbor', label: '邻居表读取', note: 'netlink / /proc/net/arp，被动优先' },
+  { key: 'mdns', label: 'mDNS 监听/查询', note: 'UDP 5353 多播，发现主机名与服务' },
+  { key: 'ssdp', label: 'SSDP 监听/查询', note: 'UDP 1900 多播，发现 UPnP 设备与网关' },
+  { key: 'tcp_probe', label: 'TCP 兜底探测', note: '无需特权，连接常见端口判断在线' },
+  { key: 'upnp', label: 'UPnP IGD', note: '路由器端口映射与公网 IP' },
+]
+
+function capState(caps: Capabilities | undefined, key: keyof Capabilities): { available?: boolean; reason?: string } {
+  if (!caps) return {}
+  const entry = caps[key]
+  if (entry && typeof entry === 'object' && 'available' in entry) {
+    const e = entry as { available: boolean; reason?: string }
+    return { available: e.available, reason: e.reason }
+  }
+  return {}
+}
+
+export function SettingsView({ health, system, scan, healthError, systemError, demo }: SettingsViewProps) {
+  const queryClient = useQueryClient()
+  const { data: settings = {}, isError: settingsError } = useSettingsQuery()
+  const [savedKey, setSavedKey] = useState<string | null>(null)
+  const [now, setNow] = useState(() => Date.now())
+
+  useEffect(() => {
+    const t = window.setInterval(() => setNow(Date.now()), 15_000)
+    return () => window.clearInterval(t)
+  }, [])
+  void now
+
+  const mutation = useMutation({
+    mutationFn: ({ key, value }: { key: string; value: string }) => saveSetting(key, value),
+    onSuccess: (_d, vars) => {
+      queryClient.setQueryData<Record<string, string>>(queryKeys.settings, (prev) => ({
+        ...(prev ?? {}),
+        [vars.key]: vars.value,
+      }))
+      void queryClient.invalidateQueries({ queryKey: queryKeys.settings })
+      setSavedKey(vars.key)
+      window.setTimeout(() => setSavedKey((k) => (k === vars.key ? null : k)), 1800)
+    },
+  })
+
+  const caps = system?.capabilities ?? health?.capabilities
+  const iface = system?.interface ?? health?.interface
+  const scanInfo = scan ?? system?.scan ?? health?.scan
+  const degraded = system?.degraded ?? health?.degraded ?? caps?.degraded ?? false
+  const version = system?.version ?? health?.version ?? '—'
+  const uptimeSec = system?.uptime_sec ?? health?.uptime_sec
+  const addr = system?.addr ?? health?.port
+  const unreachable = (healthError && systemError) || demo
+
+  const toggle = (def: PrefDef, current: boolean) => {
+    if (unreachable) return
+    mutation.mutate({ key: def.key, value: current ? 'false' : 'true' })
+  }
 
   return (
     <div className="h-full overflow-auto">
-      <div className="mx-auto flex max-w-[860px] flex-col gap-4 pb-6">
+      <div className="mx-auto flex max-w-[920px] flex-col gap-4 pb-6">
+        {/* Run status */}
         <div className="glass rounded-2xl p-5">
           <div className="mb-4 flex items-center gap-2 text-[14px] font-semibold text-slate-100">
             <Server size={16} className="text-cyan-300" />
@@ -26,84 +144,295 @@ export function SettingsView({ health, healthError, demo }: SettingsViewProps) {
             <InfoTile
               icon={Wifi}
               label="后端状态"
-              value={healthError || demo ? '不可达 / 演示' : health?.status === 'ok' ? '正常' : '降级'}
-              tone={healthError || demo ? 'warn' : 'ok'}
+              value={unreachable ? '不可达 / 演示' : degraded ? '降级' : '正常'}
+              tone={unreachable || degraded ? 'warn' : 'ok'}
             />
             <InfoTile icon={Database} label="SQLite" value={health?.db ?? '—'} tone={health?.db === 'ok' ? 'ok' : 'warn'} />
-            <InfoTile icon={Globe} label="SSE 订阅者" value={String(health?.subscribers ?? '—')} />
+            <InfoTile icon={Info} label="版本" value={version} />
+            <InfoTile icon={Clock} label="运行时长" value={uptimeSec != null ? formatUptime(uptimeSec) : '—'} />
+            <InfoTile icon={Globe} label="监听地址" value={addr || '—'} />
+            <InfoTile icon={Activity} label="SSE 订阅者" value={String(health?.subscribers ?? system?.subscribers ?? '—')} />
             <InfoTile
-              icon={Info}
-              label="运行时长"
-              value={health ? formatUptime(health.uptime_sec) : '—'}
+              icon={Network}
+              label="设备 / 在线"
+              value={`${system?.device_count ?? '—'} / ${system?.online_count ?? '—'}`}
             />
+            <InfoTile icon={Timer} label="探活间隔" value={scanInfo?.probe_interval_sec ? `${scanInfo.probe_interval_sec}s` : '—'} />
           </div>
         </div>
 
+        {/* Interface */}
         <div className="glass rounded-2xl p-5">
           <div className="mb-1 flex items-center gap-2 text-[14px] font-semibold text-slate-100">
-            <Wifi size={16} className="text-cyan-300" />
-            扫描与通知（占位）
+            <Network size={16} className="text-cyan-300" />
+            监听网卡
           </div>
           <p className="mb-4 text-[11.5px] text-slate-500">
-            以下配置项仅作界面占位，尚未持久化；Phase 1 接入探测调度与公网 IP 监控后生效。
+            后端自动识别默认路由所在网卡（可用 <span className="font-mono text-slate-400">LANTERN_IFACE</span> /{' '}
+            <span className="font-mono text-slate-400">LANTERN_SUBNET</span> 覆盖）。
           </p>
-
-          <label className="mb-3 flex items-center justify-between gap-4 rounded-xl border border-white/8 bg-white/[0.03] px-4 py-3">
-            <div>
-              <div className="text-[12.5px] text-slate-200">探活间隔（秒）</div>
-              <div className="text-[11px] text-slate-500">仅对已知设备做精准探活，目标 30–60 秒一轮</div>
+          {iface ? (
+            <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
+              <KeyVal label="接口" value={iface.name || '—'} mono />
+              <KeyVal label="IP 地址" value={iface.ip || '—'} mono />
+              <KeyVal label="子网" value={iface.subnet || '—'} mono />
+              <KeyVal label="网关" value={iface.gateway || '—'} mono />
+              <KeyVal label="广播地址" value={iface.broadcast || '—'} mono />
+              <KeyVal label="接口 MAC" value={iface.mac || '—'} mono />
             </div>
-            <input
-              value={pollInterval}
-              onChange={(e) => setPollInterval(e.target.value.replace(/\D/g, '').slice(0, 3))}
-              className="w-16 rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1.5 text-center font-mono text-[12px] text-slate-200 outline-none focus:border-cyan-300/40"
+          ) : (
+            <div className="text-[12px] text-slate-500">无法获取网卡信息（后端不可达或 monitor 未启动）。</div>
+          )}
+        </div>
+
+        {/* Probe / scan facts (read-only) */}
+        <div className="glass rounded-2xl p-5">
+          <div className="mb-1 flex items-center gap-2 text-[14px] font-semibold text-slate-100">
+            <Timer size={16} className="text-cyan-300" />
+            扫描与探活
+          </div>
+          <p className="mb-4 text-[11.5px] text-slate-500">
+            探活周期与扫描窗口由后端环境变量（<span className="font-mono text-slate-400">LANTERN_PROBE_INTERVAL</span> 等）在启动时决定，页面只读展示后台实际生效值，不支持热修改。
+          </p>
+          <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+            <KeyVal label="探活间隔（后台实际值）" value={scanInfo?.probe_interval_sec ? `${scanInfo.probe_interval_sec} 秒` : '—'} mono />
+            <KeyVal
+              label="下次探活"
+              value={
+                scanInfo?.next_probe_at
+                  ? `${parseServerTime(scanInfo.next_probe_at)?.toLocaleTimeString('zh-CN', { hour12: false }) ?? '—'}（${relativeFromDate(parseServerTime(scanInfo.next_probe_at))}）`
+                  : '—'
+              }
             />
-          </label>
-
-          <label className="mb-4 flex items-center justify-between gap-4 rounded-xl border border-white/8 bg-white/[0.03] px-4 py-3">
-            <div>
-              <div className="text-[12.5px] text-slate-200">公网 IP 变化提醒 + DDNS</div>
-              <div className="text-[11px] text-slate-500">通过 UPnP 读取公网 IP，变化时写入通知中心</div>
+            <KeyVal
+              label="上次扫描"
+              value={scanInfo?.last_scan_at ? relativeFromDate(parseServerTime(scanInfo.last_scan_at)) : '尚未扫描'}
+              title={scanInfo?.last_scan_at ? formatDateTime(parseServerTime(scanInfo.last_scan_at)!.getTime() / 1000) : undefined}
+            />
+            <KeyVal
+              label="上次结果"
+              value={
+                scanInfo?.last_scan_at
+                  ? `发现 ${scanInfo.last_found} · 新 ${scanInfo.last_new}${scanInfo.last_duration_ms ? ` · ${(scanInfo.last_duration_ms / 1000).toFixed(1)}s` : ''}`
+                  : '—'
+              }
+            />
+          </div>
+          {scanInfo?.last_error && (
+            <div className="mt-3 rounded-xl border border-rose-400/25 bg-rose-500/10 px-3 py-2 text-[11.5px] text-rose-200">
+              上次扫描错误：{scanInfo.last_error}
             </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={ddnsEnabled}
-              onClick={() => setDdnsEnabled((v) => !v)}
-              className={[
-                'relative h-6 w-11 rounded-full transition-colors',
-                ddnsEnabled ? 'bg-cyan-400/80' : 'bg-white/12',
-              ].join(' ')}
-            >
-              <span
-                className={[
-                  'absolute top-0.5 h-5 w-5 rounded-full bg-slate-950 shadow transition-transform',
-                  ddnsEnabled ? 'translate-x-[22px]' : 'translate-x-0.5',
-                ].join(' ')}
-              />
-            </button>
-          </label>
+          )}
+        </div>
 
-          <div className="flex items-center justify-end gap-3">
-            {savedHint && <span className="text-[11.5px] text-emerald-300">已记录（占位，不持久化）</span>}
-            <button
-              type="button"
-              onClick={() => {
-                setSavedHint(true)
-                window.setTimeout(() => setSavedHint(false), 2000)
-              }}
-              className="rounded-xl bg-gradient-to-r from-cyan-400 to-blue-500 px-4 py-2 text-[12.5px] font-semibold text-slate-950 hover:opacity-90"
-            >
-              保存（占位）
-            </button>
+        {/* Notification prefs persisted to /api/settings */}
+        <div className="glass rounded-2xl p-5">
+          <div className="mb-1 flex items-center gap-2 text-[14px] font-semibold text-slate-100">
+            <Bell size={16} className="text-cyan-300" />
+            通知偏好
+          </div>
+          <p className="mb-4 text-[11.5px] text-slate-500">
+            以下开关真实读写后端 <span className="font-mono text-slate-400">/api/settings/{'{key}'}</span>（SQLite settings 表持久化）；关闭后前端不再弹出该类 toast 提示，通知中心仍会记录全部事件。
+            {settingsError && <span className="ml-1 text-amber-300">· 设置读取失败（后端不可达）</span>}
+          </p>
+          <div className="flex flex-col gap-2.5">
+            {NOTIFY_PREFS.map((def) => {
+              const value = readBool(settings, def.key, true)
+              const busy = mutation.isPending && mutation.variables?.key === def.key
+              return (
+                <div
+                  key={def.key}
+                  className="flex items-center justify-between gap-4 rounded-xl border border-white/8 bg-white/[0.03] px-4 py-3"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 text-[12.5px] text-slate-200">
+                      {def.label}
+                      <span className="hidden font-mono text-[10px] text-slate-600 sm:inline">{def.key}</span>
+                      {savedKey === def.key && (
+                        <span className="flex items-center gap-0.5 text-[10.5px] text-emerald-300">
+                          <CheckCircle2 size={11} /> 已保存
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-slate-500">{def.description}</div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={value}
+                    aria-label={def.label}
+                    disabled={unreachable || busy}
+                    onClick={() => toggle(def, value)}
+                    className={[
+                      'relative h-6 w-11 shrink-0 rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-45',
+                      value ? 'bg-cyan-400/80' : 'bg-white/12',
+                    ].join(' ')}
+                  >
+                    <span
+                      className={[
+                        'absolute top-0.5 h-5 w-5 rounded-full bg-slate-950 shadow transition-transform',
+                        value ? 'translate-x-[22px]' : 'translate-x-0.5',
+                      ].join(' ')}
+                    />
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+          {unreachable && (
+            <div className="mt-3 rounded-xl border border-amber-300/25 bg-amber-400/10 px-3 py-2 text-[11.5px] text-amber-200">
+              {demo ? '演示模式：后端不可达，通知偏好无法读写。' : '后端不可达，通知偏好暂不可修改。'}
+            </div>
+          )}
+        </div>
+
+        {/* Public IP monitoring explanation */}
+        <div className="glass rounded-2xl p-5">
+          <div className="mb-1 flex items-center gap-2 text-[14px] font-semibold text-slate-100">
+            <Globe size={16} className="text-cyan-300" />
+            公网 IP 监控
+          </div>
+          <p className="mb-4 text-[11.5px] text-slate-500">
+            公网 IP 由 UPnP 模块通过路由器 IGD 读取（<span className="font-mono text-slate-400">/api/system</span> 的{' '}
+            <span className="font-mono text-slate-400">network.public_ip</span>）。检测到变化时后端写入通知中心并推送 SSE{' '}
+            <span className="font-mono text-slate-400">public_ip</span> 事件；是否弹出 toast 由上方「公网 IP 变化提醒」控制。DDNS 自动更新未在本阶段实现。
+          </p>
+          <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
+            <KeyVal label="当前公网 IP" value={system?.network?.public_ip || system?.public_ip || '未知'} mono />
+            <KeyVal
+              label="本次 IP 起始"
+              value={
+                system?.network?.public_ip_since
+                  ? `${relativeFromDate(new Date(system.network.public_ip_since * 1000))}变更`
+                  : '—'
+              }
+              title={
+                system?.network?.public_ip_since
+                  ? formatDateTime(system.network.public_ip_since)
+                  : undefined
+              }
+            />
+            <KeyVal
+              label="UPnP 状态"
+              value={
+                caps?.upnp?.available
+                  ? '可用'
+                  : caps?.upnp?.reason
+                    ? `不可用（${caps.upnp.reason}）`
+                    : '未知'
+              }
+              tone={caps?.upnp?.available ? 'ok' : 'warn'}
+            />
           </div>
         </div>
 
-        <div className="glass rounded-2xl p-5 text-[11.5px] leading-relaxed text-slate-500">
-          <div className="mb-1 text-[12.5px] font-medium text-slate-300">关于 LANtern</div>
-          家庭局域网感知与网络健康工具 · Go 单二进制 + 内嵌 React 前端 + SQLite。
-          通知走站内通知中心（SSE），不接入 Slack / 邮件。
+        {/* Capability self-check */}
+        <div className="glass rounded-2xl p-5">
+          <div className="mb-1 flex items-center gap-2 text-[14px] font-semibold text-slate-100">
+            {degraded ? (
+              <ShieldAlert size={16} className="text-amber-300" />
+            ) : (
+              <ShieldCheck size={16} className="text-emerald-300" />
+            )}
+            能力自检
+            <span
+              className={[
+                'ml-1 rounded-full px-2 py-0.5 text-[10.5px]',
+                degraded ? 'bg-amber-400/15 text-amber-200' : 'bg-emerald-400/15 text-emerald-300',
+              ].join(' ')}
+            >
+              {degraded ? '降级运行' : '全部核心能力正常'}
+            </span>
+          </div>
+          <p className="mb-4 text-[11.5px] text-slate-500">启动时逐项自检的结果（/api/health capabilities），不发探测包。原始套接字可用：{caps?.raw_sockets ? '是' : '否'}。</p>
+          {caps ? (
+            <div className="flex flex-col gap-1.5">
+              {CAP_LABELS.map((c) => {
+                const st = capState(caps, c.key)
+                const ok = st.available === true
+                return (
+                  <div
+                    key={String(c.key)}
+                    className="flex items-start gap-3 rounded-xl border border-white/8 bg-white/[0.03] px-3.5 py-2.5"
+                  >
+                    {ok ? (
+                      <CheckCircle2 size={15} className="mt-0.5 shrink-0 text-emerald-300" />
+                    ) : (
+                      <XCircle size={15} className="mt-0.5 shrink-0 text-amber-300" />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 text-[12.5px] text-slate-200">
+                        {c.label}
+                        <span className="font-mono text-[10px] text-slate-600">{String(c.key)}</span>
+                        <span className={`ml-auto text-[10.5px] ${ok ? 'text-emerald-300' : 'text-amber-300'}`}>
+                          {ok ? '可用' : '不可用'}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        {c.note}
+                        {!ok && st.reason ? <span className="text-amber-200/80"> · 原因：{st.reason}</span> : null}
+                      </div>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          ) : (
+            <div className="text-[12px] text-slate-500">无法获取能力自检结果（后端不可达）。</div>
+          )}
+          {caps?.reasons && caps.reasons.length > 0 && (
+            <div className="mt-3 rounded-xl border border-amber-300/20 bg-amber-400/8 px-3.5 py-2.5 text-[11.5px] text-amber-100">
+              <div className="mb-1 font-medium">后端降级原因列表</div>
+              <ul className="list-inside list-disc space-y-0.5 font-mono text-[11px] text-amber-200/90">
+                {caps.reasons.map((r, i) => (
+                  <li key={i} className="break-all">
+                    {r}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
+
+        {/* About */}
+        <div className="glass rounded-2xl p-5 text-[11.5px] leading-relaxed text-slate-500">
+          <div className="mb-1 flex items-center gap-2 text-[12.5px] font-medium text-slate-300">
+            <Save size={13} className="text-cyan-300" />
+            关于 LANtern
+          </div>
+          家庭局域网感知与网络健康工具 · Go 单二进制 + 内嵌 React 前端 + SQLite · 版本 {version}。
+          通知走站内通知中心（SSE），不接入 Slack / 邮件。扫描状态每 1.5 秒轮询（扫描中）刷新。
+          <RefreshCw size={11} className="ml-1 inline" />
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function KeyVal({
+  label,
+  value,
+  mono,
+  tone,
+  title,
+}: {
+  label: string
+  value: string
+  mono?: boolean
+  tone?: 'ok' | 'warn'
+  title?: string
+}) {
+  return (
+    <div className="rounded-xl border border-white/8 bg-white/[0.03] px-3.5 py-2.5" title={title}>
+      <div className="text-[10px] tracking-wider text-slate-500 uppercase">{label}</div>
+      <div
+        className={[
+          'mt-1 truncate text-[12.5px] font-medium',
+          mono ? 'font-mono' : '',
+          tone === 'ok' ? 'text-emerald-300' : tone === 'warn' ? 'text-amber-300' : 'text-slate-200',
+        ].join(' ')}
+      >
+        {value}
       </div>
     </div>
   )
@@ -128,7 +457,7 @@ function InfoTile({
       </div>
       <div
         className={[
-          'mt-1.5 font-mono text-[13px] font-medium',
+          'mt-1.5 truncate font-mono text-[13px] font-medium',
           tone === 'ok' ? 'text-emerald-300' : tone === 'warn' ? 'text-amber-300' : 'text-slate-200',
         ].join(' ')}
       >
@@ -143,5 +472,7 @@ function formatUptime(sec: number): string {
   if (sec < 3600) return `${Math.floor(sec / 60)}m ${sec % 60}s`
   const h = Math.floor(sec / 3600)
   const m = Math.floor((sec % 3600) / 60)
-  return `${h}h ${m}m`
+  if (h < 24) return `${h}h ${m}m`
+  const d = Math.floor(h / 24)
+  return `${d}d ${h % 24}h`
 }

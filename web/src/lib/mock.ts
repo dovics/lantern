@@ -1,8 +1,8 @@
-import type { Device } from '../api/types'
+import type { Device, DeviceEvent, DeviceIPEntry, NotificationItem } from '../api/types'
 
-// Built-in demo topology used when the API is unreachable or returns no
-// devices (fresh install before Phase 1 discovery is wired up). Keep this
-// list small and obviously demo-flavoured: it is only ever a fallback.
+// Built-in demo data used ONLY when the backend cannot be reached at all.
+// When the backend responds with an empty device list we show a real empty
+// state instead — never mock data.
 const now = Math.floor(Date.now() / 1000)
 
 export const MOCK_DEVICES: Device[] = [
@@ -17,9 +17,14 @@ export const MOCK_DEVICES: Device[] = [
     type: 'router',
     online: true,
     is_gateway: true,
-    services: ['upnp'],
+    services: ['upnp', 'igd'],
     first_seen: now - 86400 * 30,
     last_seen: now,
+    online_since: now - 86400 * 3,
+    disconnects: 1,
+    uptime_seconds: 86400 * 29,
+    current_uptime_seconds: 86400 * 3,
+    type_source: 'auto',
   },
   {
     id: 2,
@@ -35,6 +40,11 @@ export const MOCK_DEVICES: Device[] = [
     services: ['ssh', 'lantern'],
     first_seen: now - 86400 * 30,
     last_seen: now,
+    online_since: now - 86400 * 12,
+    disconnects: 0,
+    uptime_seconds: 86400 * 29,
+    current_uptime_seconds: 86400 * 12,
+    type_source: 'manual',
   },
   {
     id: 3,
@@ -50,6 +60,11 @@ export const MOCK_DEVICES: Device[] = [
     services: ['ssh'],
     first_seen: now - 86400 * 14,
     last_seen: now,
+    online_since: now - 3600 * 5,
+    disconnects: 7,
+    uptime_seconds: 86400 * 10,
+    current_uptime_seconds: 3600 * 5,
+    type_source: 'auto',
   },
   {
     id: 4,
@@ -65,6 +80,11 @@ export const MOCK_DEVICES: Device[] = [
     services: [],
     first_seen: now - 86400 * 7,
     last_seen: now,
+    online_since: now - 1800,
+    disconnects: 14,
+    uptime_seconds: 86400 * 3,
+    current_uptime_seconds: 1800,
+    type_source: 'auto',
   },
   {
     id: 5,
@@ -80,6 +100,11 @@ export const MOCK_DEVICES: Device[] = [
     services: ['airplay'],
     first_seen: now - 86400 * 20,
     last_seen: now - 7200,
+    online_since: 0,
+    disconnects: 5,
+    uptime_seconds: 86400 * 4,
+    current_uptime_seconds: 0,
+    type_source: 'auto',
   },
   {
     id: 6,
@@ -95,6 +120,11 @@ export const MOCK_DEVICES: Device[] = [
     services: ['smb', 'dsm'],
     first_seen: now - 86400 * 30,
     last_seen: now,
+    online_since: now - 86400 * 20,
+    disconnects: 2,
+    uptime_seconds: 86400 * 29,
+    current_uptime_seconds: 86400 * 20,
+    type_source: 'auto',
   },
   {
     id: 7,
@@ -110,5 +140,48 @@ export const MOCK_DEVICES: Device[] = [
     services: ['ipp'],
     first_seen: now - 86400 * 30,
     last_seen: now - 86400,
+    online_since: 0,
+    disconnects: 9,
+    uptime_seconds: 86400 * 1,
+    current_uptime_seconds: 0,
+    type_source: 'auto',
+  },
+]
+
+export const MOCK_EVENTS: Record<number, DeviceEvent[]> = {
+  2: [
+    { id: 103, device_id: 2, kind: 'online', detail: '上线 · neighbor', occurred_at: now - 86400 * 12 },
+    { id: 102, device_id: 2, kind: 'offline', detail: '离线 · 连续 2 轮无响应', occurred_at: now - 86400 * 12 - 300 },
+    { id: 101, device_id: 2, kind: 'ip_change', detail: 'IP 变更', meta: '{"old_ip":"192.168.1.57","ip":"192.168.1.59"}', occurred_at: now - 86400 * 14 },
+    { id: 100, device_id: 2, kind: 'online', detail: '上线 · icmp', occurred_at: now - 86400 * 20 },
+  ],
+  5: [
+    { id: 203, device_id: 5, kind: 'offline', detail: '离线 · 连续 2 轮无响应', occurred_at: now - 7200 },
+    { id: 202, device_id: 5, kind: 'online', detail: '上线 · tcp', occurred_at: now - 7200 - 5400 },
+  ],
+}
+
+export const MOCK_IPS: Record<number, DeviceIPEntry[]> = {
+  2: [
+    { ip: '192.168.1.59', first_seen: now - 86400 * 14, last_seen: now },
+    { ip: '192.168.1.57', first_seen: now - 86400 * 30, last_seen: now - 86400 * 14 },
+  ],
+}
+
+export const MOCK_NOTIFICATIONS: NotificationItem[] = [
+  {
+    id: 1,
+    kind: 'new_device',
+    title: '发现新设备',
+    body: '192.168.1.95 · aa:bb:cc:00:00:04 · Google',
+    device_id: 4,
+    created_at: now - 600,
+  },
+  {
+    id: 2,
+    kind: 'public_ip',
+    title: '公网 IP 发生变化',
+    body: '203.0.113.10 → 203.0.113.24',
+    created_at: now - 3600,
   },
 ]

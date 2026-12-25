@@ -1,14 +1,15 @@
 import { Handle, Position, type Node, type NodeProps } from '@xyflow/react'
-import { Check, Copy, Power, WifiOff } from 'lucide-react'
+import { Check, Copy, History, Power, WifiOff } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { Device } from '../api/types'
-import { deviceMeta } from '../lib/deviceMeta'
+import { deviceMeta, formatDuration, formatTime, relativeTime } from '../lib/deviceMeta'
 
 export interface DeviceNodeData extends Record<string, unknown> {
   device: Device
   highlighted?: boolean
   dimmed?: boolean
-  renamed?: boolean
+  /** increments whenever an SSE update touches this device to trigger a bump */
+  pulseKey?: number
   onRequestRename?: (device: Device) => void
 }
 
@@ -22,7 +23,7 @@ const HANDLES: { id: string; position: Position }[] = [
 ]
 
 export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
-  const { device, highlighted, dimmed, renamed, onRequestRename } = data
+  const { device, highlighted, dimmed, pulseKey } = data
   const meta = deviceMeta(device.type)
   const Icon = meta.icon
   const online = device.online
@@ -31,16 +32,18 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
 
   // Pulse the card briefly whenever the backend pushes an update for it.
   useEffect(() => {
-    if (!renamed) return
+    if (!pulseKey) return
     setBump(true)
-    const t = window.setTimeout(() => setBump(false), 700)
+    const t = window.setTimeout(() => setBump(false), 800)
     return () => window.clearTimeout(t)
-  }, [renamed])
+  }, [pulseKey])
 
   const accent = online ? meta.color : '#64748b'
+  const title = device.name || device.hostname || device.ip || device.mac
 
   const copyValue = async (value: string, e: React.MouseEvent) => {
     e.stopPropagation()
+    if (!value) return
     try {
       await navigator.clipboard.writeText(value)
       setCopied(true)
@@ -50,26 +53,34 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
     }
   }
 
+  const dispatch = (name: string) => (e: React.MouseEvent) => {
+    e.stopPropagation()
+    window.dispatchEvent(new CustomEvent(name, { detail: device }))
+  }
+
+  const uptime = device.current_uptime_seconds ?? (online && device.online_since ? Math.max(0, Math.floor(Date.now() / 1000) - device.online_since) : 0)
+
   return (
     <div
       className={[
-        'lantern-node-ring group relative w-[220px] rounded-2xl px-4 py-3 transition-all duration-300',
-        online ? 'glass' : 'glass opacity-55 saturate-50',
-        highlighted ? 'glow-border-cyan scale-[1.03]' : '',
+        'lantern-node-ring group relative w-[224px] rounded-2xl px-3.5 py-3 transition-all duration-300',
+        online ? 'glass' : 'glass opacity-60 saturate-50',
+        highlighted ? 'glow-border-cyan' : '',
         dimmed ? 'opacity-35' : '',
-        bump ? 'scale-[1.05]' : '',
+        bump ? 'scale-[1.04]' : highlighted ? 'scale-[1.02]' : '',
       ].join(' ')}
       style={{
         boxShadow: online
           ? `0 0 0 1px ${accent}33, 0 14px 40px -18px ${accent}aa, inset 0 1px 0 0 rgb(255 255 255 / 0.06)`
           : undefined,
-        transform: bump ? 'scale(1.05)' : highlighted ? 'scale(1.03)' : undefined,
       }}
       onDoubleClick={(e) => {
         e.stopPropagation()
-        onRequestRename?.(device)
+        data.onRequestRename?.(device)
       }}
-      title={`${device.name || device.hostname || device.ip} · 双击重命名`}
+      title={`${title} · 双击重命名 · 右键更多操作`}
+      data-device-id={device.id}
+      data-online={online ? 'true' : 'false'}
     >
       {/* Hidden connection handles on all four sides */}
       {HANDLES.map((h) => (
@@ -87,9 +98,9 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
         />
       )}
 
-      <div className="relative flex items-start gap-3">
+      <div className="relative flex items-start gap-2.5">
         {/* Icon medallion with pulse ring */}
-        <div className="relative mt-0.5 flex h-11 w-11 shrink-0 items-center justify-center">
+        <div className="relative mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center">
           {online && (
             <span
               className="animate-pulse-ring absolute inset-0 rounded-full"
@@ -97,7 +108,7 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
             />
           )}
           <div
-            className="relative flex h-11 w-11 items-center justify-center rounded-full border"
+            className="relative flex h-10 w-10 items-center justify-center rounded-full border"
             style={{
               borderColor: `${accent}66`,
               background: online
@@ -106,7 +117,7 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
               boxShadow: online ? `0 0 18px -2px ${accent}88` : 'none',
             }}
           >
-            <Icon size={20} strokeWidth={1.9} style={{ color: online ? accent : '#94a3b8' }} />
+            <Icon size={18} strokeWidth={1.9} style={{ color: online ? accent : '#94a3b8' }} />
           </div>
           {/* Online/offline status dot */}
           <span
@@ -119,14 +130,14 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
         </div>
 
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 pr-10">
             <div
               className={[
-                'truncate text-[13.5px] font-semibold tracking-tight',
+                'truncate text-[13px] font-semibold tracking-tight',
                 online ? 'text-slate-50' : 'text-slate-400',
               ].join(' ')}
             >
-              {device.name || device.hostname || device.ip}
+              {title}
             </div>
             {device.is_gateway && (
               <span className="shrink-0 rounded bg-cyan-400/15 px-1.5 py-px text-[9.5px] font-medium text-cyan-200">
@@ -144,17 +155,21 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
               </span>
             )}
           </div>
-          <div className="mt-0.5 truncate text-[10.5px] text-slate-500">
-            {device.name && device.hostname ? device.hostname : device.vendor || device.mac}
+          <div className="mt-0.5 truncate font-mono text-[10px] text-slate-500">{device.mac}</div>
+          <div className="truncate text-[10.5px] text-slate-500">
+            {[device.vendor, device.hostname && device.hostname !== title ? device.hostname : '']
+              .filter(Boolean)
+              .join(' · ') || meta.label}
           </div>
         </div>
 
         {/* Hover quick actions */}
-        <div className="absolute top-2 right-2 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
+        <div className="absolute top-2 right-2 flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
           <button
             type="button"
             className="rounded-md p-1 text-slate-400 hover:bg-white/10 hover:text-cyan-200"
-            title="复制 IP"
+            title={copied ? '已复制' : '复制 IP'}
+            aria-label="复制 IP"
             onClick={(e) => copyValue(device.ip, e)}
           >
             {copied ? <Check size={13} /> : <Copy size={13} />}
@@ -162,39 +177,61 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
           <button
             type="button"
             className="rounded-md p-1 text-slate-400 hover:bg-white/10 hover:text-cyan-200"
-            title="Wake-on-LAN（占位）"
-            onClick={(e) => {
-              e.stopPropagation()
-              if (typeof window !== 'undefined') {
-                window.dispatchEvent(new CustomEvent('lantern:wol', { detail: device }))
-              }
-            }}
+            title="查看在线历史"
+            aria-label="查看在线历史"
+            onClick={dispatch('lantern:history')}
+          >
+            <History size={13} />
+          </button>
+          <button
+            type="button"
+            className="rounded-md p-1 text-slate-400 hover:bg-white/10 hover:text-cyan-200"
+            title="Wake-on-LAN"
+            aria-label="Wake-on-LAN"
+            onClick={dispatch('lantern:wol')}
           >
             <Power size={13} />
           </button>
         </div>
       </div>
 
-      {/* Bottom meta row: services / note */}
-      <div className="relative mt-2.5 flex items-center justify-between gap-2 border-t border-white/5 pt-2">
-        <div className="flex min-w-0 items-center gap-1">
-          {(device.services ?? []).slice(0, 3).map((svc) => (
-            <span
-              key={svc}
-              className="rounded bg-white/5 px-1.5 py-px font-mono text-[9.5px] text-slate-400"
-            >
-              {svc}
-            </span>
-          ))}
-          {(!device.services || device.services.length === 0) && (
-            <span className="text-[10px] text-slate-600">{meta.label}</span>
-          )}
-        </div>
-        {device.note && (
-          <span className="truncate text-[10px] text-slate-500" title={device.note}>
-            {device.note}
+      {/* Bottom stats row: services + uptime/disconnects */}
+      <div className="relative mt-2.5 space-y-1.5 border-t border-white/5 pt-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-1">
+            {(device.services ?? []).slice(0, 3).map((svc) => (
+              <span
+                key={svc}
+                className="truncate rounded bg-white/5 px-1.5 py-px font-mono text-[9.5px] text-slate-400"
+              >
+                {svc}
+              </span>
+            ))}
+            {(!device.services || device.services.length === 0) && (
+              <span className="text-[10px] text-slate-600">{meta.label}</span>
+            )}
+            {(device.services?.length ?? 0) > 3 && (
+              <span className="text-[9.5px] text-slate-500">+{(device.services?.length ?? 0) - 3}</span>
+            )}
+          </div>
+          <span className="shrink-0 font-mono text-[9.5px] text-slate-500" title="掉线次数">
+            ⤓ {device.disconnects ?? 0}
           </span>
-        )}
+        </div>
+        <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500">
+          {online ? (
+            <span className="truncate" title={`本次在线自 ${formatTime(device.online_since)}`}>
+              在线 {formatDuration(uptime)}
+            </span>
+          ) : (
+            <span className="truncate" title={formatTime(device.last_seen)}>
+              最近在线 {relativeTime(device.last_seen)}
+            </span>
+          )}
+          <span className="shrink-0 truncate text-slate-600" title={device.note || device.vendor}>
+            {device.note || device.vendor || '—'}
+          </span>
+        </div>
       </div>
 
       {/* Highlight ring */}

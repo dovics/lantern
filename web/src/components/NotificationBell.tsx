@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { Bell, BellRing, CheckCheck, Inbox } from 'lucide-react'
+import { Bell, BellRing, CheckCheck, Inbox, Radio } from 'lucide-react'
 import { markAllNotificationsRead, markNotificationRead } from '../api/client'
 import type { NotificationItem } from '../api/types'
 import { queryKeys, useNotificationsQuery } from '../hooks/queries'
 import { relativeTime } from '../lib/deviceMeta'
+import { useNav } from './NavContext'
 
 const KIND_META: Record<string, { label: string; dot: string }> = {
   info: { label: '通知', dot: 'bg-sky-400' },
@@ -22,15 +23,23 @@ function kindMeta(kind: string) {
 interface NotificationBellProps {
   /** Unread count coming from SSE bumps, merged with query data. */
   liveUnread?: number | null
+  /** Notifications pushed via SSE that may not be in the query cache yet. */
+  liveItems?: NotificationItem[]
 }
 
-export function NotificationBell({ liveUnread = null }: NotificationBellProps) {
+export function NotificationBell({ liveUnread = null, liveItems = [] }: NotificationBellProps) {
   const [open, setOpen] = useState(false)
   const panelRef = useRef<HTMLDivElement>(null)
   const { data, isError } = useNotificationsQuery()
   const queryClient = useQueryClient()
+  const nav = useNav()
 
-  const items = data?.notifications ?? []
+  const items = useMemo(() => {
+    const byId = new Map<number, NotificationItem>()
+    for (const n of data?.notifications ?? []) byId.set(n.id, n)
+    for (const n of liveItems) if (!byId.has(n.id)) byId.set(n.id, n)
+    return [...byId.values()]
+  }, [data, liveItems])
   const unread = Math.max(data?.unread ?? 0, liveUnread ?? 0, items.filter((n) => !n.read_at).length)
 
   const readOne = useMutation({
@@ -58,6 +67,14 @@ export function NotificationBell({ liveUnread = null }: NotificationBellProps) {
 
   const sorted = useMemo(() => [...items].sort((a, b) => b.created_at - a.created_at), [items])
 
+  const handleOpenItem = (item: NotificationItem) => {
+    if (!item.read_at) readOne.mutate(item.id)
+    if (item.device_id != null) {
+      setOpen(false)
+      nav.openDevice({ view: 'topology', deviceId: item.device_id })
+    }
+  }
+
   return (
     <div className="relative" ref={panelRef}>
       <button
@@ -70,6 +87,7 @@ export function NotificationBell({ liveUnread = null }: NotificationBellProps) {
             : 'border-white/10 bg-white/[0.04] text-slate-300 hover:border-white/20 hover:bg-white/[0.08] hover:text-slate-50',
         ].join(' ')}
         aria-label={`通知中心（${unread} 条未读）`}
+        aria-expanded={open}
         title="通知中心"
       >
         {unread > 0 ? <BellRing size={17} /> : <Bell size={17} />}
@@ -92,7 +110,9 @@ export function NotificationBell({ liveUnread = null }: NotificationBellProps) {
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -6, scale: 0.98 }}
             transition={{ duration: 0.15, ease: 'easeOut' }}
-            className="glass-strong absolute right-0 z-50 mt-2.5 w-[min(92vw,380px)] overflow-hidden rounded-2xl"
+            className="glass-strong absolute right-0 z-50 mt-2.5 w-[min(92vw,400px)] overflow-hidden rounded-2xl"
+            role="dialog"
+            aria-label="通知列表"
           >
             <div className="flex items-center justify-between border-b border-white/8 px-4 py-3">
               <div>
@@ -112,7 +132,7 @@ export function NotificationBell({ liveUnread = null }: NotificationBellProps) {
               </button>
             </div>
 
-            <div className="max-h-[min(60vh,420px)] overflow-y-auto">
+            <div className="max-h-[min(62vh,440px)] overflow-y-auto">
               {sorted.length === 0 ? (
                 <div className="flex flex-col items-center gap-2 px-4 py-10 text-slate-500">
                   <Inbox size={26} strokeWidth={1.5} />
@@ -122,7 +142,14 @@ export function NotificationBell({ liveUnread = null }: NotificationBellProps) {
                   </div>
                 </div>
               ) : (
-                sorted.map((n) => <NotificationRow key={n.id} item={n} onRead={() => readOne.mutate(n.id)} />)
+                sorted.map((n) => (
+                  <NotificationRow
+                    key={n.id}
+                    item={n}
+                    onOpen={() => handleOpenItem(n)}
+                    onRead={() => readOne.mutate(n.id)}
+                  />
+                ))
               )}
             </div>
           </motion.div>
@@ -132,17 +159,34 @@ export function NotificationBell({ liveUnread = null }: NotificationBellProps) {
   )
 }
 
-function NotificationRow({ item, onRead }: { item: NotificationItem; onRead: () => void }) {
+function NotificationRow({
+  item,
+  onOpen,
+  onRead,
+}: {
+  item: NotificationItem
+  onOpen: () => void
+  onRead: () => void
+}) {
   const meta = kindMeta(item.kind)
   const unread = !item.read_at
+  const clickable = item.device_id != null
   return (
-    <button
-      type="button"
-      onClick={() => unread && onRead()}
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={onOpen}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          onOpen()
+        }
+      }}
       className={[
-        'flex w-full items-start gap-3 border-b border-white/5 px-4 py-3 text-left transition-colors last:border-b-0',
+        'flex w-full cursor-pointer items-start gap-3 border-b border-white/5 px-4 py-3 text-left transition-colors last:border-b-0 focus:outline-none focus-visible:bg-cyan-400/10',
         unread ? 'bg-cyan-400/[0.045] hover:bg-cyan-400/[0.09]' : 'hover:bg-white/[0.04]',
       ].join(' ')}
+      title={clickable ? '点击查看设备' : '点击标记为已读'}
     >
       <span className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${meta.dot} ${unread ? 'shadow-[0_0_8px_currentColor]' : 'opacity-40'}`} />
       <div className="min-w-0 flex-1">
@@ -152,8 +196,29 @@ function NotificationRow({ item, onRead }: { item: NotificationItem; onRead: () 
           {unread && <span className="ml-auto shrink-0 text-[9.5px] font-medium text-cyan-300">未读</span>}
         </div>
         {item.body && <div className="mt-0.5 text-[11.5px] leading-relaxed text-slate-400">{item.body}</div>}
-        <div className="mt-1 font-mono text-[10px] text-slate-600">{relativeTime(item.created_at)}</div>
+        <div className="mt-1 flex items-center gap-2">
+          <span className="font-mono text-[10px] text-slate-600">{relativeTime(item.created_at)}</span>
+          {clickable && (
+            <span className="inline-flex items-center gap-0.5 text-[10px] text-cyan-400/80">
+              <Radio size={9} /> 查看设备
+            </span>
+          )}
+        </div>
       </div>
-    </button>
+      {unread && (
+        <button
+          type="button"
+          aria-label="标记为已读"
+          title="标记为已读"
+          onClick={(e) => {
+            e.stopPropagation()
+            onRead()
+          }}
+          className="mt-0.5 shrink-0 rounded-md p-1 text-slate-500 hover:bg-white/10 hover:text-cyan-200"
+        >
+          <CheckCheck size={12} />
+        </button>
+      )}
+    </div>
   )
 }
