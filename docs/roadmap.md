@@ -38,9 +38,9 @@
 
 ## Phase 3 · 长期（按需）
 
-- [ ] ARP 异常 / IP 冲突 / 网关 MAC 突变被动检测
-- [ ] 公网暴露自检
-- [ ] 事件 webhook（Home Assistant / 脚本）
+- [x] ARP 异常 / IP 冲突 / 网关 MAC 突变被动检测
+- [x] 公网暴露自检
+- [x] 事件 webhook（Home Assistant / 脚本）
 - [ ] 重议原 C/D 组剩余想法
 
 ## 明确不在路线图内
@@ -79,3 +79,16 @@
 - x99 实测：服务 12 项、健康 6 目标（网关 ICMP ~1ms）、DNS 4/4、测速 ~47Mbps、IPv6 无全局地址/通配监听 25/风险 none；内存 ~21MB。
 
 **Phase 1 出口提醒**：7 天稳定性观察仍在进行（18080 实例，更新到 8268377 镜像后建议重新开始计时）。
+
+---
+
+## Phase 3 进展（2026-12-26）
+
+实现与契约见 `docs/phase3-notes.md`（后端 677b1e5 + 前端 62a46a5，main 已合并）：
+
+- ARP 安全被动检测（`/api/security/status|events|gateway/accept|ack`）：IP 冲突、网关 MAC 突变（基线），rogue router、多 IP/ARP 异常观察，冷却去重，security_events 表 + 站内通知 + SSE `security`。
+- 公网暴露自检（`/api/security/exposure|/check`）：UPnP 映射逐条风险（内部监听匹配、P2P 工具自动映射标注）+ 本机通配敏感监听端口 + 评分/建议；仅本地视角，无法验证运营商/光猫防火墙。实测 5 条 Tailscale 映射 low/score 10。
+- 事件 webhook 出口（`/api/webhooks` CRUD、`/test`、`/events`、`/deliveries`）：设备上线/离线/新设备/IP 变更、公网 IP、UPnP 创建/删除/重建、安全事件、扫描完成等；HMAC-SHA256 签名（`X-Lantern-Signature`）、10s/60s/300s 重试、异步有界队列；实测本机接收服务收到 test 与 scan.completed 投递。
+- "重议原 C/D 组剩余想法"：C（安全嗅觉）与 D（自动化出口）核心均已纳入本轮；剩余扩展想法（如外部公网探测回调、更多通知渠道等）后续按需再议。
+
+**整体状态**：Phase 0/1/2/3 路线图功能全部完成；仅 Phase 1 的 7 天连续稳定性观察仍在计时（待主人更新 18080 镜像到最新 main 后建议重新起算）。
