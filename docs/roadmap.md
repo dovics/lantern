@@ -56,3 +56,12 @@
 **待完成出口**：连续运行 7 天稳定性观察（内存 < 100 MB、无崩溃、核心操作均可在界面完成）——待部署常驻后开始计时。
 
 **2026-12-25 增量**：Tailscale tailnet 节点发现（经 tailscaled LocalAPI 只读读取 peer 状态，`network="tailnet"` 设备、迁移 `0004_tailnet`、capabilities/system/SSE 契约）见 `docs/phase1-tailnet-notes.md`；x99 实测发现 7 个 tailnet 节点（6 在线 / 1 离线）。
+
+---
+
+## 2026-12-25 主人试用反馈修复（已合入 main）
+
+- 拓扑节点悬停操作条移出卡片，不再遮挡名称/IP（08ca6ea、a3d5b32）。
+- UPnP 映射页：目标不在局域网/离线/本机标注；非本机目标 `deletable=false` 提示；光猫拒绝删除非本机映射时返回 `409 delete_rejected` 与明确原因，不再误报成功（89ff495、08ca6ea）。华为光猫只允许映射目标设备自身删除条目，ZeroTier 遗留的 `UDP 54726 → 192.168.1.100` 需在原设备或光猫管理页清理。
+- **Tailscale tailnet 节点发现**（3b8a6c4，迁移 0004）：经 `/var/run/tailscale/tailscaled.sock` 只读 LocalAPI 同步 peer（network=tailnet，带 OS/在线/DNSName），compose 只读挂载该目录；前 9 台 LAN + 7 台 tailnet 共 16 台。
+- **设备识别增强**（ed550ed，迁移 0005）：反向 PTR/NetBIOS/mDNS SRV/TXT/model、首轮/手动扫描时 TCP 端口与 HTTP 头指纹、OUI/名称启发式，返回 `type_reason`/`type_confidence`/`open_ports`/`model`；实测 LAN 9 台中 7 台给出类型与依据，其余给出“随机 MAC/证据不足”原因，可手动改类型。
