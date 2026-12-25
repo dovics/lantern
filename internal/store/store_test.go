@@ -513,7 +513,7 @@ func TestMigration0004PreservesExistingData(t *testing.T) {
 	if _, err := st.DB().Exec(`DROP INDEX idx_devices_network`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.DB().Exec(`DELETE FROM schema_migrations WHERE version IN (4, 5)`); err != nil {
+	if _, err := st.DB().Exec(`DELETE FROM schema_migrations WHERE version IN (4, 5, 6)`); err != nil {
 		t.Fatal(err)
 	}
 	// Simulate a v3 devices table: rebuild without the 0004 columns.
@@ -560,7 +560,8 @@ func TestMigration0004PreservesExistingData(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Reopen: migrations 0004 (tailnet) and 0005 (device fingerprint) run.
+	// Reopen: migrations 0004 (tailnet), 0005 (device fingerprint) and 0006
+	// (phase 2 metrics) run.
 	st2, err := Open(path)
 	if err != nil {
 		t.Fatalf("reopen v3 db: %v", err)
@@ -570,8 +571,8 @@ func TestMigration0004PreservesExistingData(t *testing.T) {
 	if err := st2.DB().QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 5 {
-		t.Fatalf("schema version = %d, want 5", version)
+	if version != 6 {
+		t.Fatalf("schema version = %d, want 6", version)
 	}
 	got, err := st2.GetDevice(ctx, lan.ID)
 	if err != nil {
@@ -634,6 +635,9 @@ func TestMigration0004PreservesExistingData(t *testing.T) {
 	}
 	if err := st3.DB().QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = 5`).Scan(&version); err != nil || version != 1 {
 		t.Fatalf("migration 5 rows = %d err=%v", version, err)
+	}
+	if err := st3.DB().QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = 6`).Scan(&version); err != nil || version != 1 {
+		t.Fatalf("migration 6 rows = %d err=%v", version, err)
 	}
 }
 
@@ -795,14 +799,14 @@ func TestMigration0005UpgradesTailnet0004DB(t *testing.T) {
 	if _, err := st.DB().Exec(`PRAGMA foreign_keys = ON`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.DB().Exec(`DELETE FROM schema_migrations WHERE version = 5`); err != nil {
+	if _, err := st.DB().Exec(`DELETE FROM schema_migrations WHERE version IN (5, 6)`); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	// Reopen: only 0005 runs.
+	// Reopen: 0005 and 0006 run.
 	st2, err := Open(path)
 	if err != nil {
 		t.Fatalf("reopen v4 db: %v", err)
@@ -812,8 +816,8 @@ func TestMigration0005UpgradesTailnet0004DB(t *testing.T) {
 	if err := st2.DB().QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 5 {
-		t.Fatalf("schema version = %d, want 5", version)
+	if version != 6 {
+		t.Fatalf("schema version = %d, want 6", version)
 	}
 	gotLAN, err := st2.GetDevice(ctx, lan.ID)
 	if err != nil {
@@ -880,6 +884,9 @@ func TestMigration0005UpgradesTailnet0004DB(t *testing.T) {
 	defer st3.Close()
 	if err := st3.DB().QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = 5`).Scan(&version); err != nil || version != 1 {
 		t.Fatalf("migration 5 rows = %d err=%v", version, err)
+	}
+	if err := st3.DB().QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = 6`).Scan(&version); err != nil || version != 1 {
+		t.Fatalf("migration 6 rows = %d err=%v", version, err)
 	}
 }
 

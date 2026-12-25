@@ -27,6 +27,21 @@ const (
 	// DefaultTailscaleMode is "auto": use the socket when it exists and is
 	// readable, otherwise skip silently and report why in capabilities.
 	DefaultTailscaleMode = "auto"
+
+	// Phase 2 metrics defaults.
+	DefaultHealthInterval   = 60 * time.Second
+	DefaultHealthMaxTargets = 8
+	DefaultMetricsRetention = 168 * time.Hour
+	DefaultDNSInterval      = 300 * time.Second
+	DefaultDNSRetention     = 720 * time.Hour
+	DefaultSpeedInterval    = 1800 * time.Second
+	DefaultSpeedURL         = "http://mirrors.aliyun.com/ubuntu/ls-lR.gz"
+	DefaultSpeedBytes       = int64(5000000)
+	DefaultSpeedTimeout     = 20 * time.Second
+	DefaultIPv6Interval     = 600 * time.Second
+	DefaultIPv6Retention    = 720 * time.Hour
+	// DefaultDNSDomains are the DNS test domains.
+	DefaultDNSDomains = "www.baidu.com,goproxy.cn,github.com,registry-1.docker.io"
 )
 
 // Config is the resolved runtime configuration.
@@ -79,6 +94,43 @@ type Config struct {
 	// TailscaleRefresh is the tailnet node sync period
 	// (LANTERN_TAILSCALE_REFRESH; default 60s, clamped 10s..10m).
 	TailscaleRefresh time.Duration
+
+	// --- Phase 2 metrics ---
+	// HealthInterval is the network-health probe period (LANTERN_HEALTH_INTERVAL;
+	// default 60s; "0" disables the periodic loop, manual check still works).
+	HealthInterval time.Duration
+	// HealthMaxTargets caps health targets including the gateway
+	// (LANTERN_HEALTH_MAX_TARGETS; default 8).
+	HealthMaxTargets int
+	// MetricsRetention is how long health samples are kept
+	// (LANTERN_METRICS_RETENTION; default 168h = 7 days).
+	MetricsRetention time.Duration
+	// DNSInterval is the DNS test period (LANTERN_DNS_INTERVAL; default 300s;
+	// "0" disables periodic runs).
+	DNSInterval time.Duration
+	// DNSDomains are the domains tested (LANTERN_DNS_DOMAINS, comma separated).
+	DNSDomains []string
+	// DNSResolver is the optional resolver IP (LANTERN_DNS_RESOLVER); empty
+	// uses the system resolver.
+	DNSResolver string
+	// DNSRetention is how long DNS samples are kept (LANTERN_DNS_RETENTION;
+	// default 720h = 30 days).
+	DNSRetention time.Duration
+	// SpeedInterval is the speed test period (LANTERN_SPEED_INTERVAL; default
+	// 1800s; "0" disables).
+	SpeedInterval time.Duration
+	// SpeedURL is the download URL (LANTERN_SPEED_URL).
+	SpeedURL string
+	// SpeedBytes is the maximum bytes downloaded per test (LANTERN_SPEED_BYTES).
+	SpeedBytes int64
+	// SpeedTimeout is the overall speed test timeout (LANTERN_SPEED_TIMEOUT).
+	SpeedTimeout time.Duration
+	// IPv6Interval is the IPv6 snapshot period (LANTERN_IPV6_INTERVAL; default
+	// 600s; "0" disables periodic snapshots).
+	IPv6Interval time.Duration
+	// IPv6Retention is how long historical IPv6 snapshots are kept
+	// (LANTERN_IPV6_RETENTION; default 720h = 30 days).
+	IPv6Retention time.Duration
 	// Warnings collects non-fatal configuration problems noticed at load time.
 	Warnings []string
 }
@@ -233,7 +285,110 @@ func Load() Config {
 			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_TAILSCALE_REFRESH %q; using %s", raw, DefaultTailscaleRefresh))
 		}
 	}
+	cfg.loadMetrics()
 	return cfg
+}
+
+// loadMetrics reads the Phase 2 observability environment variables. Zero
+// disables periodic loops for the interval knobs.
+func (cfg *Config) loadMetrics() {
+	cfg.HealthInterval = DefaultHealthInterval
+	cfg.HealthMaxTargets = DefaultHealthMaxTargets
+	cfg.MetricsRetention = DefaultMetricsRetention
+	cfg.DNSInterval = DefaultDNSInterval
+	cfg.DNSDomains = splitCSV(envOr("LANTERN_DNS_DOMAINS", DefaultDNSDomains))
+	cfg.DNSResolver = strings.TrimSpace(os.Getenv("LANTERN_DNS_RESOLVER"))
+	cfg.DNSRetention = DefaultDNSRetention
+	cfg.SpeedInterval = DefaultSpeedInterval
+	cfg.SpeedURL = envOr("LANTERN_SPEED_URL", DefaultSpeedURL)
+	cfg.SpeedBytes = DefaultSpeedBytes
+	cfg.SpeedTimeout = DefaultSpeedTimeout
+	cfg.IPv6Interval = DefaultIPv6Interval
+	cfg.IPv6Retention = DefaultIPv6Retention
+
+	loadZeroable := func(key string, dst *time.Duration, def time.Duration) {
+		raw := strings.TrimSpace(os.Getenv(key))
+		if raw == "" {
+			return
+		}
+		if raw == "0" || raw == "0s" {
+			*dst = 0
+			return
+		}
+		if d, err := ParseDuration(raw); err == nil && d > 0 {
+			*dst = d
+			return
+		}
+		cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid %s %q; using %s", key, raw, def))
+	}
+	loadZeroable("LANTERN_HEALTH_INTERVAL", &cfg.HealthInterval, DefaultHealthInterval)
+	loadZeroable("LANTERN_DNS_INTERVAL", &cfg.DNSInterval, DefaultDNSInterval)
+	loadZeroable("LANTERN_SPEED_INTERVAL", &cfg.SpeedInterval, DefaultSpeedInterval)
+	loadZeroable("LANTERN_IPV6_INTERVAL", &cfg.IPv6Interval, DefaultIPv6Interval)
+	for key, dst := range map[string]*time.Duration{
+		"LANTERN_METRICS_RETENTION": &cfg.MetricsRetention,
+		"LANTERN_DNS_RETENTION":     &cfg.DNSRetention,
+		"LANTERN_IPV6_RETENTION":    &cfg.IPv6Retention,
+	} {
+		if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+			if d, err := ParseDuration(raw); err == nil && d > 0 {
+				*dst = d
+			} else {
+				def := DefaultMetricsRetention
+				switch key {
+				case "LANTERN_DNS_RETENTION":
+					def = DefaultDNSRetention
+				case "LANTERN_IPV6_RETENTION":
+					def = DefaultIPv6Retention
+				}
+				cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid %s %q; using %s", key, raw, def))
+			}
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("LANTERN_HEALTH_MAX_TARGETS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 1 && n <= 64 {
+			cfg.HealthMaxTargets = n
+		} else {
+			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_HEALTH_MAX_TARGETS %q; using %d", raw, DefaultHealthMaxTargets))
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("LANTERN_SPEED_BYTES")); raw != "" {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 && n <= 1<<30 {
+			cfg.SpeedBytes = n
+		} else {
+			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_SPEED_BYTES %q; using %d", raw, DefaultSpeedBytes))
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("LANTERN_SPEED_TIMEOUT")); raw != "" {
+		if d, err := ParseDuration(raw); err == nil && d > 0 {
+			if d < time.Second {
+				d = time.Second
+			}
+			if d > 5*time.Minute {
+				d = 5 * time.Minute
+			}
+			cfg.SpeedTimeout = d
+		} else {
+			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_SPEED_TIMEOUT %q; using %s", raw, DefaultSpeedTimeout))
+		}
+	}
+	if len(cfg.DNSDomains) == 0 {
+		cfg.DNSDomains = splitCSV(DefaultDNSDomains)
+	}
+}
+
+func splitCSV(raw string) []string {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" || seen[part] {
+			continue
+		}
+		seen[part] = true
+		out = append(out, part)
+	}
+	return out
 }
 
 // ParseDuration accepts a Go duration ("45s", "1m") or a plain integer number

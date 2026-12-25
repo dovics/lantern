@@ -94,6 +94,12 @@ type Device struct {
 	OpenPorts []int `json:"open_ports"`
 	// Model is the model name reported via UPnP or mDNS TXT, when available.
 	Model string `json:"model,omitempty"`
+	// HTTPTitle / HTTPServer / HTTPPort are captured from the header-only HTTP
+	// probe during discovery scans (nil/empty until captured; HTTPPort is 0
+	// when no HTTP hint exists). Used by the service catalog.
+	HTTPTitle  string `json:"http_title,omitempty"`
+	HTTPServer string `json:"http_server,omitempty"`
+	HTTPPort   int    `json:"http_port,omitempty"`
 }
 
 // Device network values.
