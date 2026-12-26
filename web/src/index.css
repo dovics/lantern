@@ -209,6 +209,17 @@
   }
 }
 
+/* Long-press friendly canvas on phones: suppress iOS text selection /
+   callout so the 500ms long-press gesture reliably opens the context menu. */
+.react-flow,
+.react-flow__pane,
+.react-flow__node {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
 /* React Flow dark tweaks */
 .react-flow {
   --xy-background-color: transparent;

@@ -24,8 +24,13 @@ export function useLongPress(
     if (!el) return
     let timer: number | undefined
     let start: { x: number; y: number; nodeId: string | null } | null = null
-    let firedAt = 0
-    let swallowReset: number | undefined
+    // True after a long press fired, until a new real touch begins (e.g. a tap
+    // on the menu that just opened). Used to swallow the compatibility
+    // mousedown/click the browser synthesises on release, no matter how long
+    // the finger stayed down — otherwise releasing after >~1s ghost-clicks a
+    // menu item under the finger (closing the menu / triggering rename).
+    let fired = false
+    let swallowUntil = 0
 
     const clear = () => {
       if (timer !== undefined) {
@@ -59,14 +64,8 @@ export function useLongPress(
       timer = window.setTimeout(() => {
         timer = undefined
         if (!start) return
-        firedAt = Date.now()
-        if (swallowReset !== undefined) window.clearTimeout(swallowReset)
-        // Compatibility mouse events follow within a few ms; never swallow a
-        // real user tap on the menu that opens after that.
-        swallowReset = window.setTimeout(() => {
-          firedAt = 0
-          swallowReset = undefined
-        }, 450)
+        fired = true
+        swallowUntil = Date.now() + 5000
         try {
           if (navigator.vibrate) navigator.vibrate(12)
         } catch {
@@ -84,34 +83,54 @@ export function useLongPress(
       if (Math.abs(t.clientX - start.x) > 10 || Math.abs(t.clientY - start.y) > 10) clear()
     }
 
-    const onTouchEnd = () => {
+    const onTouchEnd = (e: TouchEvent) => {
       clear()
       start = null
+      if (fired) {
+        // Suppress the synthetic mouse events for this touch entirely where
+        // the browser allows it (touchend is registered non-passive), and
+        // keep the window-level swallow window active as a fallback.
+        if (e.cancelable) e.preventDefault()
+        fired = false
+        swallowUntil = Date.now() + 700
+      }
+    }
+
+    // A fresh single-finger touch (e.g. tapping a menu item) ends the swallow
+    // window so the tap works normally.
+    const onAnyTouchStart = (e: TouchEvent) => {
+      if (e.touches.length === 1 && !start) {
+        fired = false
+        swallowUntil = 0
+      }
     }
 
     el.addEventListener('touchstart', onTouchStart, { capture: true, passive: true })
     el.addEventListener('touchmove', onTouchMove, { capture: true, passive: true })
-    el.addEventListener('touchend', onTouchEnd, { capture: true, passive: true })
-    el.addEventListener('touchcancel', onTouchEnd, { capture: true, passive: true })
+    el.addEventListener('touchend', onTouchEnd, { capture: true, passive: false })
+    el.addEventListener('touchcancel', onTouchEnd, { capture: true, passive: false })
+    window.addEventListener('touchstart', onAnyTouchStart, { capture: true, passive: true })
     // Window capture: must run before ContextMenu's own window-level
     // outside-click handler (and stop other listeners on the same target).
     const swallowHard = (e: Event) => {
-      if (firedAt && Date.now() - firedAt < 800) {
+      if (Date.now() < swallowUntil) {
         e.stopImmediatePropagation()
         e.stopPropagation()
         if (e.cancelable) e.preventDefault()
       }
     }
     window.addEventListener('mousedown', swallowHard, true)
+    window.addEventListener('mouseup', swallowHard, true)
     window.addEventListener('click', swallowHard, true)
     return () => {
       clear()
-      if (swallowReset !== undefined) window.clearTimeout(swallowReset)
       el.removeEventListener('touchstart', onTouchStart, { capture: true } as EventListenerOptions)
       el.removeEventListener('touchmove', onTouchMove, { capture: true } as EventListenerOptions)
       el.removeEventListener('touchend', onTouchEnd, { capture: true } as EventListenerOptions)
       el.removeEventListener('touchcancel', onTouchEnd, { capture: true } as EventListenerOptions)
+      window.removeEventListener('touchstart', onAnyTouchStart, true)
       window.removeEventListener('mousedown', swallowHard, true)
+      window.removeEventListener('mouseup', swallowHard, true)
       window.removeEventListener('click', swallowHard, true)
     }
   }, [delay, el])
