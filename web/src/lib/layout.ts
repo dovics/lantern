@@ -455,6 +455,10 @@ export interface OverlapOptions {
   samples?: number
   /** optional explicit edge polylines keyed by `${source}->${target}` (flow coords) */
   paths?: Record<string, Point[]>
+  /** optional radial curves (sampled exactly as rendered) keyed by `${source}->${target}` */
+  curves?: Record<string, RadialCurve>
+  /** optional smooth grid routes (Catmull-Rom, sampled as rendered) keyed by `${source}->${target}` */
+  routes?: Record<string, Point[]>
 }
 
 function segmentsIntersectRect(a: Point, b: Point, rect: { x: number; y: number; w: number; h: number }): boolean {
@@ -510,6 +514,8 @@ export function countEdgeNodeOverlaps(
     if (!s || !t) continue
     const key = `${edge.source}->${edge.target}`
     const poly = opts.paths?.[key]
+    const curve = opts.curves?.[key]
+    const route = opts.routes?.[key]
     let pts: Point[]
     if (poly && poly.length >= 2) {
       pts = []
@@ -520,6 +526,10 @@ export function countEdgeNodeOverlaps(
         }
       }
       pts.push(poly[poly.length - 1])
+    } else if (curve) {
+      pts = sampleRadialCurve(curve, Math.max(samples, 64))
+    } else if (route && route.length >= 2) {
+      pts = sampleRoute(route, samples)
     } else {
       pts = [
         { x: s.x + w / 2, y: s.y + h / 2 },
@@ -568,11 +578,14 @@ export function cardBoundaryPoint(
 }
 
 /**
- * Geometry for a hub→device star edge: a cubic bezier that leaves each card
- * along the ray between their centres (so it stays inside the angular sector
- * and passes through the ring gap) with a gentle perpendicular bow capped by
- * the clearance to the nearest other card. `others` are centres of the
- * non-endpoint nodes (defaults to none → max bow).
+ * Geometry for a hub→device star edge: a cubic bezier that leaves both card
+ * edges along the centre-to-centre ray (so it stays inside the angular sector
+ * and passes through the ring gap) with a natural perpendicular arc. The bow
+ * grows with the chord between the two card-edge anchors (capped at 64px) and
+ * is also capped by the clearance to the nearest other card; candidates that
+ * would still pass through a non-endpoint card are rejected and the curve
+ * bows the other way (or farther out) instead.
+ * `others` are centres of the non-endpoint nodes (defaults to none).
  */
 export function radialCurve(
   from: Point,
@@ -593,28 +606,189 @@ export function radialCurve(
   if (dist < 1e-6) return { source: from, target: to, c1: from, c2: to, bow: 0 }
   const ux = dx / dist
   const uy = dy / dist
-  // Unit normal to the ray.
+  // Unit normal to the centre ray.
   const nx = -uy
   const ny = ux
-  let clearance = Infinity
+  const source = cardBoundaryPoint(from, to, fromSize)
+  const target = cardBoundaryPoint(to, from, toSize)
+  const chord = Math.hypot(target.x - source.x, target.y - source.y)
+  if (chord < 1e-6) return { source, target, c1: source, c2: target, bow: 0 }
+  // Clearance on both sides of the ray so the arc can bend toward the open
+  // side when a neighbour sits directly on the straight line (e.g. custom
+  // boards with auto-placed cards).
+  let clearPos = Infinity
+  let clearNeg = Infinity
   for (const o of opts.others ?? []) {
     const ox = o.x - from.x
     const oy = o.y - from.y
     // Only nodes beside the segment matter (between hub and target, roughly).
     const along = ox * ux + oy * uy
     if (along < 0 || along > dist) continue
-    const perp = Math.abs(ox * nx + oy * ny)
+    const signed = ox * nx + oy * ny
     const extent = (otherSize.w / 2) * Math.abs(nx) + (otherSize.h / 2) * Math.abs(ny)
-    clearance = Math.min(clearance, perp - extent)
+    if (signed >= 0) clearPos = Math.min(clearPos, signed - extent)
+    if (signed <= 0) clearNeg = Math.min(clearNeg, -signed - extent)
   }
-  const pad = 8
-  const bow = Number.isFinite(clearance) ? Math.max(0, Math.min(18, (clearance - pad) * 0.45)) : 18
-  const source = cardBoundaryPoint(from, to, fromSize)
-  const target = cardBoundaryPoint(to, from, toSize)
-  const pull = Math.min(dist * 0.4, 220)
-  const c1 = { x: source.x + ux * pull + nx * bow, y: source.y + uy * pull + ny * bow }
-  const c2 = { x: target.x - ux * pull + nx * bow, y: target.y - uy * pull + ny * bow }
-  return { source, target, c1, c2, bow }
+  const pad = 6
+  // Arc strength scales with the visible chord, not the centre distance, so
+  // large cards never make the control points loop back past the target.
+  const desired = Math.min(chord * 0.24, 64)
+  const pull = Math.min(chord * 0.42, 240)
+  const build = (b: number): RadialCurve => ({
+    source,
+    target,
+    c1: { x: source.x + ux * pull + nx * b, y: source.y + uy * pull + ny * b },
+    c2: { x: target.x - ux * pull + nx * b, y: target.y - uy * pull + ny * b },
+    bow: b,
+  })
+  const others = opts.others ?? []
+  // Clearance-based natural bow for a given side: the curve sags about 0.75·bow
+  // at its midpoint, so cap the bow by the room between the ray and the card.
+  const capFor = (clearance: number) =>
+    Number.isFinite(clearance) ? Math.max(0, Math.min(desired, (clearance - pad) * 0.7)) : desired
+  const bowPos = capFor(clearPos)
+  const bowNeg = capFor(clearNeg)
+  // Prefer the positive normal on ties for consistent arcs around the ring.
+  const preferred = bowPos >= bowNeg ? build(bowPos) : build(-bowNeg)
+  if (!curveHitsCards(preferred, others, otherSize, pad)) return preferred
+  // A neighbour straddles the ray: try the other side, then increasing
+  // magnitudes, picking the smallest arc that clears every card.
+  const otherSign = preferred.bow >= 0 ? -1 : 1
+  const alternatives: number[] = [otherSign * (preferred.bow >= 0 ? bowNeg : bowPos)]
+  const bases = [Math.max(desired, 40), 80, 120, 160, 200, 240]
+  for (const mag of bases) alternatives.push(otherSign * mag, -otherSign * mag)
+  for (const b of alternatives) {
+    const cand = build(b)
+    if (!curveHitsCards(cand, others, otherSize, pad)) return cand
+  }
+  return preferred
+}
+
+/** True when a sampled bezier passes through any of the `others` cards. */
+function curveHitsCards(
+  curve: RadialCurve,
+  others: Point[],
+  size: { w: number; h: number },
+  pad: number,
+): boolean {
+  if (others.length === 0) return false
+  const pts = sampleRadialCurve(curve, 24)
+  for (const o of others) {
+    const rect = { x: o.x - size.w / 2 - pad, y: o.y - size.h / 2 - pad, w: size.w + 2 * pad, h: size.h + 2 * pad }
+    for (let i = 0; i < pts.length - 1; i++) {
+      if (segmentsIntersectRect(pts[i], pts[i + 1], rect)) return true
+    }
+  }
+  return false
+}
+
+// ---------------------------------------------------------------------------
+// Grid route smoothing (Catmull-Rom → cubic bezier segments)
+// ---------------------------------------------------------------------------
+
+export interface CubicSegment {
+  source: Point
+  c1: Point
+  c2: Point
+  target: Point
+}
+
+/** Corner radius (px) for grid route rounding; clamped by adjacent lane stubs. */
+export const GRID_ROUTE_RADIUS = 64
+/** Cubic circle-approximation constant (0.5523 ≈ 4/3·(√2−1)). */
+const ARC_K = 0.5523
+
+/**
+ * Converts an orthogonal grid route (through the gutter lanes) into smooth
+ * cubic bezier segments: every bend is replaced by a quarter-arc bezier of
+ * radius `radius` (clamped to half of each adjacent segment), and every
+ * straight run is emitted as a collinear cubic so the whole path is C¹
+ * continuous (no sharp corners) while staying inside the gutter lanes.
+ */
+export function routeBeziers(route: Point[], radius = GRID_ROUTE_RADIUS): CubicSegment[] {
+  const pts = dedupePoints(route)
+  if (pts.length < 2) return []
+  const n = pts.length
+  const segLen: number[] = []
+  for (let i = 0; i < n - 1; i++) segLen.push(Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y))
+  // Per-corner radius: use the full adjacent stub (so bends start right at the
+  // handle when the stub is short), then shrink neighbouring corners so two
+  // arcs on the same straight segment never overlap.
+  const r: number[] = new Array(n).fill(0)
+  for (let i = 1; i < n - 1; i++) {
+    if (segLen[i - 1] < 0.5 || segLen[i] < 0.5) continue
+    r[i] = Math.min(radius, segLen[i - 1], segLen[i])
+  }
+  for (let i = 0; i < n - 1; i++) {
+    const sum = r[i] + r[i + 1]
+    if (sum > segLen[i] && sum > 0.5) {
+      const s = segLen[i] / sum
+      r[i] *= s
+      r[i + 1] *= s
+    }
+  }
+  const segs: CubicSegment[] = []
+  const line = (a: Point, b: Point) => {
+    segs.push({
+      source: a,
+      c1: { x: a.x + (b.x - a.x) / 3, y: a.y + (b.y - a.y) / 3 },
+      c2: { x: a.x + ((b.x - a.x) * 2) / 3, y: a.y + ((b.y - a.y) * 2) / 3 },
+      target: b,
+    })
+  }
+  let cur: Point = pts[0]
+  for (let i = 1; i < n - 1; i++) {
+    if (r[i] < 0.5 || segLen[i - 1] < 0.5 || segLen[i] < 0.5) continue
+    const prev = pts[i - 1]
+    const p = pts[i]
+    const next = pts[i + 1]
+    const din = { x: (p.x - prev.x) / segLen[i - 1], y: (p.y - prev.y) / segLen[i - 1] }
+    const dout = { x: (next.x - p.x) / segLen[i], y: (next.y - p.y) / segLen[i] }
+    const rr = r[i]
+    const a = { x: p.x - din.x * rr, y: p.y - din.y * rr }
+    const b = { x: p.x + dout.x * rr, y: p.y + dout.y * rr }
+    if (Math.hypot(a.x - cur.x, a.y - cur.y) > 0.5) line(cur, a)
+    segs.push({
+      source: a,
+      c1: { x: a.x + din.x * rr * ARC_K, y: a.y + din.y * rr * ARC_K },
+      c2: { x: b.x - dout.x * rr * ARC_K, y: b.y - dout.y * rr * ARC_K },
+      target: b,
+    })
+    cur = b
+  }
+  const last = pts[n - 1]
+  if (Math.hypot(last.x - cur.x, last.y - cur.y) > 0.5) line(cur, last)
+  return segs
+}
+
+/** SVG path for a smooth (rounded-corner bezier) grid route. */
+export function smoothRoutePath(route: Point[], radius = GRID_ROUTE_RADIUS): string {
+  const segs = routeBeziers(route, radius)
+  if (segs.length === 0) return ''
+  const f = (n: number) => n.toFixed(1)
+  let d = `M ${f(segs[0].source.x)},${f(segs[0].source.y)}`
+  for (const s of segs) {
+    d += ` C ${f(s.c1.x)},${f(s.c1.y)} ${f(s.c2.x)},${f(s.c2.y)} ${f(s.target.x)},${f(s.target.y)}`
+  }
+  return d
+}
+
+/** Samples a smooth grid route as a polyline (used by overlap self-checks). */
+export function sampleRoute(route: Point[], samplesPerSegment = 24, radius = GRID_ROUTE_RADIUS): Point[] {
+  const segs = routeBeziers(route, radius)
+  if (segs.length === 0) return route.slice()
+  const out: Point[] = [{ ...segs[0].source }]
+  for (const s of segs) {
+    for (let i = 1; i <= samplesPerSegment; i++) {
+      const t = i / samplesPerSegment
+      const u = 1 - t
+      out.push({
+        x: u * u * u * s.source.x + 3 * u * u * t * s.c1.x + 3 * u * t * t * s.c2.x + t * t * t * s.target.x,
+        y: u * u * u * s.source.y + 3 * u * u * t * s.c1.y + 3 * u * t * t * s.c2.y + t * t * t * s.target.y,
+      })
+    }
+  }
+  return out
 }
 
 /** SVG cubic path for a RadialCurve. */
