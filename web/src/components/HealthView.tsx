@@ -967,7 +967,7 @@ function TargetManagerModal({
       <motion.div
         initial={{ opacity: 0, scale: 0.96, y: 8 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
-        className="glass-strong flex max-h-[82vh] w-full max-w-[520px] flex-col rounded-2xl"
+        className="glass-strong flex max-h-[calc(100dvh-1rem)] w-full max-w-[min(520px,calc(100vw-1rem))] flex-col rounded-2xl"
       >
         <div className="flex items-center gap-2 border-b border-white/8 px-5 py-3.5">
           <Settings2 size={15} className="text-cyan-300" />

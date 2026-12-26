@@ -112,7 +112,7 @@ function ConfirmDialog({ pending, onSettle }: { pending: PendingConfirm | null; 
             initial={{ scale: 0.95, y: 8 }}
             animate={{ scale: 1, y: 0 }}
             exit={{ scale: 0.97, y: 4 }}
-            className="glass-strong w-full max-w-[420px] rounded-2xl p-5 outline-none"
+            className="glass-strong max-h-[calc(100dvh-1rem)] w-full max-w-[min(420px,calc(100vw-1rem))] overflow-y-auto rounded-2xl p-5 outline-none"
           >
             <div className="mb-2 flex items-center gap-2 text-[14px] font-semibold text-slate-100">
               <TriangleAlert size={16} className={pending.danger ? 'text-rose-300' : 'text-amber-300'} />

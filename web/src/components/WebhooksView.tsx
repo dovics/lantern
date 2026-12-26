@@ -350,7 +350,7 @@ export function WebhooksView() {
             <motion.div
               initial={{ scale: 0.96, y: 8 }}
               animate={{ scale: 1, y: 0 }}
-              className="glass-strong w-full max-w-[420px] rounded-2xl p-5"
+              className="glass-strong max-h-[calc(100dvh-1rem)] w-full max-w-[min(420px,calc(100vw-1rem))] overflow-y-auto rounded-2xl p-5"
             >
               <div className="mb-2 flex items-center gap-2 text-[14px] font-semibold text-slate-100">
                 <AlertTriangle size={16} className="text-rose-300" /> 删除 Webhook
@@ -859,7 +859,7 @@ function WebhookFormModal({
         initial={{ opacity: 0, scale: 0.96, y: 8 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
         onSubmit={submit}
-        className="glass-strong flex max-h-[86vh] w-full max-w-[560px] flex-col rounded-2xl"
+        className="glass-strong flex max-h-[calc(100dvh-1rem)] w-full max-w-[min(560px,calc(100vw-1rem))] flex-col rounded-2xl"
       >
         <div className="flex items-center gap-2 border-b border-white/8 px-5 py-3.5">
           <WebhookIcon size={15} className="text-violet-300" />

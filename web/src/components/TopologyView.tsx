@@ -67,6 +67,7 @@ import { DeviceNode, type DeviceNodeData } from './DeviceNode'
 import { LanternEdge, type LanternEdgeData } from './LanternEdge'
 import { TailnetHubNode, type TailnetHubData } from './TailnetHubNode'
 import { BoardCanvas } from './TopologyBoardView'
+import { useLongPress } from '../lib/useLongPress'
 
 const nodeTypes: NodeTypes = { device: DeviceNode, tailnetHub: TailnetHubNode }
 const edgeTypes: EdgeTypes = { lantern: LanternEdge }
@@ -540,6 +541,17 @@ function TopologyInner({
 
   const closeCtx = useCallback(() => setCtx(null), [])
 
+  // Touch long-press = right-click on the built-in topology canvases.
+  const graphLongPress = useLongPress(({ nodeId, x, y }) => {
+    const d = nodeId ? tabDevices.find((t) => String(t.id) === nodeId) : null
+    if (!d) {
+      setCtx({ point: { x, y }, device: null })
+      return
+    }
+    setFocusedId(d.id)
+    setCtx({ point: { x, y }, device: d })
+  })
+
   const deviceMenu = useCallback(
     (device: Device, extraItems: MenuItem[] = []): MenuItem[] => {
       const typeChildren: MenuItem[] = DEVICE_TYPE_OPTIONS.map((t) => ({
@@ -674,12 +686,13 @@ function TopologyInner({
         <div className="absolute -bottom-32 left-1/3 h-[360px] w-[360px] rounded-full bg-violet-600/10 blur-[120px]" />
       </div>
 
-      {/* Network tabs (dark glass segmented control) */}
-      <div className="absolute top-3 left-1/2 z-10 -translate-x-1/2">
+      {/* Network tabs (dark glass segmented control) — phone: full-width scrollable strip */}
+      <div className="absolute top-2 right-2 left-2 z-10 md:top-3 md:right-auto md:left-1/2 md:-translate-x-1/2">
+        <div className="max-w-full md:max-w-[min(92vw,1100px)]">
         <div
           role="tablist"
           aria-label="拓扑网络切换"
-          className="glass-strong flex max-w-[min(92vw,1100px)] items-center gap-1 overflow-x-auto rounded-full p-1 shadow-[0_12px_40px_-16px_rgba(0,0,0,0.9)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          className="glass-strong touch-scroll no-scrollbar flex max-w-full items-center gap-1 overflow-x-auto rounded-full p-1 shadow-[0_12px_40px_-16px_rgba(0,0,0,0.9)]"
           data-testid="topology-tabs"
         >
           <TabButton
@@ -721,7 +734,7 @@ function TopologyInner({
                   data-testid={`topology-tab-board-${b.id}`}
                   data-board-id={b.id}
                   className={[
-                    'flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] transition-all',
+                    'flex min-h-8 shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] transition-all md:min-h-0',
                     active
                       ? 'bg-gradient-to-r from-violet-400/25 to-fuchsia-500/10 text-violet-50 ring-1 ring-violet-300/45'
                       : 'text-slate-400 hover:bg-white/[0.06] hover:text-slate-200',
@@ -740,12 +753,13 @@ function TopologyInner({
               onClick={openCreateBoard}
               data-testid="topology-tab-board-new"
               title="新建自定义面板"
-              className="flex items-center gap-1 rounded-full border border-dashed border-white/15 px-2.5 py-1.5 text-[11.5px] text-slate-400 transition-colors hover:border-violet-300/45 hover:bg-violet-400/10 hover:text-violet-100"
+              className="flex min-h-8 shrink-0 items-center gap-1 rounded-full border border-dashed border-white/15 px-2.5 py-1.5 text-[11.5px] text-slate-400 transition-colors hover:border-violet-300/45 hover:bg-violet-400/10 hover:text-violet-100 md:min-h-0"
             >
               <Plus size={12} />
               <span className="whitespace-nowrap">新建面板</span>
             </button>
           )}
+        </div>
         </div>
         {boardsQuery.isLoading === false && boardsError && (
           <span
@@ -759,6 +773,7 @@ function TopologyInner({
       </div>
 
       {showGraph && !isBoardTab && (
+        <div className="absolute inset-0 z-[1]" ref={graphLongPress}>
         <ReactFlow
           key={selection}
           nodes={nodes}
@@ -816,7 +831,7 @@ function TopologyInner({
           }}
           onEdgeClick={() => {}}
           onEdgeMouseLeave={() => setHoveredId(null)}
-          className="relative z-[1]"
+          className="relative h-full w-full"
         >
           <Background variant={BackgroundVariant.Dots} gap={26} size={1.2} color="rgb(148 163 184 / 0.22)" />
           <Controls showInteractive={false} position="bottom-right" />
@@ -838,6 +853,7 @@ function TopologyInner({
             style={{ width: 168, height: 112 }}
           />
         </ReactFlow>
+        </div>
       )}
 
       {/* Custom board canvas (free placement, saved positions) */}
@@ -1012,7 +1028,7 @@ function TopologyInner({
 
       {/* Demo-mode banner (backend unreachable) */}
       {demo && (
-        <div className="absolute bottom-3 left-1/2 z-10 -translate-x-1/2 rounded-full border border-amber-300/30 bg-amber-500/15 px-3.5 py-1.5 text-[11.5px] text-amber-100 shadow-[0_8px_30px_-10px_rgba(0,0,0,0.8)] backdrop-blur">
+        <div className="absolute bottom-2 left-1/2 z-10 w-max max-w-[calc(100%-1rem)] -translate-x-1/2 truncate rounded-full border border-amber-300/30 bg-amber-500/15 px-3 py-1.5 text-[11px] text-amber-100 shadow-[0_8px_30px_-10px_rgba(0,0,0,0.8)] backdrop-blur md:bottom-3 md:max-w-none md:px-3.5 md:text-[11.5px]">
           <span className="mr-1.5 inline-block h-1.5 w-1.5 rounded-full bg-amber-300 align-middle" />
           演示数据 · 无法连接后端（仅展示本地示例，不可操作真实设备）
         </div>
@@ -1085,7 +1101,7 @@ function TopologyInner({
           aria-modal="true"
           data-testid="board-delete-dialog"
         >
-          <div className="glass-strong w-full max-w-[400px] rounded-2xl p-5">
+          <div className="glass-strong max-h-[calc(100dvh-1rem)] w-full max-w-[min(400px,calc(100vw-1rem))] overflow-y-auto rounded-2xl p-5">
             <div className="text-[14px] font-semibold text-slate-100">删除面板「{boardDialog.board.name}」？</div>
             <div className="mt-1.5 text-[12px] leading-relaxed text-slate-400">
               删除后，该面板中保存的节点位置将被清除；设备本身与内置拓扑不受影响。
@@ -1147,7 +1163,7 @@ function TabButton({
       onClick={onClick}
       data-testid={testId}
       className={[
-        'flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] transition-all',
+        'flex min-h-8 shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] transition-all md:min-h-0',
         active ? activeCls : 'text-slate-400 hover:bg-white/[0.06] hover:text-slate-200',
       ].join(' ')}
     >

@@ -34,6 +34,7 @@ import { DeviceNode, type DeviceNodeData } from './DeviceNode'
 import { LanternEdge, type LanternEdgeData } from './LanternEdge'
 import { useToast } from './Toast'
 import type { MenuItem } from './ContextMenu'
+import { useLongPress } from '../lib/useLongPress'
 
 const nodeTypes: NodeTypes = { device: DeviceNode }
 const edgeTypes: EdgeTypes = { lantern: LanternEdge }
@@ -484,6 +485,28 @@ export function BoardCanvas({
     return () => window.clearTimeout(t)
   }, [board.id, deviceCount, fitView])
 
+  // Touch long-press = right-click (opens the device / pane context menu).
+  const boardLongPress = useLongPress(({ nodeId, x, y }) => {
+    const d = nodeId ? devices.find((v) => String(v.id) === nodeId) : null
+    if (!d) {
+      onPaneContextMenu({ x, y })
+      return
+    }
+    onFocus(d.id)
+    const extra: MenuItem[] = hiddenSupported
+      ? [
+          {
+            id: 'board-hide',
+            label: '在此面板隐藏该设备',
+            icon: EyeOff,
+            separatorBefore: true,
+            onSelect: () => hideDevice(d.id),
+          },
+        ]
+      : []
+    onDeviceContextMenu({ clientX: x, clientY: y } as unknown as React.MouseEvent, d, extra)
+  })
+
   return (
     <div className="relative h-full w-full" data-topology-tab="board">
       {/* Ambient background glows */}
@@ -492,10 +515,10 @@ export function BoardCanvas({
         <div className="absolute top-1/3 -right-24 h-[380px] w-[380px] rounded-full bg-violet-600/10 blur-[120px]" />
       </div>
 
-      {/* Board toolbar */}
-      <div className="pointer-events-none absolute top-[58px] left-1/2 z-10 flex -translate-x-1/2 items-center gap-2">
+      {/* Board toolbar — scrollable row on phones, centred pill on md+ */}
+      <div className="touch-scroll no-scrollbar pointer-events-auto absolute top-[52px] right-2 left-2 z-10 flex items-center gap-2 overflow-x-auto md:pointer-events-none md:top-[58px] md:right-auto md:left-1/2 md:-translate-x-1/2 md:overflow-visible">
         <div
-          className="glass pointer-events-auto flex items-center gap-1 rounded-full p-1"
+          className="glass pointer-events-auto flex shrink-0 items-center gap-1 rounded-full p-1"
           data-testid="board-toolbar"
         >
           {hiddenSupported && (
@@ -538,7 +561,7 @@ export function BoardCanvas({
         {/* Save status chip */}
         <div
           className={[
-            'glass pointer-events-auto flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[11px]',
+            'glass pointer-events-auto flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[11px]',
             saveState === 'error'
               ? 'text-rose-200'
               : saveState === 'saving'
@@ -582,7 +605,7 @@ export function BoardCanvas({
         <>
           <div className="fixed inset-0 z-[9]" onClick={() => setHiddenOpen(false)} data-testid="board-hidden-backdrop" />
           <div
-            className="glass-strong absolute top-[98px] left-1/2 z-20 w-[min(92vw,360px)] -translate-x-1/2 rounded-2xl p-3 shadow-[0_20px_60px_-20px_rgba(0,0,0,0.9)]"
+            className="glass-strong absolute top-[96px] right-3 left-3 z-20 max-h-[calc(100%-120px)] overflow-y-auto rounded-2xl p-3 shadow-[0_20px_60px_-20px_rgba(0,0,0,0.9)] md:top-[98px] md:right-auto md:left-1/2 md:w-[min(92vw,360px)] md:max-w-none md:-translate-x-1/2"
             data-testid="board-hidden-panel"
           >
             <div className="flex items-center justify-between gap-2">
@@ -698,6 +721,7 @@ export function BoardCanvas({
         </div>
       )}
 
+      <div className="absolute inset-0 z-[1]" ref={boardLongPress}>
       <ReactFlow
         key={board.id}
         nodes={nodes}
@@ -738,7 +762,7 @@ export function BoardCanvas({
         }}
         onEdgeClick={() => {}}
         onEdgeMouseLeave={() => onEdgeHover(null)}
-        className="relative z-[1]"
+        className="relative h-full w-full"
       >
         <Background variant={BackgroundVariant.Dots} gap={26} size={1.2} color="rgb(148 163 184 / 0.22)" />
         {/* Core zone reference ring at flow origin (pointer-events disabled) */}
@@ -792,6 +816,7 @@ export function BoardCanvas({
           style={{ width: 168, height: 112 }}
         />
       </ReactFlow>
+      </div>
 
       {/* Hint */}
       <div className="pointer-events-none absolute right-4 bottom-4 z-10 hidden text-[11px] text-slate-500 md:block">
@@ -809,7 +834,7 @@ export function BoardCanvas({
           aria-modal="true"
           data-testid="board-reset-dialog"
         >
-          <div className="glass-strong w-full max-w-[380px] rounded-2xl p-5">
+          <div className="glass-strong max-h-[calc(100dvh-1rem)] w-full max-w-[min(380px,calc(100vw-1rem))] overflow-y-auto rounded-2xl p-5">
             <div className="text-[14px] font-semibold text-slate-100">重置面板位置？</div>
             <div className="mt-1.5 text-[12px] leading-relaxed text-slate-400">
               将清空「{board.name}」保存的所有节点坐标，所有设备回到自动落位（未保存的坐标无法恢复）。

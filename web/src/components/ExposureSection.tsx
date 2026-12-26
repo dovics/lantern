@@ -300,8 +300,8 @@ function ExposureBody({
             </div>
           </div>
         ) : (
-          <div className="overflow-x-auto rounded-xl border border-white/8">
-            <table className="w-full table-fixed text-left text-[11px]" data-testid="exposure-mappings-table">
+          <div className="touch-scroll overflow-x-auto rounded-xl border border-white/8">
+            <table className="w-full min-w-[500px] table-fixed text-left text-[11px]" data-testid="exposure-mappings-table">
               <thead className="bg-ink-900/90 text-[10px] text-slate-500">
                 <tr>
                   <th className="w-[52px] px-2 py-1.5 font-medium">协议</th>
@@ -344,8 +344,8 @@ function ExposureBody({
             未发现本机监听端口
           </div>
         ) : (
-          <div className="max-h-[300px] overflow-y-auto rounded-xl border border-white/8">
-            <table className="w-full table-fixed text-left text-[11px]" data-testid="exposure-listeners-table">
+          <div className="touch-scroll max-h-[300px] overflow-auto rounded-xl border border-white/8">
+            <table className="w-full min-w-[480px] table-fixed text-left text-[11px]" data-testid="exposure-listeners-table">
               <thead className="sticky top-0 bg-ink-900/90 text-[10px] text-slate-500 backdrop-blur">
                 <tr>
                   <th className="w-[54px] px-2 py-1.5 font-medium">协议</th>
