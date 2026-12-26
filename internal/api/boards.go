@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -21,6 +20,7 @@ import (
 // documented in docs/boards-notes.md.
 const (
 	MaxBoardPositions  = 500
+	MaxBoardHidden     = 500
 	MaxBoardNameRunes  = 40
 	MaxBoardCoord      = 20000
 	boardDBTimeout     = 5 * time.Second
@@ -45,6 +45,7 @@ func boardInvalid(format string, args ...any) error {
 type boardFields struct {
 	Name      json.RawMessage `json:"name"`
 	Positions json.RawMessage `json:"positions"`
+	Hidden    json.RawMessage `json:"hidden"`
 }
 
 // decodeBoardFields decodes a request body JSON object. It returns nil when
@@ -94,16 +95,42 @@ func parseBoardName(raw json.RawMessage) (string, error) {
 // validBoardDeviceKey reports whether key is a canonical positive decimal
 // device id string (no sign, no leading zeros, fits int64).
 func validBoardDeviceKey(key string) bool {
-	if key == "" || key[0] == '0' {
-		return false
+	return store.ValidBoardDeviceKey(key)
+}
+
+// parseBoardHidden validates a hidden device list: a JSON array of canonical
+// positive decimal device id strings, deduplicated in first-seen order, at
+// most MaxBoardHidden entries. Unknown device ids are kept as-is.
+func parseBoardHidden(raw json.RawMessage) ([]string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, &boardValidationError{Msg: "hidden 必须是设备 id 字符串数组"}
 	}
-	for i := 0; i < len(key); i++ {
-		if key[i] < '0' || key[i] > '9' {
-			return false
+	var items []json.RawMessage
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		return nil, &boardValidationError{Msg: "hidden 必须是设备 id 字符串数组"}
+	}
+	if len(items) > MaxBoardHidden {
+		return nil, boardInvalid("hidden 最多 %d 项（当前 %d 项）", MaxBoardHidden, len(items))
+	}
+	out := make([]string, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		var id string
+		if trimmedItem := bytes.TrimSpace(item); len(trimmedItem) == 0 || trimmedItem[0] != '"' ||
+			json.Unmarshal(trimmedItem, &id) != nil {
+			return nil, &boardValidationError{Msg: "hidden 的每一项必须是设备 id 字符串"}
 		}
+		if !validBoardDeviceKey(id) {
+			return nil, boardInvalid("hidden 中的设备 id 必须是正整数设备 id 字符串（收到 %q）", id)
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
 	}
-	id, err := strconv.ParseInt(key, 10, 64)
-	return err == nil && id > 0
+	return out, nil
 }
 
 // parseBoardCoord parses one finite numeric coordinate with |v| ≤ 20000.
@@ -263,9 +290,17 @@ func (s *Server) handleCreateBoard(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	hidden := []string{}
+	if rawHidden := bytes.TrimSpace(fields.Hidden); len(rawHidden) > 0 && string(rawHidden) != "null" {
+		hidden, err = parseBoardHidden(rawHidden)
+		if err != nil {
+			s.boardWriteError(w, err, "create board")
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), boardDBTimeout)
 	defer cancel()
-	board, err := s.store.CreateBoard(ctx, store.Board{Name: name, Positions: positions})
+	board, err := s.store.CreateBoard(ctx, store.Board{Name: name, Positions: positions, Hidden: hidden})
 	if err != nil {
 		s.boardWriteError(w, err, "create board")
 		return
@@ -276,7 +311,8 @@ func (s *Server) handleCreateBoard(w http.ResponseWriter, r *http.Request) {
 
 // handleUpdateBoard serves PUT /api/topology/boards/{id} (partial update:
 // absent fields stay unchanged; a present positions object replaces the whole
-// map, and {} clears it).
+// map, {} clears it; a present hidden array replaces the whole list, []
+// clears it).
 func (s *Server) handleUpdateBoard(w http.ResponseWriter, r *http.Request) {
 	id, err := pathID(r, "id")
 	if err != nil {
@@ -303,6 +339,14 @@ func (s *Server) handleUpdateBoard(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		patch.Positions = &positions
+	}
+	if rawHidden := bytes.TrimSpace(fields.Hidden); len(rawHidden) > 0 && string(rawHidden) != "null" {
+		hidden, verr := parseBoardHidden(rawHidden)
+		if verr != nil {
+			s.boardWriteError(w, verr, "update board")
+			return
+		}
+		patch.Hidden = &hidden
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), boardDBTimeout)
 	defer cancel()
