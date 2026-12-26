@@ -1,4 +1,4 @@
-import { Handle, Position, type Node, type NodeProps } from '@xyflow/react'
+import { Handle, Position, useViewport, type Node, type NodeProps } from '@xyflow/react'
 import { Check, Copy, History, Power, WifiOff } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { Device } from '../api/types'
@@ -40,6 +40,10 @@ const HANDLES: { id: string; position: Position }[] = [
 
 export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
   const { device, highlighted, dimmed, pulseKey } = data
+  // Zoom of the flow viewport; phones counter-scale the floating action bar so
+  // its buttons stay finger-sized even when the graph is zoomed far out.
+  const { zoom } = useViewport()
+  const invZoom = zoom > 0 ? Math.min(3.5, 1 / zoom) : 1
   const meta = deviceMeta(device.type)
   const Icon = meta.icon
   const online = device.online
@@ -94,7 +98,8 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
 
   return (
     <div
-      className="group relative w-[224px]"
+      className={['group relative w-[224px]', highlighted ? 'lantern-node-selected' : ''].join(' ')}
+      style={{ ['--inv-zoom' as string]: invZoom }}
       data-device-id={device.id}
       data-online={online ? 'true' : 'false'}
       data-device-type={device.type}
@@ -298,7 +303,7 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
           Hidden until hover/focus-within; never overlaps the card's text.
           `pt-2` bridges the gap so the pointer can travel to it without
           losing :hover on the group wrapper. */}
-      <div className="pointer-events-none absolute top-full left-1/2 z-20 -translate-x-1/2 pt-2 opacity-0 transition-all duration-200 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
+      <div className="lantern-node-actions pointer-events-none absolute top-full left-1/2 z-20 -translate-x-1/2 pt-2 opacity-0 transition-all duration-200 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
         <div
           role="toolbar"
           aria-label={`${title} 快捷操作`}

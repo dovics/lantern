@@ -175,7 +175,7 @@ export function DeviceListView({
 
   return (
     <div className="glass flex h-full flex-col overflow-hidden rounded-2xl">
-      <div className="flex flex-wrap items-center gap-3 border-b border-white/8 px-5 py-4">
+      <div className="flex flex-wrap items-center gap-2 border-b border-white/8 px-3 py-3 sm:gap-3 sm:px-5 sm:py-4">
         <div>
           <div className="text-[14px] font-semibold text-slate-100">设备台账</div>
           <div className="mt-0.5 text-[11px] text-slate-500">
@@ -184,9 +184,9 @@ export function DeviceListView({
             {demo ? ' · 演示数据' : ''}
           </div>
         </div>
-        <div className="flex-1" />
+        <div className="hidden flex-1 sm:block" />
         {tailnetCount > 0 && (
-          <div className="flex rounded-xl border border-white/10 bg-white/[0.03] p-0.5" role="group" aria-label="网络筛选">
+          <div className="flex max-w-full overflow-x-auto rounded-xl border border-white/10 bg-white/[0.03] p-0.5 no-scrollbar" role="group" aria-label="网络筛选">
             {(
               [
                 { k: 'all', label: '全部网络' },
@@ -200,7 +200,7 @@ export function DeviceListView({
                 onClick={() => setNetFilter(f.k)}
                 aria-pressed={netFilter === f.k}
                 className={[
-                  'flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] transition-colors',
+                  'flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11.5px] transition-colors sm:py-1',
                   netFilter === f.k
                     ? f.k === 'tailnet'
                       ? 'bg-teal-400/18 text-teal-100'
@@ -215,7 +215,7 @@ export function DeviceListView({
             ))}
           </div>
         )}
-        <div className="flex rounded-xl border border-white/10 bg-white/[0.03] p-0.5" role="group" aria-label="在线状态筛选">
+        <div className="flex shrink-0 rounded-xl border border-white/10 bg-white/[0.03] p-0.5" role="group" aria-label="在线状态筛选">
           {(['all', 'online', 'offline'] as const).map((f) => (
             <button
               key={f}
@@ -223,7 +223,7 @@ export function DeviceListView({
               onClick={() => setStatusFilter(f)}
               aria-pressed={statusFilter === f}
               className={[
-                'rounded-lg px-2.5 py-1 text-[11.5px] transition-colors',
+                'rounded-lg px-2.5 py-1.5 text-[11.5px] transition-colors sm:py-1',
                 statusFilter === f ? 'bg-cyan-400/18 text-cyan-100' : 'text-slate-400 hover:text-slate-200',
               ].join(' ')}
             >
@@ -231,21 +231,21 @@ export function DeviceListView({
             </button>
           ))}
         </div>
-        <div className="relative">
+        <div className="relative w-full sm:w-auto">
           <Search size={13} className="absolute top-1/2 left-2.5 -translate-y-1/2 text-slate-500" />
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="搜索名称 / IP / MAC / 厂商 / 服务"
             aria-label="搜索设备"
-            className="w-[230px] rounded-xl border border-white/10 bg-white/[0.04] py-1.5 pr-3 pl-8 text-[12px] text-slate-200 outline-none placeholder:text-slate-600 focus:border-cyan-300/40"
+            className="w-full rounded-xl border border-white/10 bg-white/[0.04] py-2 pr-3 pl-8 text-[12px] text-slate-200 outline-none placeholder:text-slate-600 focus:border-cyan-300/40 sm:w-[230px] sm:py-1.5"
           />
         </div>
         <div className="flex items-center gap-1">
           <button
             type="button"
             onClick={() => onExport('csv')}
-            className="flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-1.5 text-[11.5px] text-slate-300 hover:border-cyan-300/30 hover:text-cyan-200"
+            className="flex min-h-9 items-center gap-1 rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-1.5 text-[11.5px] text-slate-300 hover:border-cyan-300/30 hover:text-cyan-200 sm:min-h-0"
             title="服务端导出 CSV"
           >
             <FileSpreadsheet size={13} /> CSV
@@ -253,7 +253,7 @@ export function DeviceListView({
           <button
             type="button"
             onClick={() => onExport('json')}
-            className="flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-1.5 text-[11.5px] text-slate-300 hover:border-cyan-300/30 hover:text-cyan-200"
+            className="flex min-h-9 items-center gap-1 rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-1.5 text-[11.5px] text-slate-300 hover:border-cyan-300/30 hover:text-cyan-200 sm:min-h-0"
             title="服务端导出 JSON（含 IP 历史）"
           >
             <FileJson size={13} /> JSON
@@ -262,7 +262,7 @@ export function DeviceListView({
       </div>
 
       {/* Type filter row */}
-      <div className="flex flex-wrap items-center gap-1.5 border-b border-white/8 px-5 py-2">
+      <div className="touch-scroll no-scrollbar flex items-center gap-1.5 overflow-x-auto border-b border-white/8 px-3 py-2 sm:flex-wrap sm:overflow-visible sm:px-5">
         <span className="mr-1 flex items-center gap-1 text-[10.5px] text-slate-500">
           <Tag size={11} /> 类型
         </span>
@@ -301,6 +301,30 @@ export function DeviceListView({
             )}
           </div>
         ) : (
+          <>
+            {/* Phone card list (<md): every action is tappable, no hover needed */}
+            <div className="flex flex-col gap-2 p-2 md:hidden" data-testid="device-card-list">
+              {filtered.map((d) => (
+                <DeviceCard
+                  key={d.id}
+                  d={d}
+                  tailnet={isTailnet(d)}
+                  lanHostnames={lanHostnames}
+                  infoOpen={infoDevice?.id === d.id}
+                  onRename={() => onRename(d)}
+                  onWake={() => onWake(d)}
+                  onViewHistory={() => onViewHistory(d)}
+                  onCopy={onCopy}
+                  onSetType={(t) => onSetType(d, t)}
+                  onInfoToggle={(el) => {
+                    if (infoDevice?.id === d.id) closeInfo()
+                    else openInfo(d, el)
+                  }}
+                />
+              ))}
+            </div>
+
+            <div className="hidden md:block">
           <table className="w-full table-fixed text-left text-[12.5px]" data-testid="device-table">
             <thead className="sticky top-0 z-[1] bg-ink-900/90 text-[10.5px] tracking-wider text-slate-500 uppercase backdrop-blur">
               <tr>
@@ -541,6 +565,8 @@ export function DeviceListView({
               })}
             </tbody>
           </table>
+            </div>
+          </>
         )}
       </div>
 
@@ -554,6 +580,186 @@ export function DeviceListView({
           onMouseLeave={scheduleInfoClose}
         />
       )}
+    </div>
+  )
+}
+
+/** Phone-sized device card: icon, title, badges, IP/MAC, type select and tap actions. */
+function DeviceCard({
+  d,
+  tailnet,
+  lanHostnames,
+  infoOpen,
+  onRename,
+  onWake,
+  onViewHistory,
+  onCopy,
+  onSetType,
+  onInfoToggle,
+}: {
+  d: Device
+  tailnet: boolean
+  lanHostnames: Map<string, string>
+  infoOpen: boolean
+  onRename: () => void
+  onWake: () => void
+  onViewHistory: () => void
+  onCopy: (text: string, label: string) => void
+  onSetType: (type: DeviceType) => void
+  onInfoToggle: (el: HTMLElement) => void
+}) {
+  const meta = deviceMeta(d.type)
+  const Icon = meta.icon
+  const manual = isManualType(d)
+  const osName = osLabel(d.os)
+  const OsIcon = osIcon(d.os)
+  const hint = typeHintText(d)
+  const extras = deviceExtras(d)
+  const dupLanTitle = tailnet && !d.name && d.hostname ? lanHostnames.get(d.hostname.trim().toLowerCase()) : undefined
+  const uptime =
+    d.current_uptime_seconds ??
+    (d.online && d.online_since ? Math.max(0, Math.floor(Date.now() / 1000) - d.online_since) : 0)
+  const hasInfo = Boolean(hint || extras.length > 0 || d.type_reason)
+  const btn =
+    'flex h-10 min-w-10 flex-1 items-center justify-center gap-1 rounded-xl border border-white/8 bg-white/[0.03] px-2 text-[11.5px] text-slate-300 active:bg-white/[0.08] disabled:opacity-35'
+  return (
+    <div
+      className={[
+        'rounded-xl border p-3',
+        tailnet ? 'border-teal-300/15 bg-teal-400/[0.03]' : 'border-white/8 bg-white/[0.025]',
+      ].join(' ')}
+      data-device-id={d.id}
+      data-network={tailnet ? 'tailnet' : 'lan'}
+      data-testid="device-card"
+    >
+      {/* Header row: tap opens history */}
+      <div className="flex cursor-pointer items-start gap-2.5" onClick={onViewHistory}>
+        <span className="relative shrink-0">
+          <span
+            className="flex h-10 w-10 items-center justify-center rounded-xl border-2"
+            style={{
+              borderColor: d.online ? `${meta.color}88` : '#47556955',
+              background: d.online ? `${meta.color}1f` : '#47556914',
+              boxShadow: d.online ? `0 0 14px -4px ${meta.color}88` : undefined,
+            }}
+            aria-label={`类型：${meta.label}`}
+          >
+            <Icon size={18} strokeWidth={2.1} style={{ color: d.online ? meta.color : '#64748b' }} />
+          </span>
+          {tailnet && (
+            <span
+              className="absolute -top-1.5 -right-1.5 flex h-4 w-4 items-center justify-center rounded-full border border-teal-300/60 bg-ink-900 text-teal-200"
+              title={`Tailscale${osName ? ` · ${osName}` : ''}`}
+            >
+              <OsIcon size={9} strokeWidth={2.2} />
+            </span>
+          )}
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5 font-medium text-slate-100">
+            <span className="truncate text-[13.5px]" title={deviceTitle(d)}>{deviceTitle(d)}</span>
+            {d.is_gateway && (
+              <span className="rounded bg-cyan-400/15 px-1.5 py-px text-[9.5px] text-cyan-200">网关</span>
+            )}
+            {tailnet && (
+              <span className="inline-flex items-center gap-0.5 rounded bg-teal-400/15 px-1.5 py-px text-[9.5px] font-semibold text-teal-200">
+                <Waypoints size={9} /> Tailscale
+              </span>
+            )}
+            {manual && <span className="rounded bg-cyan-400/15 px-1.5 py-px text-[9.5px] text-cyan-100">手动指定</span>}
+          </div>
+          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11.5px] text-slate-300">
+            <span>{d.ip || '—'}</span>
+            {d.mac ? (
+              <span className="text-[10.5px] text-slate-500">{d.mac}</span>
+            ) : tailnet ? (
+              <span className="truncate text-[10.5px] text-teal-300/60">{d.tailnet_dns_name || 'Tailscale（无 MAC）'}</span>
+            ) : null}
+            <span
+              className={[
+                'inline-flex items-center gap-1 rounded-full px-1.5 py-px font-sans text-[10px]',
+                d.online ? 'bg-emerald-400/12 text-emerald-300' : 'bg-slate-500/15 text-slate-400',
+              ].join(' ')}
+            >
+              <span className={`h-1.5 w-1.5 rounded-full ${d.online ? 'bg-emerald-400' : 'bg-slate-500'}`} />
+              {d.online ? '在线' : '离线'}
+            </span>
+          </div>
+          <div className="mt-1 truncate text-[11px] text-slate-500">
+            {tailnet
+              ? [osName, d.exit_node ? 'Exit Node' : '', d.hostname].filter(Boolean).join(' · ') || '—'
+              : d.note || d.hostname || '—'}
+            {(d.services?.length ?? 0) > 0 && (
+              <span className="ml-1.5 font-mono text-[10px] text-slate-600">{d.services.slice(0, 3).join(' · ')}</span>
+            )}
+          </div>
+          <div className="mt-0.5 text-[10.5px] text-slate-500">
+            {d.online ? `在线 ${formatDuration(uptime)}` : `最近在线 ${relativeTime(d.last_seen)}`} · 掉线 {d.disconnects ?? 0} 次
+            {d.vendor && !tailnet ? ` · ${d.vendor}` : ''}
+          </div>
+          {dupLanTitle && (
+            <div className="mt-0.5 truncate text-[10px] text-teal-300/65">也可能对应局域网设备 {dupLanTitle}</div>
+          )}
+        </div>
+      </div>
+
+      {/* Type select + info */}
+      <div className="mt-2.5 flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+        <select
+          value={d.type}
+          aria-label="设备类型"
+          onChange={(e) => onSetType(e.target.value as DeviceType)}
+          className="h-10 min-w-0 flex-1 rounded-xl border border-white/10 bg-ink-800 px-2.5 text-[12px] text-slate-300 outline-none focus:border-cyan-300/40"
+          title={manual ? '已手动指定类型' : d.type_reason ? `自动推断：${d.type_reason}` : '自动推断，可修改'}
+        >
+          {DEVICE_TYPE_OPTIONS.map((t) => (
+            <option key={t} value={t}>
+              {deviceMeta(t).label}
+            </option>
+          ))}
+        </select>
+        {hasInfo && (
+          <button
+            type="button"
+            aria-label={`查看 ${deviceTitle(d)} 的类型依据`}
+            aria-expanded={infoOpen}
+            data-testid="device-type-info"
+            onClick={(e) => onInfoToggle(e.currentTarget)}
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-white/[0.03] text-slate-400 active:bg-white/[0.08]"
+          >
+            <Info size={15} />
+          </button>
+        )}
+      </div>
+
+      {/* Actions: always visible, 40px targets */}
+      <div className="mt-2 flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+        <button type="button" className={btn} onClick={onRename} aria-label="重命名 / 备注 / 类型">
+          <Pencil size={13} /> 重命名
+        </button>
+        <button
+          type="button"
+          className={btn}
+          disabled={tailnet}
+          onClick={onWake}
+          aria-label="Wake-on-LAN"
+          title={tailnet ? 'Wake-on-LAN 仅支持局域网设备' : 'Wake-on-LAN'}
+        >
+          {tailnet ? <WifiOff size={13} /> : <Power size={13} />} WOL
+        </button>
+        <button type="button" className={btn} onClick={() => onCopy(d.ip, 'IP')} aria-label="复制 IP">
+          <Copy size={13} /> IP
+        </button>
+        <button
+          type="button"
+          className={btn}
+          disabled={!d.mac}
+          onClick={() => onCopy(d.mac, 'MAC')}
+          aria-label="复制 MAC"
+        >
+          <Copy size={13} /> MAC
+        </button>
+      </div>
     </div>
   )
 }

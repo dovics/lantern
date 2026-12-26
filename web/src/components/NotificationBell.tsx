@@ -81,7 +81,7 @@ export function NotificationBell({ liveUnread = null, liveItems = [] }: Notifica
         type="button"
         onClick={() => setOpen((v) => !v)}
         className={[
-          'relative flex h-9 w-9 items-center justify-center rounded-xl border transition-all',
+          'relative flex h-10 w-10 items-center justify-center rounded-xl border transition-all md:h-9 md:w-9',
           open
             ? 'border-cyan-300/45 bg-cyan-400/15 text-cyan-100 glow-border-cyan'
             : 'border-white/10 bg-white/[0.04] text-slate-300 hover:border-white/20 hover:bg-white/[0.08] hover:text-slate-50',
@@ -110,7 +110,7 @@ export function NotificationBell({ liveUnread = null, liveItems = [] }: Notifica
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -6, scale: 0.98 }}
             transition={{ duration: 0.15, ease: 'easeOut' }}
-            className="glass-strong absolute right-0 z-50 mt-2.5 w-[min(92vw,400px)] overflow-hidden rounded-2xl"
+            className="glass-strong fixed top-[62px] right-2 left-2 z-50 mt-0 max-h-[calc(100dvh-74px)] overflow-hidden rounded-2xl sm:absolute sm:top-auto sm:right-0 sm:left-auto sm:mt-2.5 sm:w-[min(92vw,400px)]"
             role="dialog"
             aria-label="通知列表"
           >
@@ -125,14 +125,14 @@ export function NotificationBell({ liveUnread = null, liveItems = [] }: Notifica
                 type="button"
                 disabled={unread === 0 || readAll.isPending}
                 onClick={() => readAll.mutate()}
-                className="flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] text-cyan-300 transition-colors hover:bg-cyan-400/10 disabled:cursor-not-allowed disabled:text-slate-600"
+                className="flex min-h-9 items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] text-cyan-300 transition-colors hover:bg-cyan-400/10 disabled:cursor-not-allowed disabled:text-slate-600"
               >
                 <CheckCheck size={13} />
                 全部已读
               </button>
             </div>
 
-            <div className="max-h-[min(62vh,440px)] overflow-y-auto">
+            <div className="max-h-[min(62vh,440px)] overflow-y-auto overscroll-contain">
               {sorted.length === 0 ? (
                 <div className="flex flex-col items-center gap-2 px-4 py-10 text-slate-500">
                   <Inbox size={26} strokeWidth={1.5} />
@@ -214,7 +214,7 @@ function NotificationRow({
             e.stopPropagation()
             onRead()
           }}
-          className="mt-0.5 shrink-0 rounded-md p-1 text-slate-500 hover:bg-white/10 hover:text-cyan-200"
+          className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-slate-500 hover:bg-white/10 hover:text-cyan-200 md:h-auto md:w-auto md:p-1"
         >
           <CheckCheck size={12} />
         </button>

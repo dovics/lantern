@@ -1,5 +1,5 @@
-import { useEffect, useState, type ReactNode } from 'react'
-import { Command, Globe, Monitor, RefreshCw, Radar, ShieldAlert, ShieldCheck, Waypoints } from 'lucide-react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { Command, Globe, Monitor, RefreshCw, Radar, ShieldAlert, ShieldCheck, Waypoints, X } from 'lucide-react'
 import type { ScanStatus, SystemSecuritySummary, TailscaleCapability, TailscaleSystemStatus } from '../api/types'
 import { SECURITY_RISK_META, securityRiskMeta } from '../lib/p3Meta'
 import {
@@ -56,12 +56,33 @@ export function TopBar({
   security,
 }: TopBarProps) {
   const [now, setNow] = useState(() => new Date())
+  const [panelOpen, setPanelOpen] = useState(false)
+  const panelWrapRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     const t = window.setInterval(() => setNow(new Date()), 30_000)
     return () => window.clearInterval(t)
   }, [])
   void now
+
+  // Close the mobile status panel on outside tap / Escape / resize to desktop.
+  useEffect(() => {
+    if (!panelOpen) return
+    const onDown = (e: MouseEvent | TouchEvent) => {
+      if (panelWrapRef.current && !panelWrapRef.current.contains(e.target as Node)) setPanelOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPanelOpen(false)
+    }
+    window.addEventListener('mousedown', onDown, true)
+    window.addEventListener('touchstart', onDown, true)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('mousedown', onDown, true)
+      window.removeEventListener('touchstart', onDown, true)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [panelOpen])
 
   const sseLabel = sseStatus === 'open' ? '实时连接' : sseStatus === 'connecting' ? '连接中' : '已断开'
   const sseColor =
@@ -77,10 +98,10 @@ export function TopBar({
   const lastScanDate = parseServerTime(scan?.last_scan_at)
 
   return (
-    <header className="glass relative z-20 flex h-14 shrink-0 items-center gap-3 rounded-2xl px-3.5">
+    <header className="glass relative z-30 flex h-14 shrink-0 items-center gap-2 rounded-2xl px-2.5 sm:gap-3 sm:px-3.5">
       {/* Brand */}
-      <div className="flex items-center gap-2.5">
-        <div className="relative flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-400/25 to-blue-600/25 ring-1 ring-cyan-300/40">
+      <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
+        <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-400/25 to-blue-600/25 ring-1 ring-cyan-300/40">
           <span className="absolute inset-0 rounded-xl bg-cyan-400/10 blur-md" />
           <svg viewBox="0 0 24 24" className="relative h-[18px] w-[18px]" fill="none">
             <circle cx="12" cy="11" r="6.5" stroke="#67e8f9" strokeWidth="1.6" />
@@ -101,12 +122,13 @@ export function TopBar({
 
       <div className="mx-0.5 hidden h-6 w-px bg-white/10 sm:block" />
 
-      {/* LAN summary */}
-      <div className="hidden items-center gap-2 text-[12px] text-slate-300 sm:flex">
-        <Monitor size={14} className="text-slate-500" />
+      {/* LAN summary — compact online chip on phones, full text on sm+ */}
+      <div className="flex items-center gap-1.5 text-[12px] text-slate-300 sm:gap-2" data-testid="topbar-online">
+        <Monitor size={14} className="shrink-0 text-slate-500" />
         <span className="whitespace-nowrap">
           <span className="font-semibold text-slate-100">{onlineCount}</span>
-          <span className="text-slate-500"> / {totalCount} 台在线</span>
+          <span className="text-slate-500">/{totalCount}</span>
+          <span className="hidden text-slate-500 sm:inline"> 台在线</span>
         </span>
       </div>
 
@@ -218,13 +240,13 @@ export function TopBar({
         )}
       </div>
 
-      {/* SSE status */}
+      {/* SSE status (hidden below sm; shown in the mobile "more" panel) */}
       <div
-        className="flex items-center gap-1.5 rounded-xl border border-white/8 bg-white/[0.03] px-2.5 py-1.5 text-[11px] text-slate-400"
+        className="hidden items-center gap-1.5 rounded-xl border border-white/8 bg-white/[0.03] px-2.5 py-1.5 text-[11px] text-slate-400 sm:flex"
         title={`SSE 事件流：${sseLabel}`}
       >
         <span className={`h-1.5 w-1.5 rounded-full ${sseColor}`} />
-        <span className="hidden sm:inline">{sseLabel}</span>
+        <span>{sseLabel}</span>
       </div>
 
       {/* Clock */}
@@ -233,6 +255,145 @@ export function TopBar({
       </div>
 
       {actions}
+
+      {/* Phone status trigger: everything hidden from the compact top bar
+          (public IP, SSE, scan, Tailscale, security) lives in this sheet. */}
+      <div className="relative md:hidden" ref={panelWrapRef}>
+        <button
+          type="button"
+          onClick={() => setPanelOpen((v) => !v)}
+          aria-label="更多状态信息"
+          aria-expanded={panelOpen}
+          data-testid="topbar-more"
+          className={[
+            'relative flex h-10 w-10 items-center justify-center rounded-xl border transition-colors',
+            panelOpen
+              ? 'border-cyan-300/45 bg-cyan-400/15 text-cyan-100'
+              : 'border-white/10 bg-white/[0.04] text-slate-300 active:bg-white/[0.08]',
+          ].join(' ')}
+        >
+          {running ? (
+            <Radar size={17} className="animate-spin text-cyan-300 [animation-duration:2.6s]" />
+          ) : (
+            <Waypoints size={17} className={sseStatus === 'open' ? 'text-emerald-300' : sseStatus === 'closed' ? 'text-rose-300' : 'text-amber-300'} />
+          )}
+          {(running || degraded || (security?.unacked_high ?? 0) > 0 || publicIpFlash) && (
+            <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-amber-300 shadow-[0_0_8px_rgba(252,211,77,0.9)]" />
+          )}
+        </button>
+
+        {panelOpen && (
+          <div
+            className="glass-strong absolute right-0 z-50 mt-2 w-[min(calc(100vw-1rem),340px)] overflow-y-auto rounded-2xl p-3 text-[12px] shadow-[0_20px_60px_-20px_rgba(0,0,0,0.9)]"
+            style={{ maxHeight: 'min(70vh, 480px)' }}
+            role="dialog"
+            aria-label="状态信息"
+            data-testid="topbar-more-panel"
+          >
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-[13px] font-semibold text-slate-100">运行状态</span>
+              <button
+                type="button"
+                onClick={() => setPanelOpen(false)}
+                aria-label="关闭状态信息"
+                className="flex h-8 w-8 items-center justify-center rounded-full text-slate-400 active:bg-white/10"
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              {/* Public IP */}
+              <div
+                className={[
+                  'flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border px-2.5 py-2',
+                  publicIpFlash ? 'border-amber-300/50 bg-amber-400/15' : 'border-white/8 bg-white/[0.03]',
+                ].join(' ')}
+                data-testid="topbar-more-ip"
+              >
+                <Globe size={13} className={publicIp ? 'text-cyan-300' : 'text-slate-500'} />
+                <span className="text-[10px] font-medium tracking-wider text-slate-500 uppercase">公网 IP</span>
+                <span className={`font-mono text-[12px] ${publicIp ? 'text-slate-200' : 'text-slate-500'}`}>
+                  {publicIp || '未知'}
+                </span>
+                {publicIp && publicIpSince ? (
+                  <span className="text-[10px] text-slate-500">{relativeFromDate(new Date(publicIpSince * 1000))}变更</span>
+                ) : null}
+                {!publicIp && (
+                  <span className="rounded bg-white/5 px-1.5 py-px text-[9.5px] text-slate-500">UPnP 未就绪</span>
+                )}
+              </div>
+
+              {/* SSE */}
+              <div className="flex items-center gap-2 rounded-xl border border-white/8 bg-white/[0.03] px-2.5 py-2">
+                <span className={`h-1.5 w-1.5 rounded-full ${sseColor}`} />
+                <span className="text-slate-400">SSE 事件流</span>
+                <span className="ml-auto text-slate-200">{sseLabel}</span>
+              </div>
+
+              {/* Scan */}
+              <div className="rounded-xl border border-white/8 bg-white/[0.03] px-2.5 py-2" aria-live="polite">
+                <div className="flex items-center gap-2">
+                  {running ? (
+                    <>
+                      <Radar size={13} className="animate-spin text-cyan-300 [animation-duration:2.6s]" />
+                      <span className="text-cyan-100">扫描中 · {scanPhaseLabel(phase)}</span>
+                      <span className="ml-auto flex items-center gap-0.5" aria-hidden>
+                        {SCAN_PHASES.map((p, i) => (
+                          <span key={p} className={`h-1 w-3 rounded-full ${i <= phaseIndex ? 'bg-cyan-300' : 'bg-white/10'}`} />
+                        ))}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Radar size={13} className="text-slate-500" />
+                      {scan?.last_scan_at ? (
+                        <span className="min-w-0 text-slate-400">
+                          上次扫描 {relativeFromDate(lastScanDate)} · 发现 <span className="text-slate-200">{scan.last_found}</span>
+                          {scan.last_new > 0 ? ` · 新 ${scan.last_new}` : ''} · {formatDuration((scan.last_duration_ms ?? 0) / 1000)}
+                        </span>
+                      ) : (
+                        <span className="text-slate-500">尚未扫描</span>
+                      )}
+                    </>
+                  )}
+                </div>
+                {running && scan?.last_error && <div className="mt-1 text-[10.5px] text-rose-300">上次错误：{scan.last_error}</div>}
+              </div>
+
+              {/* Tailscale */}
+              {tailscale || tailscaleCap ? (
+                <TripRow tailscale={tailscale} cap={tailscaleCap} />
+              ) : null}
+
+              {/* Security */}
+              {security && <SecRow security={security} />}
+
+              {degraded && (
+                <div className="flex items-center gap-1.5 rounded-xl border border-amber-300/35 bg-amber-400/15 px-2.5 py-2 text-[11px] text-amber-200">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-300" />
+                  降级运行：主动 ARP/ICMP 不可用，详见顶部告警条
+                </div>
+              )}
+
+              {onRefreshScan && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPanelOpen(false)
+                    onRefreshScan()
+                  }}
+                  disabled={scanBusy || running}
+                  data-testid="topbar-more-scan"
+                  className="flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.04] px-1.5 py-2.5 text-[12px] text-slate-200 active:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <RefreshCw size={13} className={running || scanBusy ? 'animate-spin' : ''} />
+                  {running ? '扫描进行中…' : '刷新扫描'}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
 
       {onOpenCommand && (
         <button
@@ -246,6 +407,74 @@ export function TopBar({
         </button>
       )}
     </header>
+  )
+}
+
+/** Mobile status panel row: Tailscale summary. */
+function TripRow({ tailscale, cap }: { tailscale?: TailscaleSystemStatus; cap?: TailscaleCapability }) {
+  const available = tailscale ? tailscale.available !== false : cap?.available === true
+  const peers = tailscale?.peer_count ?? cap?.node_count
+  const online = tailscale?.online_count
+  const tailnet = tailscale?.tailnet || tailscale?.magic_dns_suffix || cap?.tailnet
+  const reason = tailscale?.reason || tailscale?.error || cap?.reason
+  return (
+    <div
+      className={[
+        'flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-xl border px-2.5 py-2',
+        available ? 'border-teal-300/25 bg-teal-400/[0.07] text-teal-100' : 'border-white/8 bg-white/[0.03] text-slate-400',
+      ].join(' ')}
+      data-testid="topbar-more-tailscale"
+    >
+      <Waypoints size={13} className={available ? 'text-teal-300' : 'text-slate-500'} />
+      {available ? (
+        <>
+          <span className="font-semibold text-teal-100">Tailscale</span>
+          <span className="text-teal-200/85">
+            {peers ?? 0} 节点{online != null ? `（${online} 在线）` : ''}
+          </span>
+          {tailnet && <span className="w-full truncate font-mono text-[10px] text-teal-200/60">{tailnet}</span>}
+        </>
+      ) : (
+        <span className="min-w-0 text-slate-400">Tailscale 不可用{reason ? `：${reason}` : ''}</span>
+      )}
+    </div>
+  )
+}
+
+/** Mobile status panel row: security summary. */
+function SecRow({ security }: { security: SystemSecuritySummary }) {
+  const riskKey = security.risk ?? 'none'
+  const meta = securityRiskMeta(riskKey)
+  const Icon = riskKey === 'none' ? ShieldCheck : ShieldAlert
+  const high = riskKey === 'high'
+  const unacked = security.unacked_high ?? 0
+  return (
+    <div
+      className={[
+        'flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-xl border px-2.5 py-2',
+        high
+          ? 'border-rose-300/45 bg-rose-500/15 text-rose-100'
+          : riskKey === 'medium'
+            ? 'border-amber-300/35 bg-amber-400/12 text-amber-100'
+            : riskKey === 'low'
+              ? 'border-blue-300/30 bg-blue-400/10 text-blue-100'
+              : 'border-emerald-300/25 bg-emerald-400/[0.07] text-emerald-100',
+      ].join(' ')}
+      data-testid="topbar-more-security"
+    >
+      <Icon size={13} className={high ? 'animate-pulse text-rose-300' : ''} />
+      <span className="font-semibold">安全</span>
+      <span>{meta.label}</span>
+      {unacked > 0 && (
+        <span className="ml-auto rounded-full bg-rose-400/25 px-1.5 py-px font-mono text-[10px] text-rose-100">{unacked} 高危</span>
+      )}
+      {security.exposure_risk && (
+        <span className="w-full text-[10.5px] text-slate-400">
+          公网暴露 {security.exposure_risk}
+          {security.exposure_score != null ? ` · 评分 ${security.exposure_score}` : ''} · 24h 事件 {security.events_24h ?? 0}
+        </span>
+      )}
+    </div>
   )
 }
 
