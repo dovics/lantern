@@ -368,6 +368,219 @@ func TestBoardsLayoutSSEEvents(t *testing.T) {
 	}
 }
 
+func TestBoardsHiddenCreateUpdateList(t *testing.T) {
+	srv, _ := newTestServer(t)
+	h := srv.Handler()
+
+	// Default hidden on create is an empty array (not null/absent).
+	code, plain := boardReq(t, h, "POST", "/api/topology/boards", `{"name":"空面板"}`)
+	if code != http.StatusCreated {
+		t.Fatalf("create plain = %d %v", code, plain)
+	}
+	if hid, ok := plain["hidden"].([]any); !ok || len(hid) != 0 {
+		t.Errorf("default hidden = %#v, want []", plain["hidden"])
+	}
+	if plain["hidden_count"].(float64) != 0 {
+		t.Errorf("default hidden_count = %v", plain["hidden_count"])
+	}
+
+	// POST with hidden: duplicates deduped, unknown-but-valid ids preserved.
+	code, created := boardReq(t, h, "POST", "/api/topology/boards",
+		`{"name":"隐藏面板","positions":{"7":{"x":-120.25,"y":40},"1":{"x":0,"y":0}},"hidden":["7","99999","7","1","88888","99999"]}`)
+	if code != http.StatusCreated {
+		t.Fatalf("create with hidden = %d %v", code, created)
+	}
+	if created["hidden_count"].(float64) != 4 {
+		t.Errorf("hidden_count = %v", created["hidden_count"])
+	}
+	hid := created["hidden"].([]any)
+	want := []string{"7", "99999", "1", "88888"}
+	if len(hid) != len(want) {
+		t.Fatalf("hidden = %v, want %v", hid, want)
+	}
+	for i, id := range want {
+		if hid[i] != id {
+			t.Errorf("hidden[%d] = %v, want %q", i, hid[i], id)
+		}
+	}
+	// Hidden does not touch positions.
+	if created["device_count"].(float64) != 2 {
+		t.Errorf("device_count = %v, want 2", created["device_count"])
+	}
+	if _, ok := created["positions"].(map[string]any)["99999"]; ok {
+		t.Errorf("hidden leaked into positions: %v", created["positions"])
+	}
+
+	// GET list and single return hidden + hidden_count.
+	hiddenID := int(created["id"].(float64))
+	code, list := boardReq(t, h, "GET", "/api/topology/boards", "")
+	if code != 200 || list["count"].(float64) != 2 {
+		t.Fatalf("list = %d %v", code, list)
+	}
+	boards := list["boards"].([]any)
+	var bHidden, bPlain map[string]any
+	for _, raw := range boards {
+		m := raw.(map[string]any)
+		if int(m["id"].(float64)) == hiddenID {
+			bHidden = m
+		} else {
+			bPlain = m
+		}
+	}
+	if bHidden == nil || bPlain == nil {
+		t.Fatalf("list boards = %v", boards)
+	}
+	if bHidden["name"] != "隐藏面板" || bHidden["hidden_count"].(float64) != 4 {
+		t.Errorf("listed board = %v", bHidden)
+	}
+	if hid := bHidden["hidden"].([]any); len(hid) != 4 || hid[1] != "99999" || hid[3] != "88888" {
+		t.Errorf("listed hidden = %v", hid)
+	}
+	// Second board keeps its own empty hidden list (per-board independence).
+	if hid, ok := bPlain["hidden"].([]any); !ok || len(hid) != 0 || bPlain["hidden_count"].(float64) != 0 {
+		t.Errorf("second board hidden = %#v", bPlain["hidden"])
+	}
+	code, one := boardReq(t, h, "GET", fmt.Sprintf("/api/topology/boards/%d", hiddenID), "")
+	if code != 200 || one["hidden_count"].(float64) != 4 || len(one["hidden"].([]any)) != 4 {
+		t.Errorf("get hidden board = %d %v", code, one)
+	}
+
+	// PUT hidden only: replaces hidden, leaves name and positions untouched.
+	hiddenPath := fmt.Sprintf("/api/topology/boards/%d", hiddenID)
+	code, body := boardReq(t, h, "PUT", hiddenPath, `{"hidden":["1","2","1","77777"]}`)
+	if code != 200 {
+		t.Fatalf("put hidden = %d %v", code, body)
+	}
+	if body["name"] != "隐藏面板" || body["device_count"].(float64) != 2 {
+		t.Errorf("hidden-only put changed other fields: %v", body)
+	}
+	pos := body["positions"].(map[string]any)
+	if pos["7"].(map[string]any)["x"].(float64) != -120.25 {
+		t.Errorf("positions lost on hidden put: %v", pos)
+	}
+	hid = body["hidden"].([]any)
+	if len(hid) != 3 || hid[0] != "1" || hid[1] != "2" || hid[2] != "77777" || body["hidden_count"].(float64) != 3 {
+		t.Errorf("updated hidden = %v count=%v", hid, body["hidden_count"])
+	}
+
+	// PUT other fields only keeps hidden.
+	code, body = boardReq(t, h, "PUT", hiddenPath, `{"name":"改名"}`)
+	if code != 200 || body["name"] != "改名" || len(body["hidden"].([]any)) != 3 {
+		t.Errorf("rename lost hidden: %d %v", code, body)
+	}
+	// PUT null hidden is treated as omitted.
+	code, body = boardReq(t, h, "PUT", hiddenPath, `{"hidden":null}`)
+	if code != 200 || len(body["hidden"].([]any)) != 3 {
+		t.Errorf("null hidden changed list: %d %v", code, body)
+	}
+
+	// PUT hidden:[] clears the list.
+	code, body = boardReq(t, h, "PUT", hiddenPath, `{"hidden":[]}`)
+	if code != 200 {
+		t.Fatalf("clear hidden = %d %v", code, body)
+	}
+	if hid, ok := body["hidden"].([]any); !ok || len(hid) != 0 || body["hidden_count"].(float64) != 0 {
+		t.Errorf("cleared hidden = %#v count=%v", body["hidden"], body["hidden_count"])
+	}
+	if body["name"] != "改名" || body["device_count"].(float64) != 2 {
+		t.Errorf("clear hidden changed other fields: %v", body)
+	}
+}
+
+func TestBoardsHiddenValidation(t *testing.T) {
+	srv, _ := newTestServer(t)
+	h := srv.Handler()
+	code, created := boardReq(t, h, "POST", "/api/topology/boards",
+		`{"name":"校验","positions":{"7":{"x":0,"y":0}},"hidden":["7"]}`)
+	if code != http.StatusCreated {
+		t.Fatalf("create = %d %v", code, created)
+	}
+
+	manyHidden := func(n int) string {
+		parts := make([]string, 0, n)
+		for i := 1; i <= n; i++ {
+			parts = append(parts, fmt.Sprintf(`"%d"`, i))
+		}
+		return "[" + strings.Join(parts, ",") + "]"
+	}
+
+	for _, tc := range []struct{ name, post, put string }{
+		{"hidden object", `{"name":"a","hidden":{}}`, `{"hidden":{}}`},
+		{"hidden string", `{"name":"a","hidden":"7"}`, `{"hidden":"7"}`},
+		{"hidden number", `{"name":"a","hidden":7}`, `{"hidden":7}`},
+		{"hidden bool", `{"name":"a","hidden":true}`, `{"hidden":true}`},
+		{"hidden item number", `{"name":"a","hidden":[7]}`, `{"hidden":[7]}`},
+		{"hidden item null", `{"name":"a","hidden":["7",null]}`, `{"hidden":["7",null]}`},
+		{"hidden item object", `{"name":"a","hidden":[{"id":"7"}]}`, `{"hidden":[{"id":"7"}]}`},
+		{"hidden item empty", `{"name":"a","hidden":[""]}`, `{"hidden":[""]}`},
+		{"hidden item non-numeric", `{"name":"a","hidden":["abc"]}`, `{"hidden":["abc"]}`},
+		{"hidden item zero", `{"name":"a","hidden":["0"]}`, `{"hidden":["0"]}`},
+		{"hidden item negative", `{"name":"a","hidden":["-1"]}`, `{"hidden":["-1"]}`},
+		{"hidden item leading zero", `{"name":"a","hidden":["07"]}`, `{"hidden":["07"]}`},
+		{"hidden item decimal", `{"name":"a","hidden":["1.5"]}`, `{"hidden":["1.5"]}`},
+		{"hidden item overflow", `{"name":"a","hidden":["99999999999999999999"]}`, `{"hidden":["99999999999999999999"]}`},
+		{"hidden too many", fmt.Sprintf(`{"name":"a","hidden":%s}`, manyHidden(501)), fmt.Sprintf(`{"hidden":%s}`, manyHidden(501))},
+	} {
+		code, resp := boardReq(t, h, "POST", "/api/topology/boards", tc.post)
+		msg, _ := resp["error"].(string)
+		if code != http.StatusBadRequest || msg == "" {
+			t.Errorf("post %s = %d %v, want 400 with Chinese error", tc.name, code, resp)
+			continue
+		}
+		if !strings.Contains(msg, "hidden") {
+			t.Errorf("post %s: error %q should mention hidden", tc.name, msg)
+		}
+		// Verify the message is Chinese (contains a CJK rune).
+		chinese := false
+		for _, r := range msg {
+			if r >= 0x4e00 && r <= 0x9fff {
+				chinese = true
+				break
+			}
+		}
+		if !chinese {
+			t.Errorf("post %s: error %q is not Chinese", tc.name, msg)
+		}
+		// Same validation applies to PUT.
+		code, putResp := boardReq(t, h, "PUT", "/api/topology/boards/1", tc.put)
+		if code != http.StatusBadRequest || putResp["error"] == nil {
+			t.Errorf("put %s = %d %v, want 400", tc.name, code, putResp)
+		}
+	}
+
+	// 500 hidden ids is allowed (boundary); existing board was untouched by
+	// failed validation.
+	code, body := boardReq(t, h, "POST", "/api/topology/boards", fmt.Sprintf(`{"name":"满","hidden":%s}`, manyHidden(500)))
+	if code != http.StatusCreated || body["hidden_count"].(float64) != 500 {
+		t.Fatalf("500 hidden = %d count=%v", code, body["hidden_count"])
+	}
+	code, got := boardReq(t, h, "GET", "/api/topology/boards/1", "")
+	if code != 200 || len(got["hidden"].([]any)) != 1 || got["hidden"].([]any)[0] != "7" {
+		t.Errorf("failed validation mutated board: %v", got["hidden"])
+	}
+	// Hidden validation errors mention hidden; check a sample exact body.
+	code, body = boardReq(t, h, "PUT", "/api/topology/boards/1", `{"hidden":["07"]}`)
+	if code != http.StatusBadRequest || body["error"] != `hidden 中的设备 id 必须是正整数设备 id 字符串（收到 "07"）` {
+		t.Errorf("leading zero error = %d %v", code, body)
+	}
+	code, body = boardReq(t, h, "PUT", "/api/topology/boards/1", `{"hidden":"x"}`)
+	if code != http.StatusBadRequest || body["error"] != "hidden 必须是设备 id 字符串数组" {
+		t.Errorf("type error = %d %v", code, body)
+	}
+	code, body = boardReq(t, h, "PUT", "/api/topology/boards/1", `{"hidden":[1]}`)
+	if code != http.StatusBadRequest || body["error"] != "hidden 的每一项必须是设备 id 字符串" {
+		t.Errorf("item type error = %d %v", code, body)
+	}
+	code, body = boardReq(t, h, "PUT", "/api/topology/boards/1", `{"hidden":["7",null]}`)
+	if code != http.StatusBadRequest || body["error"] != "hidden 的每一项必须是设备 id 字符串" {
+		t.Errorf("null item error = %d %v", code, body)
+	}
+	code, body = boardReq(t, h, "PUT", "/api/topology/boards/1", fmt.Sprintf(`{"hidden":%s}`, manyHidden(501)))
+	if code != http.StatusBadRequest || body["error"] != "hidden 最多 500 项（当前 501 项）" {
+		t.Errorf("too many error = %d %v", code, body)
+	}
+}
+
 func TestBoardsFloatPrecision(t *testing.T) {
 	srv, _ := newTestServer(t)
 	h := srv.Handler()

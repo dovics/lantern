@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"time"
 )
 
@@ -16,6 +17,22 @@ const MaxBoards = 20
 // ErrBoardLimit is returned by CreateBoard when MaxBoards boards already exist.
 var ErrBoardLimit = errors.New("store: board limit reached")
 
+// ValidBoardDeviceKey reports whether key is a canonical positive decimal
+// device id string (ASCII digits only, no sign, no leading zeros, fits int64).
+// It is the shared key rule for board positions and the hidden list.
+func ValidBoardDeviceKey(key string) bool {
+	if key == "" || key[0] == '0' {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		if key[i] < '0' || key[i] > '9' {
+			return false
+		}
+	}
+	id, err := strconv.ParseInt(key, 10, 64)
+	return err == nil && id > 0
+}
+
 // BoardPosition is one node position on a board canvas. Coordinates are kept
 // as float64 so JSON numbers round-trip without precision loss.
 type BoardPosition struct {
@@ -24,17 +41,21 @@ type BoardPosition struct {
 }
 
 // Board is a user-defined topology board (custom canvas) with saved node
-// positions keyed by device id string.
+// positions keyed by device id string and a per-board hidden device list.
+// Hidden holds valid device id strings in first-seen order without duplicates
+// and is always a non-nil slice (empty is []).
 type Board struct {
 	ID          int64                    `json:"id"`
 	Name        string                   `json:"name"`
 	Positions   map[string]BoardPosition `json:"positions"`
 	DeviceCount int                      `json:"device_count"`
+	Hidden      []string                 `json:"hidden"`
+	HiddenCount int                      `json:"hidden_count"`
 	CreatedAt   int64                    `json:"created_at"`
 	UpdatedAt   int64                    `json:"updated_at"`
 }
 
-const boardColumns = `id, name, positions, created_at, updated_at`
+const boardColumns = `id, name, positions, hidden, created_at, updated_at`
 
 // decodeBoardPositions parses the stored positions JSON. Invalid or empty
 // values degrade to an empty map so a corrupted row never breaks the list.
@@ -72,16 +93,60 @@ func encodeBoardPositions(p map[string]BoardPosition) (string, error) {
 	return string(b), nil
 }
 
+// normalizeBoardHidden keeps valid device id strings, drops invalid entries,
+// removes duplicates and returns a non-nil slice in first-seen order.
+func normalizeBoardHidden(in []string) []string {
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, id := range in {
+		if !ValidBoardDeviceKey(id) {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+// decodeBoardHidden parses the stored hidden JSON array. Invalid, empty or
+// non-string values degrade to an empty slice; invalid ids and duplicates are
+// dropped.
+func decodeBoardHidden(raw string) []string {
+	if raw == "" || raw == "null" {
+		return []string{}
+	}
+	var in []string
+	if err := json.Unmarshal([]byte(raw), &in); err != nil {
+		return []string{}
+	}
+	return normalizeBoardHidden(in)
+}
+
+// encodeBoardHidden serializes the hidden list as a JSON array, never null.
+func encodeBoardHidden(h []string) (string, error) {
+	b, err := json.Marshal(normalizeBoardHidden(h))
+	if err != nil {
+		return "", fmt.Errorf("store: encode board hidden: %w", err)
+	}
+	return string(b), nil
+}
+
 func scanBoard(r rowScanner) (Board, error) {
 	var (
-		b      Board
-		posRaw string
+		b         Board
+		posRaw    string
+		hiddenRaw string
 	)
-	if err := r.Scan(&b.ID, &b.Name, &posRaw, &b.CreatedAt, &b.UpdatedAt); err != nil {
+	if err := r.Scan(&b.ID, &b.Name, &posRaw, &hiddenRaw, &b.CreatedAt, &b.UpdatedAt); err != nil {
 		return Board{}, err
 	}
 	b.Positions = decodeBoardPositions(posRaw)
 	b.DeviceCount = len(b.Positions)
+	b.Hidden = decodeBoardHidden(hiddenRaw)
+	b.HiddenCount = len(b.Hidden)
 	return b, nil
 }
 
@@ -134,11 +199,15 @@ func (s *Store) CreateBoard(ctx context.Context, b Board) (Board, error) {
 	if err != nil {
 		return Board{}, err
 	}
+	hiddenRaw, err := encodeBoardHidden(b.Hidden)
+	if err != nil {
+		return Board{}, err
+	}
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO topology_boards (name, positions, created_at, updated_at)
-		 SELECT ?, ?, ?, ?
+		`INSERT INTO topology_boards (name, positions, hidden, created_at, updated_at)
+		 SELECT ?, ?, ?, ?, ?
 		 WHERE (SELECT COUNT(*) FROM topology_boards) < ?`,
-		b.Name, posRaw, now, now, MaxBoards)
+		b.Name, posRaw, hiddenRaw, now, now, MaxBoards)
 	if err != nil {
 		return Board{}, fmt.Errorf("store: create board: %w", err)
 	}
@@ -154,11 +223,14 @@ func (s *Store) CreateBoard(ctx context.Context, b Board) (Board, error) {
 		return Board{}, fmt.Errorf("store: create board: %w", err)
 	}
 	positions := decodeBoardPositions(posRaw)
+	hidden := decodeBoardHidden(hiddenRaw)
 	return Board{
 		ID:          id,
 		Name:        b.Name,
 		Positions:   positions,
 		DeviceCount: len(positions),
+		Hidden:      hidden,
+		HiddenCount: len(hidden),
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}, nil
@@ -166,10 +238,12 @@ func (s *Store) CreateBoard(ctx context.Context, b Board) (Board, error) {
 
 // BoardPatch carries optional updates for UpdateBoard. Nil fields are left
 // unchanged; a non-nil Positions replaces the whole map (an empty map clears
-// it).
+// it) and a non-nil Hidden replaces the whole hidden list (an empty slice
+// clears it).
 type BoardPatch struct {
 	Name      *string
 	Positions *map[string]BoardPosition
+	Hidden    *[]string
 }
 
 // UpdateBoard applies a partial update to an existing board inside one
@@ -184,12 +258,13 @@ func (s *Store) UpdateBoard(ctx context.Context, id int64, p BoardPatch) (Board,
 	var (
 		name      string
 		posRaw    string
+		hiddenRaw string
 		createdAt int64
 		updatedAt int64
 	)
 	err = tx.QueryRowContext(ctx,
-		`SELECT name, positions, created_at, updated_at FROM topology_boards WHERE id = ?`, id).
-		Scan(&name, &posRaw, &createdAt, &updatedAt)
+		`SELECT name, positions, hidden, created_at, updated_at FROM topology_boards WHERE id = ?`, id).
+		Scan(&name, &posRaw, &hiddenRaw, &createdAt, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Board{}, ErrNotFound
 	}
@@ -206,21 +281,31 @@ func (s *Store) UpdateBoard(ctx context.Context, id int64, p BoardPatch) (Board,
 		}
 		posRaw = encoded
 	}
+	if p.Hidden != nil {
+		encoded, encErr := encodeBoardHidden(*p.Hidden)
+		if encErr != nil {
+			return Board{}, encErr
+		}
+		hiddenRaw = encoded
+	}
 	now := max(time.Now().Unix(), updatedAt)
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE topology_boards SET name = ?, positions = ?, updated_at = ? WHERE id = ?`,
-		name, posRaw, now, id); err != nil {
+		`UPDATE topology_boards SET name = ?, positions = ?, hidden = ?, updated_at = ? WHERE id = ?`,
+		name, posRaw, hiddenRaw, now, id); err != nil {
 		return Board{}, fmt.Errorf("store: update board: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return Board{}, fmt.Errorf("store: update board: commit: %w", err)
 	}
 	positions := decodeBoardPositions(posRaw)
+	hidden := decodeBoardHidden(hiddenRaw)
 	return Board{
 		ID:          id,
 		Name:        name,
 		Positions:   positions,
 		DeviceCount: len(positions),
+		Hidden:      hidden,
+		HiddenCount: len(hidden),
 		CreatedAt:   createdAt,
 		UpdatedAt:   now,
 	}, nil

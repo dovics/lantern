@@ -1,0 +1,11 @@
+-- 0009_board_hidden: per-board hidden device list.
+--
+-- Append-only migration; 0001-0008 are never modified. Existing databases
+-- upgrade in place: every existing board gets hidden = '[]' (no devices
+-- hidden), positions and all other columns are untouched.
+--
+-- hidden is a JSON array of device id strings (positive decimal, e.g. "7"),
+-- stored per board. Unknown device ids are preserved as-is; the frontend
+-- filters them against the current device list. Hidden is independent per
+-- board and does not affect the built-in LAN/Tailscale tabs.
+ALTER TABLE topology_boards ADD COLUMN hidden TEXT NOT NULL DEFAULT '[]';

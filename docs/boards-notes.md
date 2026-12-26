@@ -1,6 +1,8 @@
 # LANtern — 自定义拓扑面板（boards）后端实现笔记
 
 > 2026-12-26 · 分支 `lantern-dev/boards-backend`（基于 main `573d782`）· 范围：自定义拓扑面板（画布）的 SQLite 持久化与 HTTP API。仅改 Go 后端、迁移、docs/README；**不改 `web/`**，前端按本文档契约对接。不改 `docs/product.md`、`docs/tech-stack.md`、`docs/roadmap.md`。
+>
+> 2026-12-26 增补（分支 `lantern-dev/board-hidden`，基于 main `cefbaba`）：**面板隐藏设备**——迁移 `0009_board_hidden.sql` 为 `topology_boards` 增加 `hidden` 列；`Board` 增加 `hidden` / `hidden_count`；POST/PUT 接受 `hidden`（见 §9）。隐藏是**按面板独立**的（每个自定义面板各自一份 hidden 列表；内置 LAN/Tailscale tab 不受影响）。
 
 ## 1. 代码结构
 
@@ -156,3 +158,50 @@ CREATE TABLE IF NOT EXISTS topology_boards (
 - 偏差：none（字段与校验按任务契约实现）；补充 2 个实现细节：① 请求体 JSON 语法错误沿用项目现有英文前缀 `invalid JSON body: <Go err>`；② `PUT` 接受 `"name":null` / `"positions":null` 视为省略。
 - 未知设备 id 不过滤（见 §2）：前端渲染时按 `/api/devices` 过滤未匹配坐标，保存时按自身策略决定是否保留。
 - 新端点仅 `GET/POST /api/topology/boards`、`GET/PUT/DELETE /api/topology/boards/{id}`；无 `GET /api/topology/boards/{id}` 之外的额外端点。
+
+## 9. 面板隐藏设备（`hidden`，迁移 0009）
+
+### 9.1 迁移 `0009_board_hidden.sql`
+
+不改 0001–0008。既有库平滑升级（v8 → v9）：`ALTER TABLE topology_boards ADD COLUMN hidden TEXT NOT NULL DEFAULT '[]'`；已有面板的 `hidden` 自动为 `'[]'`（不隐藏任何设备），`positions`/`name`/时间戳原样保留；重开幂等。
+
+### 9.2 Board 对象新增字段
+
+```json
+{
+  "id": 1,
+  "name": "常用设备",
+  "positions": {"7": {"x": -120, "y": 40}, "1": {"x": 0, "y": 0}},
+  "device_count": 2,
+  "hidden": ["7", "99999"],
+  "hidden_count": 2,
+  "created_at": 1798260443,
+  "updated_at": 1798260443
+}
+```
+
+- `hidden`：设备 id 字符串数组（与 positions 键相同规则：正整数十进制、无正负号、无前导零、可解析 int64）。永远是非 null 数组（空为 `[]`）；按**首次出现顺序**保留，去重；`hidden_count = len(hidden)`。
+- 与 positions 一样**不做设备存在性校验**：unknown id 原样保留（设备暂时离线/删除再恢复时不丢隐藏状态），前端按当前设备列表过滤。
+- `positions` 与 `hidden` **互不联动**（后端不做任何自动增删）：若某设备同时有坐标且被隐藏，前端负责隐藏其显示；取消隐藏后若 positions 中仍有坐标则恢复原坐标，否则按未保存设备自动落位。保存隐藏时是否从 positions 移除坐标、恢复时是否写回坐标，均由前端决定并发起 `PUT`。
+- 每个自定义面板的 hidden 列表相互独立，不影响其他面板，也不影响内置「局域网 / Tailscale」tab。
+
+### 9.3 请求校验（POST/PUT）
+
+- `hidden` 可省略或 `null`：POST 默认 `[]`；PUT 视为未提供、保持不变。
+- 提供时必须是 JSON **字符串数组**，每项为合法设备 id 字符串（规则同 positions 键）；重复项自动去重；最多 500 项。否则 400 中文 error：
+
+| 场景 | 状态 | body |
+|---|---|---|
+| `hidden` 非数组（对象/字符串/数字/布尔） | 400 | `{"error":"hidden 必须是设备 id 字符串数组"}` |
+| 数组项非字符串（数字/null/对象等） | 400 | `{"error":"hidden 的每一项必须是设备 id 字符串"}` |
+| 数组项非法设备 id | 400 | `{"error":"hidden 中的设备 id 必须是正整数设备 id 字符串（收到 "07"）"}` |
+| 超过 500 项 | 400 | `{"error":"hidden 最多 500 项（当前 501 项）"}` |
+
+- POST：`hidden` 可选，缺省/`null` → `[]`；`[]` 即无隐藏。
+- PUT（部分更新）：`hidden` 提供（非 null）则**整体替换**列表；`[]` 清空；省略/`null` 不改。仅传 `hidden` 不影响 `name`/`positions`。
+- 所有既有校验（name/positions/20 面板上限/404/非法 id 等）保持不变；其余未知字段继续被忽略。
+- SSE：POST/PUT 成功（含仅更新 hidden）仍广播 `layout` 事件（`created` / `updated`）；校验失败不广播。
+
+### 9.4 损坏数据降级（store 读取）
+
+`hidden` 列若为非法 JSON、`null`、非数组或含非字符串元素 → 降级为 `[]`；非法 id 项被丢弃，重复项去重。写入时 store 同样做一次去重/合法 id 归一化。
