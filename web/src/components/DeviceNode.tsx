@@ -1,5 +1,5 @@
 import { Handle, Position, useViewport, type Node, type NodeProps } from '@xyflow/react'
-import { Check, Copy, History, Power, WifiOff } from 'lucide-react'
+import { Check, Copy, EyeOff, History, Power, WifiOff } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { Device } from '../api/types'
 import {
@@ -27,6 +27,8 @@ export interface DeviceNodeData extends Record<string, unknown> {
   /** increments whenever an SSE update touches this device to trigger a bump */
   pulseKey?: number
   onRequestRename?: (device: Device) => void
+  /** Board-only: hide this device (by id) on the current custom board. */
+  onHide?: (deviceId: number) => void
 }
 
 export type DeviceNodeType = Node<DeviceNodeData, 'device'>
@@ -338,6 +340,21 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
           >
             <Power size={13} />
           </button>
+          {data.onHide && (
+            <button
+              type="button"
+              className={BAR_BTN}
+              title="在此面板隐藏该设备"
+              aria-label="在此面板隐藏该设备"
+              data-testid="node-hide-button"
+              onClick={(e) => {
+                e.stopPropagation()
+                data.onHide?.(device.id)
+              }}
+            >
+              <EyeOff size={13} />
+            </button>
+          )}
         </div>
       </div>
     </div>

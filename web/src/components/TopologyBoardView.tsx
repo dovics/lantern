@@ -315,6 +315,7 @@ export function BoardCanvas({
           highlighted: hoveredId === d.id || focusedId === d.id,
           dimmed: hoveredId != null && hoveredId !== d.id && !d.is_gateway && hoveredId !== gateway?.id,
           pulseKey: pulseKeys[d.id] ?? 0,
+          onHide: hiddenSupported ? hideDevice : undefined,
         },
         zIndex: hoveredId === d.id ? 30 : d.is_gateway ? 10 : 1,
       } as Node<DeviceNodeData>)
@@ -357,7 +358,7 @@ export function BoardCanvas({
       }
     }
     return { nodes: ns, edges: es }
-  }, [visibleDevices, resolved, centres, gateway, locked, hoveredId, focusedId, pulseKeys])
+  }, [visibleDevices, resolved, centres, gateway, locked, hoveredId, focusedId, pulseKeys, hiddenSupported, hideDevice])
 
   // React Flow owns drag updates; we only need to mirror position changes into
   // local state so edges follow live. React Flow keeps its own store for the
@@ -632,7 +633,7 @@ export function BoardCanvas({
             </div>
             {hidden.length === 0 ? (
               <div className="mt-3 rounded-xl border border-white/8 bg-white/[0.02] px-3 py-4 text-center text-[11.5px] text-slate-500" data-testid="board-hidden-empty">
-                当前面板没有隐藏的设备。右键节点选择「在此面板隐藏该设备」即可隐藏。
+                当前面板没有隐藏的设备。右键节点（手机长按节点，或点选节点后使用操作条）选择「在此面板隐藏该设备」即可隐藏。
               </div>
             ) : (
               <ul className="mt-2.5 flex max-h-[min(50vh,300px)] flex-col gap-1 overflow-y-auto pr-0.5" data-testid="board-hidden-list">
@@ -821,6 +822,10 @@ export function BoardCanvas({
       {/* Hint */}
       <div className="pointer-events-none absolute right-4 bottom-4 z-10 hidden text-[11px] text-slate-500 md:block">
         拖动节点自由摆放（自动保存）· 双击节点重命名 · 右键打开操作菜单
+      </div>
+      {/* Phones have no hover/right-click: long-press opens the menu, tap shows the action bar */}
+      <div className="pointer-events-none absolute bottom-3 left-3 z-10 text-[10.5px] text-slate-500 md:hidden">
+        长按节点或画布可打开操作菜单
       </div>
 
       {/* Reset confirmation */}
