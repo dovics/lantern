@@ -43,7 +43,12 @@ import {
   layoutDevices,
   layoutTailnetDevices,
   LAYOUT_LABELS,
+  NODE_H,
+  NODE_W,
+  TAILNET_DEVICE_H,
   pickHandles,
+  pickRouteHandles,
+  radialCurve,
   TAILNET_HUB_H,
   TAILNET_HUB_W,
   type LayoutMode,
@@ -125,7 +130,7 @@ function buildGraph(
 
   if (network === 'tailnet') {
     if (devices.length === 0) return { nodes, edges }
-    const { positions, centres, hub } = layoutTailnetDevices(devices, layoutMode)
+    const { positions, centres, hub, routes } = layoutTailnetDevices(devices, layoutMode)
     const allRelated = hoveredId != null
 
     nodes.push({
@@ -167,7 +172,24 @@ function buildGraph(
 
       const to = centres[d.id]
       if (!to) continue
-      const h = pickHandles(hub, to)
+      const route = routes?.[d.id]
+      const h =
+        route && route.length >= 2
+          ? pickRouteHandles(route)
+          : pickHandles(hub, to, { w: TAILNET_HUB_W, h: TAILNET_HUB_H }, { w: NODE_W, h: NODE_H })
+      if (!h) continue
+      const others = devices
+        .filter((o) => o.id !== d.id)
+        .map((o) => centres[o.id])
+        .filter((p): p is { x: number; y: number } => Boolean(p))
+      const curve = route
+        ? undefined
+        : radialCurve(hub, to, {
+            fromSize: { w: TAILNET_HUB_W, h: TAILNET_HUB_H },
+            toSize: { w: NODE_W, h: TAILNET_DEVICE_H },
+            otherSize: { w: NODE_W, h: TAILNET_DEVICE_H },
+            others,
+          })
       const related = hoveredId === d.id
       edges.push({
         id: `tailnet-edge-${d.id}`,
@@ -178,6 +200,7 @@ function buildGraph(
         type: 'lantern',
         selectable: false,
         focusable: false,
+        zIndex: 0,
         data: {
           online: d.online,
           highlighted: related,
@@ -185,6 +208,8 @@ function buildGraph(
           tone: 'tailnet',
           animated: true,
           label: deviceTitle(d),
+          ...(route ? { route } : {}),
+          ...(curve ? { curve } : {}),
         },
       })
     }
@@ -192,7 +217,7 @@ function buildGraph(
   }
 
   // --- LAN topology ---
-  const { positions, centres } = layoutDevices(devices, layoutMode)
+  const { positions, centres, routes } = layoutDevices(devices, layoutMode)
   const gateway = devices.find((d) => d.is_gateway)
 
   for (const d of devices) {
@@ -217,7 +242,21 @@ function buildGraph(
       const from = centres[gateway.id]
       const to = centres[d.id]
       if (!from || !to) continue
-      const h = pickHandles(from, to)
+      const route = routes?.[d.id]
+      const h = route && route.length >= 2 ? pickRouteHandles(route) : pickHandles(from, to)
+      if (!h) continue
+      const others = devices
+        .filter((o) => o.id !== d.id && o.id !== gateway.id)
+        .map((o) => centres[o.id])
+        .filter((p): p is { x: number; y: number } => Boolean(p))
+      const curve = route
+        ? undefined
+        : radialCurve(from, to, {
+            fromSize: { w: NODE_W, h: NODE_H },
+            toSize: { w: NODE_W, h: NODE_H },
+            otherSize: { w: NODE_W, h: NODE_H },
+            others,
+          })
       const related = hoveredId === gateway.id || hoveredId === d.id
       edges.push({
         id: `edge-${gateway.id}-${d.id}`,
@@ -228,11 +267,14 @@ function buildGraph(
         type: 'lantern',
         selectable: false,
         focusable: false,
+        zIndex: 0,
         data: {
           online: d.online,
           highlighted: related,
           dimmed: hoveredId != null && !related,
           label: deviceTitle(d),
+          ...(route ? { route } : {}),
+          ...(curve ? { curve } : {}),
         },
       })
     }
@@ -313,9 +355,12 @@ function TopologyInner({
 
   // Refit whenever the tab, layout mode or active device count changes.
   const deviceCount = tabDevices.length
+  // Large topologies get a tighter fit margin so cards stay as readable as
+  // possible at the minimum zoom level.
+  const fitPadding = deviceCount >= 15 ? 0.05 : 0.16
   const refit = useCallback(() => {
-    window.setTimeout(() => void fitView({ padding: 0.16, duration: 450, maxZoom: 1.1 }), 40)
-  }, [fitView])
+    window.setTimeout(() => void fitView({ padding: fitPadding, duration: 450, maxZoom: 1.1 }), 40)
+  }, [fitView, fitPadding])
 
   useEffect(() => {
     draggedIds.current.clear()
@@ -518,8 +563,8 @@ function TopologyInner({
           nodeTypes={nodeTypes}
           edgeTypes={edgeTypes}
           fitView
-          fitViewOptions={{ padding: 0.16, maxZoom: 1.1 }}
-          minZoom={0.25}
+          fitViewOptions={{ padding: fitPadding, maxZoom: 1.1 }}
+          minZoom={0.2}
           maxZoom={1.8}
           nodesConnectable={false}
           edgesFocusable={false}
