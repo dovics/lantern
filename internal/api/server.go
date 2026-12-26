@@ -166,6 +166,13 @@ func (s *Server) routes(staticFS staticFS) {
 	s.mux.HandleFunc("POST /api/webhooks/{id}/test", s.handleTestWebhook)
 	s.mux.HandleFunc("GET /api/webhooks/{id}/deliveries", s.handleWebhookDeliveries)
 
+	// Custom topology boards (user-defined canvases + node positions).
+	s.mux.HandleFunc("GET /api/topology/boards", s.handleListBoards)
+	s.mux.HandleFunc("POST /api/topology/boards", s.handleCreateBoard)
+	s.mux.HandleFunc("GET /api/topology/boards/{id}", s.handleGetBoard)
+	s.mux.HandleFunc("PUT /api/topology/boards/{id}", s.handleUpdateBoard)
+	s.mux.HandleFunc("DELETE /api/topology/boards/{id}", s.handleDeleteBoard)
+
 	s.mux.HandleFunc("GET /api/events", s.handleSSE)
 
 	// --- Frontend (SPA) ---

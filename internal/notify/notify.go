@@ -15,7 +15,7 @@ import (
 
 // Event is the JSON payload pushed to SSE subscribers. Type is one of
 // "notification", "device", "scan", "public_ip", "upnp", "metrics",
-// "security" or "heartbeat".
+// "security", "layout" or "heartbeat".
 type Event struct {
 	Type    string `json:"type"`
 	Payload any    `json:"payload,omitempty"`
@@ -31,6 +31,7 @@ const (
 	EventUPnP         = "upnp"
 	EventMetrics      = "metrics"
 	EventSecurity     = "security"
+	EventLayout       = "layout"
 	EventHeartbeat    = "heartbeat"
 )
 

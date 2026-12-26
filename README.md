@@ -2,7 +2,7 @@
 
 家庭局域网感知与网络健康工具：轻量、单容器、自用。Go 单二进制后端 + 内嵌 React 拓扑图前端 + SQLite，跑在 x99 上持续观测局域网。
 
-> 产品与路线图见 [`docs/product.md`](docs/product.md)、[`docs/tech-stack.md`](docs/tech-stack.md)、[`docs/roadmap.md`](docs/roadmap.md)；Phase 0 实测结论见 [`docs/phase0-findings.md`](docs/phase0-findings.md)；Phase 1 后端实现要点见 [`docs/phase1-core-notes.md`](docs/phase1-core-notes.md)、[`docs/phase1-upnp-notes.md`](docs/phase1-upnp-notes.md) 与 [`docs/phase1-tailnet-notes.md`](docs/phase1-tailnet-notes.md)（Tailscale tailnet 节点发现）；Phase 2 后端（服务目录、网络健康曲线、DNS/测速、IPv6 暴露观测）契约与实测见 [`docs/phase2-notes.md`](docs/phase2-notes.md)；Phase 3 后端（ARP 安全被动检测、公网暴露自检、事件 webhook 出口）契约与实测见 [`docs/phase3-notes.md`](docs/phase3-notes.md)。
+> 产品与路线图见 [`docs/product.md`](docs/product.md)、[`docs/tech-stack.md`](docs/tech-stack.md)、[`docs/roadmap.md`](docs/roadmap.md)；Phase 0 实测结论见 [`docs/phase0-findings.md`](docs/phase0-findings.md)；Phase 1 后端实现要点见 [`docs/phase1-core-notes.md`](docs/phase1-core-notes.md)、[`docs/phase1-upnp-notes.md`](docs/phase1-upnp-notes.md) 与 [`docs/phase1-tailnet-notes.md`](docs/phase1-tailnet-notes.md)（Tailscale tailnet 节点发现）；Phase 2 后端（服务目录、网络健康曲线、DNS/测速、IPv6 暴露观测）契约与实测见 [`docs/phase2-notes.md`](docs/phase2-notes.md)；Phase 3 后端（ARP 安全被动检测、公网暴露自检、事件 webhook 出口）契约与实测见 [`docs/phase3-notes.md`](docs/phase3-notes.md)；自定义拓扑面板（boards）后端契约与实测见 [`docs/boards-notes.md`](docs/boards-notes.md)。
 
 ## 当前状态（Phase 1 后端核心）
 
@@ -23,6 +23,7 @@
 - **ARP 安全被动检测（Phase 3 A）**：纯被动观察邻居表/ARP 扫描/发现结果/探活确认（不发任何探测包），维护 10 分钟滑动窗口的 IP↔MAC 映射：`ip_conflict`（同一 IP 窗口内 ≥2 个 MAC 且各见 ≥2 次，medium，30 分钟冷却）、`gateway_mac_changed`（网关 MAC 首次写入基线并跨重启持久化，之后变化即 high，可通过 `POST /api/security/gateway/accept` 接受新基线）、`rogue_router`（邻居带 netlink `NTF_ROUTER` 但非网关/非网关 MAC，medium）、`multi_ip`（同一 MAC >3 个 IP，info 观察记录）、`arp_anomaly`（同一 MAC >5 个 IP，low）。事件写入 `security_events`（保留 30 天），发 `security` 站内通知与 SSE `security` 事件；`GET /api/security/status` 汇总风险（none/low/medium/high）、网关基线比对与暴露摘要；支持单条 ack 与 ack-all。
 - **公网暴露自检（Phase 3 B）**：合并 UPnP 映射（自有 + 外部，`upnp.Service.List`）与本机 `/proc/net/{tcp,tcp6,udp,udp6}` 监听端口，对每条映射判断 `listening`、`tool_owned`（Tailscale/ZeroTier 等）、风险（敏感外部端口 high / 管理类端口或失效映射 medium / 其余 low）与建议；列出本机通配监听的敏感端口（信息性，注明是否公网可达取决于光猫映射/DMZ）；给出 `summary{risk, score 0–100, recommendations}`；`GET /api/security/exposure` 返回最新快照、`POST /api/security/exposure/check` 同步重查（≤10s，不访问外网；可选 `LANTERN_EXPOSURE_PROBE_URL` 做一次 3s GET 探测）。
 - **事件 webhook 出口（Phase 3 C）**：`/api/webhooks` CRUD（secret 只写不读，`has_secret`）、`POST /api/webhooks/{id}/test`、`GET /api/webhooks/{id}/deliveries`、`GET /api/webhooks/events`；webhook 服务订阅 SSE 总线，把内部事件映射为 `device.online/offline/seen_new/ip_change/updated`、`public_ip.changed`、`upnp.created/updated/deleted/rebuilt/degraded`、`security.<kind>`、`exposure.risk_changed`、`health.gateway_down/recovered`、`scan.completed`、`test`；异步有界队列（默认 256，满则丢弃不阻塞）+ HTTP POST JSON，带 `X-Lantern-Event`/`X-Lantern-Delivery`/`X-Lantern-Signature`（HMAC-SHA256），2xx 成功，3xx 不跟随视为失败，失败按 10s/60s/300s 最多重试 3 次（默认 5s 超时）；允许私网/回环目标（Home Assistant/内网脚本），仅允许 http/https。
+- **自定义拓扑面板（boards）**：`/api/topology/boards` CRUD（`GET/POST /api/topology/boards`、`GET/PUT/DELETE /api/topology/boards/{id}`），把主人的自定义画布名称与节点坐标（`positions`：设备 id 字符串 → `{x,y}`）存入 SQLite `topology_boards`（迁移 0008，v7 库平滑升级）；name 去空白后 1–40 字符、positions ≤500 项（键为数字设备 id、x/y 有限且 |x|,|y|≤20000）、最多 20 个面板；PUT 部分更新（positions 提供则整体替换，`{}` 清空）；未知设备 id 原样保留；面板变更通过 SSE `layout` 事件（`{"board_id","action":"created|updated|deleted"}`）通知多标签页同步；内置「局域网」「Tailscale」两个自动布局 tab 不变。
 - **未包含**：DDNS 自动更新（按主人决定不做）；前端 UPnP 面板与新字段/事件的完整适配（另一 worker 负责）。前端页面仅做最小适配，拓扑/历史展示仍以既有页面为主；Phase 2 前端由另一 worker 按 `docs/phase2-notes.md` 契约对接；Phase 3 前端（安全中心/暴露自检/webhook 设置）由另一 worker 按 `docs/phase3-notes.md` 契约对接。
 
 ## 本地开发
@@ -127,7 +128,8 @@ curl http://127.0.0.1:18080/api/scan/status
 curl http://127.0.0.1:18080/api/port-mappings   # 路由器实时枚举 + 台账合并；router 状态
 curl -X POST http://127.0.0.1:18080/api/port-mappings/sync   # 立即重新发现+枚举+对账+公网 IP 检查
 curl http://127.0.0.1:18080/api/upnp/status     # UPnP 缓存状态（公网 IP、used、degraded、上次重建）
-curl -N http://127.0.0.1:18080/api/events       # SSE：hello / heartbeat / notification / device / scan / public_ip / upnp
+curl http://127.0.0.1:18080/api/topology/boards  # 自定义拓扑面板（画布 + 节点坐标）
+curl -N http://127.0.0.1:18080/api/events       # SSE：hello / heartbeat / notification / device / scan / public_ip / upnp / metrics / security / layout
 ```
 
 ## Docker 部署
@@ -220,7 +222,9 @@ lantern/
 | POST | `/api/webhooks/{id}/test` | 同步投递 `test` 事件 → `{ok, status, duration_ms, error}` |
 | GET | `/api/webhooks/events` | 支持的 webhook 事件类型与中文说明 `{events:[{event, description}]}` |
 | GET | `/api/webhooks/{id}/deliveries` | 最近投递记录 `{deliveries:[{id, webhook_id, delivery_id, event, attempt, status, ok, duration_ms, error, created_at}], count}` |
-| GET | `/api/events` | SSE：`hello`、`heartbeat`（25s）、`notification`、`device`、`scan`、`public_ip`（`{ip, prev_ip, changed_at}`）、`upnp`（`{action, ...}`）、`metrics`（`{kind: health\|dns\|speed\|ipv6, at}`）、`security`（`{id, kind, severity, ip, mac, title, detail, meta, ts, at}`） |
+| GET/POST | `/api/topology/boards` | 自定义拓扑面板列表 `{boards:[{id, name, positions, device_count, created_at, updated_at}], count}` / 创建 201（`{"name","positions"?}`；name 1–40 字符，positions ≤500 项，最多 20 个面板，非法 400 中文 `error`） |
+| GET/PUT/DELETE | `/api/topology/boards/{id}` | 单个面板 / 部分更新（`name`/`positions` 可选；positions 提供则整体替换，`{}` 清空）/ 删除 204；不存在 404 |
+| GET | `/api/events` | SSE：`hello`、`heartbeat`（25s）、`notification`、`device`、`scan`、`public_ip`（`{ip, prev_ip, changed_at}`）、`upnp`（`{action, ...}`）、`metrics`（`{kind: health\|dns\|speed\|ipv6, at}`）、`security`（`{id, kind, severity, ip, mac, title, detail, meta, ts, at}`）、`layout`（`{board_id, action: created\|updated\|deleted}`） |
 
 > 详细字段语义、事件 payload 与给其他 worker 的接口约定见 [`docs/phase1-core-notes.md`](docs/phase1-core-notes.md)；UPnP/公网 IP 的最终 API 契约（字段、错误码、删除方式）见 [`docs/phase1-upnp-notes.md`](docs/phase1-upnp-notes.md)；Tailscale tailnet 节点的字段契约、迁移说明与实测记录见 [`docs/phase1-tailnet-notes.md`](docs/phase1-tailnet-notes.md)；Phase 2（服务目录/健康曲线/DNS+测速/IPv6）的精确 JSON 契约、降采样规则、告警去重与实测记录见 [`docs/phase2-notes.md`](docs/phase2-notes.md)；Phase 3（ARP 安全检测/公网暴露自检/webhook 出口）的阈值与冷却、风险评分、API 字段、webhook 事件映射表、签名/重试语义与 x99 实测见 [`docs/phase3-notes.md`](docs/phase3-notes.md)。
 
