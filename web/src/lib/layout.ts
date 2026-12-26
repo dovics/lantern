@@ -1,13 +1,15 @@
-import { Position } from '@xyflow/react'
+import type { Position } from '@xyflow/react'
 import type { Device } from '../api/types'
 
 /** Approximate rendered node size (used for layout centring / spacing). */
 export const NODE_W = 224
-export const NODE_H = 148
+export const NODE_H = 152
 
 /** Tailnet hub card size (flow coordinates), used to centre the hub in grid cells. */
 export const TAILNET_HUB_W = 224
-export const TAILNET_HUB_H = 96
+export const TAILNET_HUB_H = 112
+/** Measured height of a rendered tailnet device card (extra DNS / OS line). */
+export const TAILNET_DEVICE_H = 172
 
 export type LayoutMode = 'radial' | 'ring' | 'grid'
 
@@ -17,11 +19,22 @@ export const LAYOUT_LABELS: Record<LayoutMode, string> = {
   grid: '网格布局',
 }
 
+export interface Point {
+  x: number
+  y: number
+}
+
 export interface LayoutResult {
   /** node top-left positions keyed by device id */
   positions: Record<number, { x: number; y: number }>
   /** node centre points keyed by device id (used for edge handle picking) */
   centres: Record<number, { x: number; y: number }>
+  /**
+   * Optional orthogonal edge routes (flow coordinates), keyed by target device
+   * id (every topology edge is a star edge from the gateway / tailnet hub).
+   * Present for grid layout where edges run through the gutters between cells.
+   */
+  routes?: Record<number, Point[]>
 }
 
 export interface TailnetLayoutResult extends LayoutResult {
@@ -29,63 +42,215 @@ export interface TailnetLayoutResult extends LayoutResult {
   hub: { x: number; y: number }
 }
 
-function toResult(centres: Record<number, { x: number; y: number }>): LayoutResult {
+export interface HandlePair {
+  sourceHandle: string
+  targetHandle: string
+}
+
+// String literals typed as Position so this module has no runtime dependency
+// on @xyflow/react (keeps it usable from plain node/unit scripts).
+const POS_LEFT = 'left' as Position
+const POS_RIGHT = 'right' as Position
+const POS_TOP = 'top' as Position
+const POS_BOTTOM = 'bottom' as Position
+
+function toResult(
+  centres: Record<number, { x: number; y: number }>,
+  routes?: Record<number, Point[]>,
+  nodeH: number = NODE_H,
+): LayoutResult {
   const positions: Record<number, { x: number; y: number }> = {}
   for (const key of Object.keys(centres)) {
     const id = Number(key)
     const c = centres[id]
-    positions[id] = { x: Math.round(c.x - NODE_W / 2), y: Math.round(c.y - NODE_H / 2) }
+    positions[id] = { x: Math.round(c.x - NODE_W / 2), y: Math.round(c.y - nodeH / 2) }
   }
-  return { positions, centres }
-}
-
-function ellipsePerimeter(a: number, b: number): number {
-  // Ramanujan approximation
-  return Math.PI * (3 * (a + b) - Math.sqrt((3 * a + b) * (a + 3 * b)))
-}
-
-function perimeter(a: number, b: number): number {
-  // For a circle the exact perimeter is 2πr; the approximation is close enough.
-  return ellipsePerimeter(a, b)
+  return routes ? { positions, centres, routes } : { positions, centres }
 }
 
 /**
- * Distributes `count` items on concentric ellipses (rx*k, ry*k) so that
- * neighbouring nodes never overlap. Returns centre points.
+ * Places `count` satellites around the origin on one or two concentric rings
+ * so that every hub→satellite edge can travel radially without crossing
+ * another satellite card:
+ * - A single ring is used up to 11 satellites (keeps small topologies airy).
+ * - Above that, the inner ring holds ceil(n/2) evenly spaced nodes and the
+ *   outer ring sits on the angular midpoints between them ("half-slot"
+ *   offset). Every ray to an outer node therefore threads the gap between two
+ *   inner cards with enough perpendicular room, and every ray to an inner
+ *   node only meets its own card. Outer nodes are also at least `ringGap` px
+ *   farther out so cards in different rings never overlap.
  */
-function concentric(
+const RING_CARD_CLEARANCE = 170 // half-diagonal of a 224x172 card + padding + curve bow
+const RING_GAP = 228 // radial separation between rings: keeps cards >= 290px apart
+function ringPoints(
   count: number,
-  rx: number,
-  ry: number,
   spacing: number,
+  minRadius: number,
   startAngle = -Math.PI / 2,
-): { x: number; y: number }[] {
-  const out: { x: number; y: number }[] = []
+  clearance = RING_CARD_CLEARANCE,
+): Point[] {
+  const out: Point[] = []
   if (count <= 0) return out
-  let remaining = count
-  let ring = 1
-  while (remaining > 0) {
-    const a = rx * ring
-    const b = ry * ring
-    const cap = Math.max(1, Math.floor(perimeter(a, b) / spacing))
-    const take = Math.min(remaining, cap)
-    for (let i = 0; i < take; i++) {
-      // Offset odd rings by half a slot so rings interleave visually.
-      const offset = ring % 2 === 0 ? Math.PI / take : 0
-      const angle = startAngle + offset + (2 * Math.PI * i) / take
-      out.push({ x: Math.round(Math.cos(angle) * a), y: Math.round(Math.sin(angle) * b) })
+  if (count <= 11) {
+    const needed = count <= 1 ? 0 : Math.max(spacing, 2 * clearance) / (2 * Math.sin(Math.PI / count))
+    const r = Math.max(minRadius, needed)
+    for (let i = 0; i < count; i++) {
+      const angle = startAngle + (2 * Math.PI * i) / count
+      out.push({ x: Math.round(Math.cos(angle) * r), y: Math.round(Math.sin(angle) * r) })
     }
-    remaining -= take
-    ring++
+    return out
+  }
+
+  const n1 = Math.ceil(count / 2)
+  const n2 = count - n1
+  const half = Math.PI / n1
+  const r1 = Math.max(minRadius, clearance / Math.sin(half), spacing / (2 * Math.sin(half)))
+  const r2 = Math.max(r1 + RING_GAP, spacing / (2 * Math.sin(half)))
+
+  for (let i = 0; i < n1; i++) {
+    const angle = startAngle + (2 * Math.PI * i) / n1
+    out.push({ x: Math.round(Math.cos(angle) * r1), y: Math.round(Math.sin(angle) * r1) })
+  }
+  // Outer nodes take a spread-out subset of the inner ring's midpoints.
+  const seen = new Set<number>()
+  for (let j = 0; j < n2; j++) {
+    let idx = Math.floor(((j + 0.5) * n1) / n2)
+    while (seen.has(idx)) idx = (idx + 1) % n1
+    seen.add(idx)
+    const angle = startAngle + half + (2 * Math.PI * idx) / n1
+    out.push({ x: Math.round(Math.cos(angle) * r2), y: Math.round(Math.sin(angle) * r2) })
   }
   return out
 }
 
+/** Cell geometry for the grid layout. */
+interface GridSpec {
+  cols: number
+  rows: number
+  gapX: number
+  gapY: number
+  centre: { col: number; row: number }
+  cellOf: Map<number, { col: number; row: number }>
+}
+
+function gridCellCentre(col: number, row: number, spec: Pick<GridSpec, 'cols' | 'rows' | 'gapX' | 'gapY'>): Point {
+  return {
+    x: Math.round((col - (spec.cols - 1) / 2) * spec.gapX),
+    y: Math.round((row - (spec.rows - 1) / 2) * spec.gapY),
+  }
+}
+
+/** Boundary lane between column `k-1` and column `k` (k = 0..cols). */
+function laneX(k: number, cols: number, gapX: number): number {
+  return (k - cols / 2) * gapX
+}
+/** Boundary lane between row `k-1` and row `k` (k = 0..rows). */
+function laneY(k: number, rows: number, gapY: number): number {
+  return (k - rows / 2) * gapY
+}
+
+/**
+ * Orthogonal route through grid gutters (never through a cell / node card).
+ * All segments run on the boundary lanes between cells or on the short stub
+ * from a card's side edge to the adjacent lane (gap/2 - NODE_W/2 = 28px clear).
+ */
+function gridRoute(
+  fromId: number,
+  toId: number,
+  spec: GridSpec,
+  hubHalfW = NODE_W / 2,
+): Point[] {
+  const fromCell = spec.cellOf.get(fromId)
+  const toCell = spec.cellOf.get(toId)
+  if (!fromCell || !toCell) return []
+  const from = gridCellCentre(fromCell.col, fromCell.row, spec)
+  const to = gridCellCentre(toCell.col, toCell.row, spec)
+
+  // Leave the source card towards the target's column (ties go right).
+  const dir = toCell.col >= fromCell.col ? 1 : -1
+  const sourceLaneK = dir > 0 ? fromCell.col + 1 : fromCell.col
+  const sx = laneX(sourceLaneK, spec.cols, spec.gapX)
+  const srcHandle: Point = { x: from.x + dir * hubHalfW, y: from.y }
+
+  // Pick the target-column boundary lane closest to the source lane.
+  const leftLane = laneX(toCell.col, spec.cols, spec.gapX)
+  const rightLane = laneX(toCell.col + 1, spec.cols, spec.gapX)
+  let tx: number
+  let enterDir: number // -1 = enter target from its left side, +1 = from its right
+  if (sx <= leftLane) {
+    tx = leftLane
+    enterDir = -1
+  } else if (sx >= rightLane) {
+    tx = rightLane
+    enterDir = 1
+  } else {
+    tx = sx
+    enterDir = sx === leftLane ? -1 : 1
+  }
+  const tgtHandle: Point = { x: to.x + enterDir * (NODE_W / 2), y: to.y }
+
+  const pts: Point[] = [srcHandle, { x: sx, y: from.y }]
+  if (Math.abs(sx - tx) < 0.5) {
+    // Same gutter lane: travel straight down/up the gutter, then stub in.
+    pts.push({ x: sx, y: to.y })
+  } else {
+    // Choose the horizontal lane on the side of the target row.
+    let hk: number
+    if (toCell.row < fromCell.row) hk = fromCell.row
+    else if (toCell.row > fromCell.row) hk = fromCell.row + 1
+    else hk = fromCell.row + 1 <= spec.rows ? fromCell.row + 1 : fromCell.row
+    hk = Math.max(0, Math.min(spec.rows, hk))
+    const hy = laneY(hk, spec.rows, spec.gapY)
+    pts.push({ x: sx, y: hy }, { x: tx, y: hy }, { x: tx, y: to.y })
+  }
+  pts.push(tgtHandle)
+  return dedupePoints(pts)
+}
+
+function dedupePoints(pts: Point[]): Point[] {
+  const out: Point[] = []
+  for (const p of pts) {
+    const prev = out[out.length - 1]
+    if (!prev || Math.abs(prev.x - p.x) > 0.5 || Math.abs(prev.y - p.y) > 0.5) {
+      out.push({ x: Math.round(p.x), y: Math.round(p.y) })
+    }
+  }
+  return out
+}
+
+/** Builds a grid spec and assigns cells: hub at the centre cell, satellites fill the rest. */
+function buildGrid(satellites: Device[], hubId: number | null): GridSpec {
+  const total = satellites.length + (hubId != null ? 1 : 0)
+  const cols = Math.max(1, Math.ceil(Math.sqrt(Math.max(1, total) * 1.55)))
+  const rows = Math.max(1, Math.ceil(total / cols))
+  const gapX = NODE_W + 56
+  // Extra vertical room: nodes can grow ~1 line taller (classification hint)
+  // and the hover quick-action bar floats just below each card.
+  const gapY = NODE_H + 86
+  const centreCol = Math.floor((cols - 1) / 2)
+  // Bias the centre cell to the middle row so the gateway sits visually centred.
+  const centreRow = hubId != null ? Math.floor((rows - 1) / 2) : -1
+  const cellOf = new Map<number, { col: number; row: number }>()
+  if (hubId != null) cellOf.set(hubId, { col: centreCol, row: centreRow })
+  let idx = 0
+  for (let row = 0; row < rows; row++) {
+    for (let col = 0; col < cols; col++) {
+      if (hubId != null && col === centreCol && row === centreRow) continue
+      const d = satellites[idx]
+      if (!d) break
+      cellOf.set(d.id, { col, row })
+      idx++
+    }
+  }
+  return { cols, rows, gapX, gapY, centre: { col: centreCol, row: centreRow }, cellOf }
+}
+
 /**
  * Computes node positions for the LAN topology (callers pass LAN devices only).
- * - radial: gateway at the centre, other devices on wide concentric ellipses.
- * - ring: gateway at the centre, devices on tighter concentric circles.
- * - grid: computed column count, gateway first.
+ * - radial: gateway at the centre, devices evenly on one wide ring.
+ * - ring: gateway at the centre, devices evenly on one tighter ring.
+ * - grid: gateway in the centre cell; other devices fill the remaining cells
+ *   and edges are routed orthogonally through the gutters (`routes`).
  */
 export function layoutDevices(devices: Device[], mode: LayoutMode): LayoutResult {
   const centres: Record<number, { x: number; y: number }> = {}
@@ -95,33 +260,20 @@ export function layoutDevices(devices: Device[], mode: LayoutMode): LayoutResult
   const satellites = gateway ? devices.filter((d) => d.id !== gateway.id) : devices
 
   if (mode === 'grid') {
-    const n = devices.length
-    const cols = Math.max(1, Math.ceil(Math.sqrt(Math.max(1, n) * 1.55)))
-    const ordered = gateway ? [gateway, ...satellites] : devices
-    const gapX = NODE_W + 56
-    // Extra vertical room: nodes can grow ~1 line taller (classification hint)
-    // and the hover quick-action bar floats just below each card.
-    const gapY = NODE_H + 86
-    ordered.forEach((d, i) => {
-      const col = i % cols
-      const row = Math.floor(i / cols)
-      centres[d.id] = {
-        x: Math.round((col - (cols - 1) / 2) * gapX),
-        y: Math.round((row - (Math.ceil(ordered.length / cols) - 1) / 2) * gapY),
-      }
+    const spec = buildGrid(satellites, gateway ? gateway.id : null)
+    if (gateway) centres[gateway.id] = gridCellCentre(spec.centre.col, spec.centre.row, spec)
+    satellites.forEach((d) => {
+      const cell = spec.cellOf.get(d.id)
+      if (cell) centres[d.id] = gridCellCentre(cell.col, cell.row, spec)
     })
-    return toResult(centres)
-  }
-
-  if (gateway) centres[gateway.id] = { x: 0, y: 0 }
-
-  const spacing = NODE_W + 56
-  let points: { x: number; y: number }[]
-  if (mode === 'radial') {
-    // First ring starts far enough from the gateway node.
-    points = concentric(satellites.length, 400, 280, spacing)
-  } else {
-    points = concentric(satellites.length, 320, 320, spacing)
+    const routes: Record<number, Point[]> = {}
+    if (gateway) {
+      for (const d of satellites) {
+        const r = gridRoute(gateway.id, d.id, spec)
+        if (r.length >= 2) routes[d.id] = r
+      }
+    }
+    return toResult(centres, routes)
   }
 
   if (!gateway && satellites.length === 1) {
@@ -129,9 +281,13 @@ export function layoutDevices(devices: Device[], mode: LayoutMode): LayoutResult
     return toResult(centres)
   }
 
+  if (gateway) centres[gateway.id] = { x: 0, y: 0 }
+
+  const spacing = mode === 'radial' ? 300 : 290
+  const minRadius = mode === 'radial' ? 400 : 340
+  const points = ringPoints(satellites.length, spacing, minRadius)
   satellites.forEach((d, i) => {
-    const p = points[i] ?? { x: 0, y: 0 }
-    centres[d.id] = p
+    centres[d.id] = points[i] ?? { x: 0, y: 0 }
   })
   return toResult(centres)
 }
@@ -139,82 +295,345 @@ export function layoutDevices(devices: Device[], mode: LayoutMode): LayoutResult
 /**
  * Tailscale topology layout: a central hub card (tailnet / MagicDNS / this
  * host's self IP) with peer nodes around it (radial / ring) or after it in a
- * grid. Callers pass tailnet devices only.
+ * grid centred on the hub. Callers pass tailnet devices only.
  */
 export function layoutTailnetDevices(devices: Device[], mode: LayoutMode): TailnetLayoutResult {
   const centres: Record<number, { x: number; y: number }> = {}
   const hub = { x: 0, y: 0 }
-  if (devices.length === 0) return { ...toResult(centres), hub }
+  if (devices.length === 0) return { ...toResult(centres, undefined, TAILNET_DEVICE_H), hub }
 
   if (mode === 'grid') {
-    const total = devices.length + 1 // hub first
-    const cols = Math.max(1, Math.ceil(Math.sqrt(Math.max(1, total) * 1.55)))
-    const rows = Math.ceil(total / cols)
-    const gapX = NODE_W + 56
-    const gapY = NODE_H + 86
-    const cell = (i: number) => ({
-      x: Math.round((i % cols - (cols - 1) / 2) * gapX),
-      y: Math.round((Math.floor(i / cols) - (rows - 1) / 2) * gapY),
+    const hubKey = -1
+    const spec = buildGrid(devices, hubKey)
+    const hc = gridCellCentre(spec.centre.col, spec.centre.row, spec)
+    Object.assign(hub, hc)
+    devices.forEach((d) => {
+      const cell = spec.cellOf.get(d.id)
+      if (cell) centres[d.id] = gridCellCentre(cell.col, cell.row, spec)
     })
-    Object.assign(hub, cell(0))
-    devices.forEach((d, i) => {
-      centres[d.id] = cell(i + 1)
-    })
-    return { ...toResult(centres), hub }
+    const routes: Record<number, Point[]> = {}
+    for (const d of devices) {
+      const r = gridRoute(hubKey, d.id, spec, TAILNET_HUB_W / 2)
+      if (r.length >= 2) routes[d.id] = r
+    }
+    return { ...toResult(centres, routes, TAILNET_DEVICE_H), hub }
   }
 
-  const spacing = NODE_W + 56
-  const points =
-    mode === 'radial'
-      ? concentric(devices.length, 400, 280, spacing)
-      : concentric(devices.length, 340, 340, spacing)
+  const spacing = mode === 'radial' ? 300 : 290
+  const minRadius = mode === 'radial' ? 400 : 340
+  // Tailnet device cards are taller (DNS / OS lines), so keep extra room so
+  // the bezier from the hub never grazes a neighbouring card's corner.
+  const points = ringPoints(devices.length, spacing, minRadius, -Math.PI / 2, 205)
   devices.forEach((d, i) => {
     centres[d.id] = points[i] ?? { x: 0, y: 0 }
   })
-  return { ...toResult(centres), hub }
-}
-
-export interface HandlePair {
-  sourceHandle: string
-  targetHandle: string
+  return { ...toResult(centres, undefined, TAILNET_DEVICE_H), hub }
 }
 
 /**
  * Picks the nearest side handle on each node for an edge between two centres.
  * Nodes expose hidden handles with ids "top" | "right" | "bottom" | "left".
+ * Uses the aspect ratio of the card so the edge leaves along the ray direction
+ * (not just the dominant axis), which keeps curves inside the angular sector.
  */
+/** Side of a card (of size w×h) that a ray in direction (dx, dy) exits through. */
+function exitSide(dx: number, dy: number, size: { w: number; h: number }): 'left' | 'right' | 'top' | 'bottom' {
+  if (Math.abs(dx) / size.w >= Math.abs(dy) / size.h) return dx >= 0 ? 'right' : 'left'
+  return dy >= 0 ? 'bottom' : 'top'
+}
+
+/** Handle ids for a given exit side: source id, target id, and React Flow positions. */
+function sideHandles(side: 'left' | 'right' | 'top' | 'bottom'): HandlePair & {
+  sourcePosition: Position
+  targetPosition: Position
+} {
+  switch (side) {
+    case 'right':
+      return { sourceHandle: 'right', targetHandle: 'left-target', sourcePosition: POS_RIGHT, targetPosition: POS_LEFT }
+    case 'left':
+      return { sourceHandle: 'left', targetHandle: 'right-target', sourcePosition: POS_LEFT, targetPosition: POS_RIGHT }
+    case 'bottom':
+      return { sourceHandle: 'bottom', targetHandle: 'top-target', sourcePosition: POS_BOTTOM, targetPosition: POS_TOP }
+    default:
+      return { sourceHandle: 'top', targetHandle: 'bottom-target', sourcePosition: POS_TOP, targetPosition: POS_BOTTOM }
+  }
+}
+
 export function pickHandles(
-  from: { x: number; y: number },
-  to: { x: number; y: number },
+  from: Point,
+  to: Point,
+  fromSize: { w: number; h: number } = { w: NODE_W, h: NODE_H },
+  toSize: { w: number; h: number } = { w: NODE_W, h: NODE_H },
 ): HandlePair & { sourcePosition: Position; targetPosition: Position } {
   const dx = to.x - from.x
   const dy = to.y - from.y
-  if (Math.abs(dx) >= Math.abs(dy)) {
-    return dx >= 0
-      ? {
-          sourceHandle: 'right',
-          targetHandle: 'left-target',
-          sourcePosition: Position.Right,
-          targetPosition: Position.Left,
-        }
-      : {
-          sourceHandle: 'left',
-          targetHandle: 'right-target',
-          sourcePosition: Position.Left,
-          targetPosition: Position.Right,
-        }
+  // For a star edge both ends pick the corresponding side; when the two cards
+  // disagree (e.g. elongated hub) the source side wins so the handles stay paired.
+  void toSize
+  return sideHandles(exitSide(dx, dy, fromSize))
+}
+
+function sideToPosition(side: 'left' | 'right' | 'top' | 'bottom'): Position {
+  switch (side) {
+    case 'left':
+      return POS_LEFT
+    case 'right':
+      return POS_RIGHT
+    case 'bottom':
+      return POS_BOTTOM
+    default:
+      return POS_TOP
   }
-  return dy >= 0
-    ? {
-        sourceHandle: 'bottom',
-        targetHandle: 'top-target',
-        sourcePosition: Position.Bottom,
-        targetPosition: Position.Top,
+}
+
+/** Derives source/target handles from an explicit orthogonal route polyline. */
+export function pickRouteHandles(
+  points: Point[],
+): (HandlePair & { sourcePosition: Position; targetPosition: Position }) | null {
+  const pts = dedupePoints(points)
+  if (pts.length < 2) return null
+  const srcSide = exitSide(pts[1].x - pts[0].x, pts[1].y - pts[0].y, { w: 1, h: 1 })
+  const prev = pts[pts.length - 2]
+  const last = pts[pts.length - 1]
+  // Side of the target card that faces the previous point (where the edge enters).
+  const entryFace = exitSide(prev.x - last.x, prev.y - last.y, { w: 1, h: 1 })
+  return {
+    sourceHandle: srcSide,
+    targetHandle: `${entryFace}-target`,
+    sourcePosition: sideToPosition(srcSide),
+    targetPosition: sideToPosition(entryFace),
+  }
+}
+
+/** Builds an SVG path for a polyline with rounded corners. */
+export function roundedPolylinePath(points: Point[], radius = 16): string {
+  const pts = dedupePoints(points)
+  if (pts.length === 0) return ''
+  if (pts.length === 1) return `M ${pts[0].x},${pts[0].y}`
+  const parts: string[] = [`M ${pts[0].x},${pts[0].y}`]
+  for (let i = 1; i < pts.length - 1; i++) {
+    const prev = pts[i - 1]
+    const cur = pts[i]
+    const next = pts[i + 1]
+    const lenIn = Math.hypot(cur.x - prev.x, cur.y - prev.y)
+    const lenOut = Math.hypot(next.x - cur.x, next.y - cur.y)
+    const r = Math.min(radius, lenIn / 2, lenOut / 2)
+    if (r < 0.5) {
+      parts.push(`L ${cur.x},${cur.y}`)
+      continue
+    }
+    const inPt = {
+      x: cur.x - ((cur.x - prev.x) / lenIn) * r,
+      y: cur.y - ((cur.y - prev.y) / lenIn) * r,
+    }
+    const outPt = {
+      x: cur.x + ((next.x - cur.x) / lenOut) * r,
+      y: cur.y + ((next.y - cur.y) / lenOut) * r,
+    }
+    parts.push(`L ${inPt.x.toFixed(1)},${inPt.y.toFixed(1)}`)
+    parts.push(`Q ${cur.x},${cur.y} ${outPt.x.toFixed(1)},${outPt.y.toFixed(1)}`)
+  }
+  const last = pts[pts.length - 1]
+  parts.push(`L ${last.x},${last.y}`)
+  return parts.join(' ')
+}
+
+// ---------------------------------------------------------------------------
+// Overlap self-check (pure, usable from unit tests / debug scripts)
+// ---------------------------------------------------------------------------
+
+export interface OverlapEdge {
+  source: number | string
+  target: number | string
+}
+export interface OverlapOptions {
+  nodeW?: number
+  nodeH?: number
+  /** extra clearance around each card (px) */
+  padding?: number
+  /** points per curve segment when `paths` is used */
+  samples?: number
+  /** optional explicit edge polylines keyed by `${source}->${target}` (flow coords) */
+  paths?: Record<string, Point[]>
+}
+
+function segmentsIntersectRect(a: Point, b: Point, rect: { x: number; y: number; w: number; h: number }): boolean {
+  // Liang–Barsky clipping.
+  const dx = b.x - a.x
+  const dy = b.y - a.y
+  let t0 = 0
+  let t1 = 1
+  const p = [-dx, dx, -dy, dy]
+  const q = [a.x - rect.x, rect.x + rect.w - a.x, a.y - rect.y, rect.y + rect.h - a.y]
+  for (let i = 0; i < 4; i++) {
+    if (p[i] === 0) {
+      if (q[i] < 0) return false
+    } else {
+      const t = q[i] / p[i]
+      if (p[i] < 0) {
+        if (t > t1) return false
+        if (t > t0) t0 = t
+      } else {
+        if (t < t0) return false
+        if (t < t1) t1 = t
       }
-    : {
-        sourceHandle: 'top',
-        targetHandle: 'bottom-target',
-        sourcePosition: Position.Top,
-        targetPosition: Position.Bottom,
+    }
+  }
+  return t0 <= t1
+}
+
+/**
+ * Counts how many edges' centre lines pass through a non-endpoint node card.
+ * `positions` are node top-left positions (flow coords), `edges` are star edges.
+ * Uses explicit polylines from `opts.paths` when provided, otherwise the
+ * straight centre-to-centre segment. Pure function: no DOM / React dependency.
+ */
+export function countEdgeNodeOverlaps(
+  positions: Record<number, { x: number; y: number }>,
+  edges: OverlapEdge[],
+  opts: OverlapOptions = {},
+): number {
+  const w = opts.nodeW ?? NODE_W
+  const h = opts.nodeH ?? NODE_H
+  const pad = opts.padding ?? 2
+  const samples = opts.samples ?? 32
+  const rects = new Map<string, { x: number; y: number; w: number; h: number }>()
+  for (const key of Object.keys(positions)) {
+    const p = positions[Number(key)]
+    if (!p) continue
+    rects.set(key, { x: p.x - pad, y: p.y - pad, w: w + 2 * pad, h: h + 2 * pad })
+  }
+  let count = 0
+  for (const edge of edges) {
+    const s = positions[Number(edge.source)]
+    const t = positions[Number(edge.target)]
+    if (!s || !t) continue
+    const key = `${edge.source}->${edge.target}`
+    const poly = opts.paths?.[key]
+    let pts: Point[]
+    if (poly && poly.length >= 2) {
+      pts = []
+      for (let i = 0; i < poly.length - 1; i++) {
+        for (let k = 0; k < samples; k++) {
+          const f = k / samples
+          pts.push({ x: poly[i].x + (poly[i + 1].x - poly[i].x) * f, y: poly[i].y + (poly[i + 1].y - poly[i].y) * f })
+        }
       }
+      pts.push(poly[poly.length - 1])
+    } else {
+      pts = [
+        { x: s.x + w / 2, y: s.y + h / 2 },
+        { x: t.x + w / 2, y: t.y + h / 2 },
+      ]
+    }
+    let hit = false
+    for (const [id, rect] of rects) {
+      if (id === String(edge.source) || id === String(edge.target)) continue
+      for (let i = 0; i < pts.length - 1 && !hit; i++) {
+        if (segmentsIntersectRect(pts[i], pts[i + 1], rect)) hit = true
+      }
+      if (hit) break
+    }
+    if (hit) count++
+  }
+  return count
+}
+
+// ---------------------------------------------------------------------------
+// Radial bezier geometry (star edges from the hub to each satellite)
+// ---------------------------------------------------------------------------
+
+export interface RadialCurve {
+  source: Point
+  target: Point
+  c1: Point
+  c2: Point
+  /** perpendicular bow applied to both control points (px) */
+  bow: number
+}
+
+/** Point where the ray from `center` towards `toward` crosses the card edge. */
+export function cardBoundaryPoint(
+  center: Point,
+  toward: Point,
+  size: { w: number; h: number } = { w: NODE_W, h: NODE_H },
+): Point {
+  const dx = toward.x - center.x
+  const dy = toward.y - center.y
+  if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6) return { ...center }
+  const tx = Math.abs(dx) < 1e-6 ? Infinity : size.w / 2 / Math.abs(dx)
+  const ty = Math.abs(dy) < 1e-6 ? Infinity : size.h / 2 / Math.abs(dy)
+  const t = Math.min(tx, ty)
+  return { x: center.x + dx * t, y: center.y + dy * t }
+}
+
+/**
+ * Geometry for a hub→device star edge: a cubic bezier that leaves each card
+ * along the ray between their centres (so it stays inside the angular sector
+ * and passes through the ring gap) with a gentle perpendicular bow capped by
+ * the clearance to the nearest other card. `others` are centres of the
+ * non-endpoint nodes (defaults to none → max bow).
+ */
+export function radialCurve(
+  from: Point,
+  to: Point,
+  opts: {
+    fromSize?: { w: number; h: number }
+    toSize?: { w: number; h: number }
+    others?: Point[]
+    otherSize?: { w: number; h: number }
+  } = {},
+): RadialCurve {
+  const fromSize = opts.fromSize ?? { w: NODE_W, h: NODE_H }
+  const toSize = opts.toSize ?? { w: NODE_W, h: NODE_H }
+  const otherSize = opts.otherSize ?? { w: NODE_W, h: NODE_H }
+  const dx = to.x - from.x
+  const dy = to.y - from.y
+  const dist = Math.hypot(dx, dy)
+  if (dist < 1e-6) return { source: from, target: to, c1: from, c2: to, bow: 0 }
+  const ux = dx / dist
+  const uy = dy / dist
+  // Unit normal to the ray.
+  const nx = -uy
+  const ny = ux
+  let clearance = Infinity
+  for (const o of opts.others ?? []) {
+    const ox = o.x - from.x
+    const oy = o.y - from.y
+    // Only nodes beside the segment matter (between hub and target, roughly).
+    const along = ox * ux + oy * uy
+    if (along < 0 || along > dist) continue
+    const perp = Math.abs(ox * nx + oy * ny)
+    const extent = (otherSize.w / 2) * Math.abs(nx) + (otherSize.h / 2) * Math.abs(ny)
+    clearance = Math.min(clearance, perp - extent)
+  }
+  const pad = 8
+  const bow = Number.isFinite(clearance) ? Math.max(0, Math.min(18, (clearance - pad) * 0.45)) : 18
+  const source = cardBoundaryPoint(from, to, fromSize)
+  const target = cardBoundaryPoint(to, from, toSize)
+  const pull = Math.min(dist * 0.4, 220)
+  const c1 = { x: source.x + ux * pull + nx * bow, y: source.y + uy * pull + ny * bow }
+  const c2 = { x: target.x - ux * pull + nx * bow, y: target.y - uy * pull + ny * bow }
+  return { source, target, c1, c2, bow }
+}
+
+/** SVG cubic path for a RadialCurve. */
+export function radialCurvePath(curve: RadialCurve): string {
+  const f = (n: number) => n.toFixed(1)
+  return `M ${f(curve.source.x)},${f(curve.source.y)} C ${f(curve.c1.x)},${f(curve.c1.y)} ${f(curve.c2.x)},${f(curve.c2.y)} ${f(curve.target.x)},${f(curve.target.y)}`
+}
+
+/** Samples a RadialCurve as a polyline (used by overlap self-checks). */
+export function sampleRadialCurve(curve: RadialCurve, samples = 32): Point[] {
+  const out: Point[] = []
+  const { source: p0, c1, c2, target: p3 } = curve
+  for (let i = 0; i <= samples; i++) {
+    const t = i / samples
+    const u = 1 - t
+    out.push({
+      x: u * u * u * p0.x + 3 * u * u * t * c1.x + 3 * u * t * t * c2.x + t * t * t * p3.x,
+      y: u * u * u * p0.y + 3 * u * u * t * c1.y + 3 * u * t * t * c2.y + t * t * t * p3.y,
+    })
+  }
+  return out
 }
