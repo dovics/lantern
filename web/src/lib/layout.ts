@@ -637,3 +637,112 @@ export function sampleRadialCurve(curve: RadialCurve, samples = 32): Point[] {
   }
   return out
 }
+
+// ---------------------------------------------------------------------------
+// Custom board placement
+// ---------------------------------------------------------------------------
+
+export interface BoardFillResult {
+  /** top-left positions for every device (saved + auto-placed) */
+  positions: Record<number, { x: number; y: number }>
+  /** centre points for every device (edge handle picking / curves) */
+  centres: Record<number, { x: number; y: number }>
+}
+
+export function rectsOverlap(
+  a: { x: number; y: number; w: number; h: number },
+  b: { x: number; y: number; w: number; h: number },
+  gap = 0,
+): boolean {
+  return (
+    a.x < b.x + b.w + gap &&
+    a.x + a.w + gap > b.x &&
+    a.y < b.y + b.h + gap &&
+    a.y + a.h + gap > b.y
+  )
+}
+
+/**
+ * Resolves positions for a custom board:
+ * - devices with a saved top-left coordinate use it verbatim;
+ * - the rest are auto-placed: evenly on a ring around the origin when the
+ *   board is empty, or on the first free slot of expanding rings around the
+ *   saved nodes' centroid so they never overlap saved cards.
+ */
+export function fillBoardPositions(
+  devices: Device[],
+  saved: Record<string, { x: number; y: number }>,
+  opts: { nodeW?: number; nodeH?: number; gap?: number } = {},
+): BoardFillResult {
+  const w = opts.nodeW ?? NODE_W
+  const h = opts.nodeH ?? NODE_H
+  const gap = opts.gap ?? 36
+  const positions: Record<number, { x: number; y: number }> = {}
+  const centres: Record<number, { x: number; y: number }> = {}
+  const occupied: { x: number; y: number; w: number; h: number }[] = []
+  const unsaved: Device[] = []
+  const savedCentres: Point[] = []
+
+  for (const d of devices) {
+    const s = saved[String(d.id)]
+    if (s && Number.isFinite(s.x) && Number.isFinite(s.y)) {
+      const pos = { x: Math.round(s.x), y: Math.round(s.y) }
+      positions[d.id] = pos
+      const c = { x: pos.x + w / 2, y: pos.y + h / 2 }
+      centres[d.id] = c
+      savedCentres.push(c)
+      occupied.push({ x: pos.x, y: pos.y, w, h })
+    } else {
+      unsaved.push(d)
+    }
+  }
+
+  if (unsaved.length === 0) return { positions, centres }
+
+  const origin: Point =
+    savedCentres.length > 0
+      ? {
+          x: savedCentres.reduce((s, c) => s + c.x, 0) / savedCentres.length,
+          y: savedCentres.reduce((s, c) => s + c.y, 0) / savedCentres.length,
+        }
+      : { x: 0, y: 0 }
+
+  const place = (id: number, c: Point) => {
+    const pos = { x: Math.round(c.x - w / 2), y: Math.round(c.y - h / 2) }
+    positions[id] = pos
+    centres[id] = { x: pos.x + w / 2, y: pos.y + h / 2 }
+    occupied.push({ x: pos.x, y: pos.y, w, h })
+  }
+
+  if (savedCentres.length === 0) {
+    // Empty board: radial ring (single node sits at the origin).
+    const pts = unsaved.length === 1 ? [{ x: 0, y: 0 }] : ringPoints(unsaved.length, 300, 340)
+    unsaved.forEach((d, i) => place(d.id, pts[i] ?? { x: 0, y: 0 }))
+    return { positions, centres }
+  }
+
+  // Free-slot search on expanding rings around the saved centroid.
+  const fits = (c: Point): boolean => {
+    const rect = { x: c.x - w / 2, y: c.y - h / 2, w, h }
+    if (Math.abs(rect.x) > 20000 || Math.abs(rect.y) > 20000) return false
+    for (const o of occupied) if (rectsOverlap(rect, o, gap)) return false
+    return true
+  }
+  for (const d of unsaved) {
+    let found: Point | null = null
+    for (let ring = 0; ring < 24 && !found; ring++) {
+      const r = ring === 0 ? 0 : 340 + (ring - 1) * 250
+      const steps = ring === 0 ? 1 : 18
+      for (let k = 0; k < steps; k++) {
+        const ang = -Math.PI / 2 + (2 * Math.PI * k) / steps + (ring % 2 ? Math.PI / steps : 0)
+        const cand = { x: origin.x + Math.cos(ang) * r, y: origin.y + Math.sin(ang) * r }
+        if (fits(cand)) {
+          found = cand
+          break
+        }
+      }
+    }
+    place(d.id, found ?? { x: origin.x, y: origin.y })
+  }
+  return { positions, centres }
+}

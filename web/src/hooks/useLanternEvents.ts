@@ -106,6 +106,10 @@ export function useLanternEvents({ onEvent, onStatus }: UseLanternEventsOptions 
           void queryClient.invalidateQueries({ queryKey: queryKeys.webhooks })
           break
         }
+        case 'layout': {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.boards })
+          break
+        }
         default:
           break
       }
@@ -117,7 +121,7 @@ export function useLanternEvents({ onEvent, onStatus }: UseLanternEventsOptions 
       onStatusRef.current?.(everOpened ? 'connecting' : 'connecting')
       source = new EventSource('/api/events')
 
-      const named = ['notification', 'device', 'scan', 'public_ip', 'upnp', 'metrics', 'security', 'webhook', 'heartbeat', 'hello'] as const
+      const named = ['notification', 'device', 'scan', 'public_ip', 'upnp', 'metrics', 'security', 'webhook', 'layout', 'heartbeat', 'hello'] as const
       for (const name of named) {
         source.addEventListener(name, handle as EventListener)
       }

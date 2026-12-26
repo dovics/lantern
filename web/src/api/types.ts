@@ -912,3 +912,31 @@ export interface WebhookEventPayload {
   status?: number
   at?: number
 }
+
+// --- Phase 4: custom topology boards ---
+
+export interface TopologyBoard {
+  id: number
+  name: string
+  /** device id (string) -> node top-left position (flow coords) */
+  positions: Record<string, { x: number; y: number }>
+  device_count?: number
+  created_at?: number
+  updated_at?: number
+}
+
+export interface TopologyBoardsResponse {
+  boards: TopologyBoard[]
+  count: number
+}
+
+export interface BoardInput {
+  name?: string
+  positions?: Record<string, { x: number; y: number }>
+}
+
+/** SSE `layout` event payload (board created/updated/deleted). */
+export interface BoardEventPayload {
+  board_id?: number
+  action?: 'created' | 'updated' | 'deleted' | string
+}

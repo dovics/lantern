@@ -19,7 +19,9 @@ import {
   FileJson,
   FileSpreadsheet,
   History,
+  LayoutDashboard,
   LayoutGrid,
+  LoaderCircle,
   Network,
   Pencil,
   Plus,
@@ -28,9 +30,16 @@ import {
   RefreshCw,
   ScanLine,
   Tag,
+  Trash2,
   Waypoints,
 } from 'lucide-react'
-import type { Device, DeviceType, TailscaleSystemStatus } from '../api/types'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
+import type { Device, DeviceType, TailscaleSystemStatus, TopologyBoard } from '../api/types'
+import { createBoard, deleteBoard, updateBoard, ApiError, errorMessage } from '../api/client'
+import { queryKeys, useBoardsQuery } from '../hooks/queries'
+import { useToast } from './Toast'
+import { BoardDialog } from './BoardDialog'
+import { isP3NotReady } from '../lib/p3Error'
 import {
   DEVICE_TYPE_OPTIONS,
   deviceMeta,
@@ -57,21 +66,35 @@ import { ContextMenu, type MenuItem } from './ContextMenu'
 import { DeviceNode, type DeviceNodeData } from './DeviceNode'
 import { LanternEdge, type LanternEdgeData } from './LanternEdge'
 import { TailnetHubNode, type TailnetHubData } from './TailnetHubNode'
+import { BoardCanvas } from './TopologyBoardView'
 
 const nodeTypes: NodeTypes = { device: DeviceNode, tailnetHub: TailnetHubNode }
 const edgeTypes: EdgeTypes = { lantern: LanternEdge }
 
 export type TopologyTab = 'lan' | 'tailnet'
+/** Active topology view: a built-in network tab or a custom board (`board:<id>`). */
+export type TopologySelection = TopologyTab | `board:${number}`
 
 const TAB_STORAGE_KEY = 'lantern:topology-tab'
 
-function readStoredTab(): TopologyTab {
+function readStoredTab(): TopologySelection {
   try {
     const v = window.localStorage.getItem(TAB_STORAGE_KEY)
-    return v === 'tailnet' ? 'tailnet' : 'lan'
+    if (v === 'tailnet' || v === 'lan') return v
+    const m = /^board:(\d+)$/.exec(v ?? '')
+    if (m) return `board:${Number(m[1])}` as TopologySelection
+    return 'lan'
   } catch {
     return 'lan'
   }
+}
+
+function isBoardSelection(v: TopologySelection): v is `board:${number}` {
+  return v.startsWith('board:')
+}
+
+function boardIdOf(v: TopologySelection): number | null {
+  return isBoardSelection(v) ? Number(v.slice('board:'.length)) : null
 }
 
 export interface TopologyActions {
@@ -283,6 +306,18 @@ function buildGraph(
   return { nodes, edges }
 }
 
+function boardErrorText(err: unknown, fallback: string): string {
+  const body = (err as { body?: unknown })?.body
+  const msg = errorMessage(body, '')
+  if (msg) return msg
+  if (err instanceof ApiError) {
+    if (err.status === 404 || err.status === 501) return '自定义面板接口尚未提供（Phase 4 后端未就绪）'
+    if (err.status === 503) return '自定义面板服务未启用'
+    if (err.status === 0) return '无法连接后端服务'
+  }
+  return err instanceof Error && err.message ? err.message : fallback
+}
+
 function TopologyInner({
   devices,
   demo,
@@ -307,7 +342,18 @@ function TopologyInner({
   tailscale,
 }: TopologyViewProps) {
   const { fitView } = useReactFlow()
-  const [network, setNetwork] = useState<TopologyTab>(readStoredTab)
+  const toast = useToast()
+  const queryClient = useQueryClient()
+  const boardsQuery = useBoardsQuery()
+  const boards = useMemo(() => boardsQuery.data?.boards ?? [], [boardsQuery.data])
+  const [selection, setSelection] = useState<TopologySelection>(readStoredTab)
+  const boardId = boardIdOf(selection)
+  const activeBoard = useMemo(() => (boardId != null ? boards.find((b) => b.id === boardId) ?? null : null), [boards, boardId])
+  const [boardDialog, setBoardDialog] = useState<
+    { mode: 'create' } | { mode: 'rename'; board: TopologyBoard } | { mode: 'delete'; board: TopologyBoard } | null
+  >(null)
+  const [boardTabMenu, setBoardTabMenu] = useState<{ point: { x: number; y: number }; board: TopologyBoard } | null>(null)
+  const [boardDialogError, setBoardDialogError] = useState<string | null>(null)
   const [hoveredId, setHoveredId] = useState<number | null>(null)
   const [focusedId, setFocusedId] = useState<number | null>(null)
   const [ctx, setCtx] = useState<ContextState | null>(null)
@@ -317,23 +363,103 @@ function TopologyInner({
 
   const lanDevices = useMemo(() => devices.filter((d) => !isTailnet(d)), [devices])
   const tailnetDevices = useMemo(() => devices.filter((d) => isTailnet(d)), [devices])
-  const tabDevices = network === 'tailnet' ? tailnetDevices : lanDevices
+  const isBoardTab = boardId != null
+  const network: TopologyTab = selection === 'tailnet' ? 'tailnet' : 'lan'
+  const tabDevices = isBoardTab ? lanDevices : network === 'tailnet' ? tailnetDevices : lanDevices
   const lanOnline = useMemo(() => lanDevices.filter((d) => d.online).length, [lanDevices])
   const tailnetOnline = useMemo(() => tailnetDevices.filter((d) => d.online).length, [tailnetDevices])
   const tailnetAvailable = tailscale ? tailscale.available !== false : undefined
   const tailnetReason = tailscale?.reason || tailscale?.error
 
-  const switchTab = useCallback((next: TopologyTab) => {
-    setNetwork((prev) => {
-      if (prev === next) return prev
-      return next
-    })
+  const switchTab = useCallback((next: TopologySelection) => {
+    setSelection((prev) => (prev === next ? prev : next))
   }, [])
 
   const { nodes, edges } = useMemo(
-    () => buildGraph(network, tabDevices, layoutMode, hoveredId, focusedId, pulseKeys, tailscale),
-    [network, tabDevices, layoutMode, hoveredId, focusedId, pulseKeys, tailscale],
+    () => (isBoardTab ? { nodes: [], edges: [] } : buildGraph(network, tabDevices, layoutMode, hoveredId, focusedId, pulseKeys, tailscale)),
+    [isBoardTab, network, tabDevices, layoutMode, hoveredId, focusedId, pulseKeys, tailscale],
   )
+
+  // Fall back to the LAN tab if the stored board no longer exists (deleted) or
+  // the backend does not provide the boards API (404/501/503).
+  useEffect(() => {
+    if (boardId == null || boardsQuery.isLoading) return
+    if (boardsQuery.isError) {
+      if (isP3NotReady(boardsQuery.error) || (boardsQuery.error as { status?: number })?.status === 503) {
+        setSelection('lan')
+        toast.push('自定义面板接口不可用，已切回局域网拓扑', 'info')
+      }
+      return
+    }
+    if (!boards.some((b) => b.id === boardId)) {
+      setSelection('lan')
+      toast.push('上次打开的自定义面板已不存在，已切回局域网拓扑', 'info')
+    }
+  }, [boardId, boards, boardsQuery.isLoading, boardsQuery.isError, boardsQuery.error, toast])
+
+  // Board dialog mutations.
+  const createBoardMutation = useMutation({
+    mutationFn: (name: string) => createBoard({ name }),
+    onSuccess: (board) => {
+      queryClient.setQueryData(queryKeys.boards, (old: { boards: TopologyBoard[]; count: number } | undefined) => {
+        if (!old) return { boards: [board], count: 1 }
+        return { ...old, boards: [...old.boards.filter((b) => b.id !== board.id), board], count: old.boards.filter((b) => b.id !== board.id).length + 1 }
+      })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.boards })
+      setBoardDialog(null)
+      setBoardDialogError(null)
+      switchTab(`board:${board.id}` as TopologySelection)
+      toast.push(`面板「${board.name}」已创建`, 'success')
+    },
+    onError: (err) => setBoardDialogError(boardErrorText(err, '创建面板失败')),
+  })
+  const renameBoardMutation = useMutation({
+    mutationFn: ({ id, name }: { id: number; name: string }) => updateBoard(id, { name }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(queryKeys.boards, (old: { boards: TopologyBoard[]; count: number } | undefined) => {
+        if (!old) return old
+        return { ...old, boards: old.boards.map((b) => (b.id === updated.id ? { ...b, ...updated } : b)) }
+      })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.boards })
+      setBoardDialog(null)
+      setBoardDialogError(null)
+      toast.push(`面板已重命名为「${updated.name}」`, 'success')
+    },
+    onError: (err) => setBoardDialogError(boardErrorText(err, '重命名失败')),
+  })
+  const deleteBoardMutation = useMutation({
+    mutationFn: (id: number) => deleteBoard(id),
+    onSuccess: (_d, id) => {
+      queryClient.setQueryData(queryKeys.boards, (old: { boards: TopologyBoard[]; count: number } | undefined) => {
+        if (!old) return old
+        const list = old.boards.filter((b) => b.id !== id)
+        return { boards: list, count: list.length }
+      })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.boards })
+      if (boardId === id) switchTab('lan')
+      setBoardDialog(null)
+      toast.push('面板已删除', 'success')
+    },
+    onError: (err) => {
+      setBoardDialog(null)
+      toast.push(boardErrorText(err, '删除面板失败'), 'warn')
+    },
+  })
+
+  const openCreateBoard = () => {
+    setBoardDialogError(null)
+    setBoardDialog({ mode: 'create' })
+  }
+  const openRenameBoard = (board: TopologyBoard) => {
+    setBoardDialogError(null)
+    setBoardTabMenu(null)
+    setBoardDialog({ mode: 'rename', board })
+  }
+  const openDeleteBoard = (board: TopologyBoard) => {
+    setBoardDialogError(null)
+    setBoardTabMenu(null)
+    setBoardDialog({ mode: 'delete', board })
+  }
 
   // Drop stale focus/hover if a device disappears or the tab changes.
   useEffect(() => {
@@ -341,17 +467,17 @@ function TopologyInner({
     if (hoveredId != null && !tabDevices.some((d) => d.id === hoveredId)) setHoveredId(null)
   }, [tabDevices, focusedId, hoveredId])
 
-  // Reset transient state and persist the selected tab.
+  // Reset transient state and persist the selected tab (incl. custom board).
   useEffect(() => {
     setHoveredId(null)
     setFocusedId(null)
     setCtx(null)
     try {
-      window.localStorage.setItem(TAB_STORAGE_KEY, network)
+      window.localStorage.setItem(TAB_STORAGE_KEY, selection)
     } catch {
       /* storage unavailable */
     }
-  }, [network])
+  }, [selection])
 
   // Refit whenever the tab, layout mode or active device count changes.
   const deviceCount = tabDevices.length
@@ -364,8 +490,8 @@ function TopologyInner({
 
   useEffect(() => {
     draggedIds.current.clear()
-    refit()
-  }, [network, layoutMode, deviceCount, refit])
+    if (!isBoardTab) refit()
+  }, [selection, isBoardTab, layoutMode, deviceCount, refit])
 
   // Focus a device when requested (notification click / device list jump);
   // jump to the tab that owns it if needed. A request is one-shot: when the
@@ -375,6 +501,21 @@ function TopologyInner({
     if (!focusRequest || handledFocusKey.current === focusRequest.key) return
     const target = devices.find((d) => d.id === focusRequest.deviceId)
     if (!target) return
+    // On a custom board: LAN devices are all shown, so stay on the board;
+    // tailnet nodes are not part of boards, jump to the Tailscale tab.
+    if (isBoardTab) {
+      if (!isTailnet(target)) {
+        handledFocusKey.current = focusRequest.key
+        setFocusedId(target.id)
+        onFocusHandled?.(focusRequest.key)
+        window.setTimeout(() => {
+          void fitView({ nodes: [{ id: String(target.id) }], padding: 0.6, duration: 500, maxZoom: 1.3 })
+        }, 60)
+        return
+      }
+      switchTab('tailnet')
+      return
+    }
     const want: TopologyTab = isTailnet(target) ? 'tailnet' : 'lan'
     if (want !== network) {
       // Wait for the tab to render before measuring/fitting nodes.
@@ -392,7 +533,7 @@ function TopologyInner({
         maxZoom: 1.3,
       })
     }, 60)
-  }, [focusRequest, devices, network, switchTab, fitView, onFocusHandled])
+  }, [focusRequest, devices, network, isBoardTab, switchTab, fitView, onFocusHandled])
 
   const closeCtx = useCallback(() => setCtx(null), [])
 
@@ -509,14 +650,19 @@ function TopologyInner({
   const ctxTitle = ctxDevice ? deviceTitle(ctxDevice) : network === 'tailnet' ? 'Tailscale 画布' : '局域网画布'
 
   const isTailnetTab = network === 'tailnet'
+  const boardsUnsupported = boardsQuery.isError && isP3NotReady(boardsQuery.error)
+  const boardsError = boardsQuery.isError ? boardErrorText(boardsQuery.error, '无法读取自定义面板') : null
+  const boardsAvailable = !boardsQuery.isLoading && !boardsQuery.isError
   const showGraph = tabDevices.length > 0
   const showLoadError = !loading && !demo && Boolean(loadError)
-  const showLanEmpty = !loading && !demo && !loadError && !isTailnetTab && lanDevices.length === 0
+  const showLanEmpty = !loading && !demo && !loadError && !isTailnetTab && !isBoardTab && lanDevices.length === 0
   const showTailnetEmpty = !loading && !demo && !loadError && isTailnetTab && tailnetDevices.length === 0
-  const showInitialEmpty = !loading && !demo && !loadError && empty && !isTailnetTab
+  const showInitialEmpty = !loading && !demo && !loadError && empty && !isTailnetTab && !isBoardTab
+  const showBoardMissing =
+    isBoardTab && !boardsQuery.isLoading && !boardsQuery.isError && !activeBoard 
 
   return (
-    <div className="relative h-full w-full" data-topology-tab={network}>
+    <div className="relative h-full w-full" data-topology-tab={isBoardTab ? 'board' : network} data-topology-selection={selection}>
       {/* Ambient background glows */}
       <div className="pointer-events-none absolute inset-0 overflow-hidden">
         <div className="animate-float-slow absolute -top-32 left-1/4 h-[420px] w-[420px] rounded-full bg-cyan-500/10 blur-[110px]" />
@@ -529,11 +675,11 @@ function TopologyInner({
         <div
           role="tablist"
           aria-label="拓扑网络切换"
-          className="glass-strong flex items-center gap-1 rounded-full p-1 shadow-[0_12px_40px_-16px_rgba(0,0,0,0.9)]"
+          className="glass-strong flex max-w-[min(92vw,1100px)] items-center gap-1 overflow-x-auto rounded-full p-1 shadow-[0_12px_40px_-16px_rgba(0,0,0,0.9)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           data-testid="topology-tabs"
         >
           <TabButton
-            active={!isTailnetTab}
+            active={!isTailnetTab && !isBoardTab}
             onClick={() => switchTab('lan')}
             icon={<Network size={13} />}
             label="局域网拓扑"
@@ -552,12 +698,65 @@ function TopologyInner({
             tone="tailnet"
             testId="topology-tab-tailnet"
           />
+          {/* Custom board tabs (hidden when the boards API is not available) */}
+          {boardsAvailable &&
+            boards.map((b) => {
+              const active = selection === `board:${b.id}`
+              return (
+                <button
+                  key={b.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => switchTab(`board:${b.id}` as TopologySelection)}
+                  onContextMenu={(e) => {
+                    e.preventDefault()
+                    setBoardTabMenu({ point: { x: e.clientX, y: e.clientY }, board: b })
+                  }}
+                  title={`${b.name} · 右键重命名 / 删除`}
+                  data-testid={`topology-tab-board-${b.id}`}
+                  data-board-id={b.id}
+                  className={[
+                    'flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] transition-all',
+                    active
+                      ? 'bg-gradient-to-r from-violet-400/25 to-fuchsia-500/10 text-violet-50 ring-1 ring-violet-300/45'
+                      : 'text-slate-400 hover:bg-white/[0.06] hover:text-slate-200',
+                  ].join(' ')}
+                >
+                  <span className={active ? 'text-violet-200' : 'text-slate-500'}>
+                    <LayoutDashboard size={13} />
+                  </span>
+                  <span className="max-w-[120px] truncate font-medium">{b.name}</span>
+                </button>
+              )
+            })}
+          {boardsAvailable && (
+            <button
+              type="button"
+              onClick={openCreateBoard}
+              data-testid="topology-tab-board-new"
+              title="新建自定义面板"
+              className="flex items-center gap-1 rounded-full border border-dashed border-white/15 px-2.5 py-1.5 text-[11.5px] text-slate-400 transition-colors hover:border-violet-300/45 hover:bg-violet-400/10 hover:text-violet-100"
+            >
+              <Plus size={12} />
+              <span className="whitespace-nowrap">新建面板</span>
+            </button>
+          )}
         </div>
+        {boardsQuery.isLoading === false && boardsError && (
+          <span
+            data-testid="topology-boards-unavailable"
+            className="glass ml-2 hidden items-center gap-1 rounded-full px-2.5 py-1 text-[10.5px] text-slate-500 md:inline-flex"
+            title={boardsError}
+          >
+            自定义面板不可用
+          </span>
+        )}
       </div>
 
-      {showGraph && (
+      {showGraph && !isBoardTab && (
         <ReactFlow
-          key={network}
+          key={selection}
           nodes={nodes}
           edges={edges}
           nodeTypes={nodeTypes}
@@ -636,6 +835,74 @@ function TopologyInner({
           />
         </ReactFlow>
       )}
+
+      {/* Custom board canvas (free placement, saved positions) */}
+      {isBoardTab && activeBoard && (
+        <BoardCanvas
+          key={activeBoard.id}
+          board={activeBoard}
+          devices={lanDevices}
+          layoutMode={layoutMode}
+          hoveredId={hoveredId}
+          focusedId={focusedId}
+          pulseKeys={pulseKeys}
+          onHover={setHoveredId}
+          onFocus={(id) => setFocusedId((prev) => (prev === id ? null : id))}
+          onDoubleClickDevice={(d) => onRename(d)}
+          onDeviceContextMenu={(e, d) => setCtx({ point: { x: e.clientX, y: e.clientY }, device: d })}
+          onPaneContextMenu={(point) => setCtx({ point, device: null })}
+          onPaneClick={() => {
+            setFocusedId(null)
+            closeCtx()
+          }}
+          onEdgeHover={(src) => setHoveredId(src)}
+        />
+      )}
+
+      {/* Empty device list on a custom board */}
+      {isBoardTab && activeBoard && !loading && lanDevices.length === 0 && (
+        <div className="absolute inset-0 z-[2] flex items-center justify-center p-6">
+          <div className="glass flex max-w-[400px] flex-col items-center gap-2 rounded-2xl px-7 py-7 text-center" data-testid="board-empty-devices">
+            <div className="text-[14px] font-semibold text-slate-100">尚未发现局域网设备</div>
+            <div className="text-[12px] leading-relaxed text-slate-400">
+              面板会展示全部局域网设备；扫描到设备后会自动出现在画布中（已保存的坐标保持不变）。
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Board loading / missing / unavailable states */}
+      {isBoardTab && boardsQuery.isLoading && (
+        <div className="absolute inset-0 z-[2] flex items-center justify-center p-6">
+          <div className="glass flex items-center gap-2 rounded-2xl px-5 py-4 text-[12.5px] text-slate-300" data-testid="boards-loading">
+            <LoaderCircle size={15} className="animate-spin text-cyan-300" /> 正在读取自定义面板…
+          </div>
+        </div>
+      )}
+      {(isBoardTab && boardsUnsupported) || showBoardMissing ? (
+        <div className="absolute inset-0 z-[2] flex items-center justify-center p-6">
+          <div className="glass flex max-w-[420px] flex-col items-center gap-3 rounded-2xl px-7 py-8 text-center" data-testid="boards-unavailable">
+            <div className="flex h-14 w-14 items-center justify-center rounded-full border border-amber-300/30 bg-amber-400/10 text-amber-200">
+              <LayoutDashboard size={24} />
+            </div>
+            <div className="text-[15px] font-semibold text-slate-100">
+              {boardsUnsupported ? '自定义面板暂不可用' : '面板不存在'}
+            </div>
+            <div className="text-[12px] leading-relaxed text-slate-400">
+              {boardsUnsupported
+                ? '当前后端尚未提供自定义面板接口（或服务未启用），内置「局域网」「Tailscale」拓扑仍可正常使用。'
+                : '该面板可能已被删除，已切回局域网拓扑。'}
+            </div>
+            <button
+              type="button"
+              onClick={() => switchTab('lan')}
+              className="mt-1 flex items-center gap-1.5 rounded-xl border border-white/12 bg-white/[0.04] px-4 py-2 text-[12.5px] text-slate-200 hover:border-cyan-300/35 hover:text-cyan-100"
+            >
+              <Network size={14} /> 返回局域网拓扑
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {/* Load error state */}
       {showLoadError && (
@@ -746,11 +1013,99 @@ function TopologyInner({
       )}
 
       {/* Hint */}
-      <div className="pointer-events-none absolute right-4 bottom-4 z-10 hidden text-[11px] text-slate-500 md:block">
-        右键画布 / 节点打开操作菜单 · 双击节点重命名 · 滚轮缩放
-      </div>
+      {!isBoardTab && (
+        <div className="pointer-events-none absolute right-4 bottom-4 z-10 hidden text-[11px] text-slate-500 md:block">
+          右键画布 / 节点打开操作菜单 · 双击节点重命名 · 滚轮缩放
+        </div>
+      )}
 
       <ContextMenu point={ctx?.point ?? null} items={ctxItems} title={ctxTitle} onClose={closeCtx} />
+
+      {/* Board tab context menu (rename / delete) */}
+      <ContextMenu
+        point={boardTabMenu?.point ?? null}
+        title={boardTabMenu ? `面板：${boardTabMenu.board.name}` : undefined}
+        items={
+          boardTabMenu
+            ? [
+                {
+                  id: 'board-rename',
+                  label: '重命名面板',
+                  icon: Pencil,
+                  onSelect: () => openRenameBoard(boardTabMenu.board),
+                },
+                {
+                  id: 'board-delete',
+                  label: '删除面板',
+                  icon: Trash2,
+                  danger: true,
+                  separatorBefore: true,
+                  onSelect: () => openDeleteBoard(boardTabMenu.board),
+                },
+              ]
+            : []
+        }
+        onClose={() => setBoardTabMenu(null)}
+      />
+
+      {/* Board create / rename dialog */}
+      {boardDialog && boardDialog.mode !== 'delete' && (
+        <BoardDialog
+          mode={boardDialog.mode}
+          initialName={boardDialog.mode === 'rename' ? boardDialog.board.name : '我的面板'}
+          saving={createBoardMutation.isPending || renameBoardMutation.isPending}
+          error={boardDialogError}
+          onCancel={() => {
+            if (createBoardMutation.isPending || renameBoardMutation.isPending) return
+            setBoardDialog(null)
+            setBoardDialogError(null)
+          }}
+          onSubmit={(name) => {
+            setBoardDialogError(null)
+            if (boardDialog.mode === 'create') createBoardMutation.mutate(name)
+            else renameBoardMutation.mutate({ id: boardDialog.board.id, name })
+          }}
+        />
+      )}
+
+      {/* Board delete confirmation */}
+      {boardDialog && boardDialog.mode === 'delete' && (
+        <div
+          className="fixed inset-0 z-[900] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setBoardDialog(null)
+          }}
+          role="dialog"
+          aria-modal="true"
+          data-testid="board-delete-dialog"
+        >
+          <div className="glass-strong w-full max-w-[400px] rounded-2xl p-5">
+            <div className="text-[14px] font-semibold text-slate-100">删除面板「{boardDialog.board.name}」？</div>
+            <div className="mt-1.5 text-[12px] leading-relaxed text-slate-400">
+              删除后，该面板中保存的节点位置将被清除；设备本身与内置拓扑不受影响。
+            </div>
+            <div className="mt-4 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setBoardDialog(null)}
+                data-testid="board-delete-cancel"
+                className="rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-1.5 text-[12px] text-slate-300 hover:border-white/25 hover:text-slate-100"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={deleteBoardMutation.isPending}
+                onClick={() => deleteBoardMutation.mutate(boardDialog.board.id)}
+                data-testid="board-delete-confirm"
+                className="rounded-xl bg-gradient-to-r from-rose-400 to-rose-500 px-4 py-1.5 text-[12px] font-semibold text-slate-950 hover:opacity-90 disabled:opacity-50"
+              >
+                {deleteBoardMutation.isPending ? '删除中…' : '确认删除'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

@@ -15,6 +15,7 @@ import {
   fetchWebhookDeliveries,
   fetchWebhookEvents,
   fetchWebhooks,
+  fetchBoards,
   fetchDeviceIPs,
   fetchDevices,
   fetchHealth,
@@ -52,6 +53,8 @@ export const queryKeys = {
   webhooks: ['webhooks'] as const,
   webhookEvents: ['webhook-events'] as const,
   webhookDeliveries: (id: number) => ['webhook-deliveries', id] as const,
+  // Phase 4
+  boards: ['topology-boards'] as const,
 }
 
 /** True when a query failed because the backend could not be reached at all. */
@@ -286,6 +289,16 @@ export function useWebhookDeliveriesQuery(id: number | null) {
     queryFn: () => fetchWebhookDeliveries(id as number, 10),
     enabled: id != null,
     staleTime: 5_000,
+    retry: 0,
+  })
+}
+
+export function useBoardsQuery() {
+  return useQuery({
+    queryKey: queryKeys.boards,
+    queryFn: fetchBoards,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
     retry: 0,
   })
 }

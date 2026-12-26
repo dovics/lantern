@@ -14,6 +14,9 @@ import type {
   ScanStatus,
   ScanTriggerResponse,
   SystemResponse,
+  TopologyBoard,
+  TopologyBoardsResponse,
+  BoardInput,
   WolResult,
 } from './types'
 
@@ -492,4 +495,47 @@ export async function fetchWebhookDeliveries(id: number, limit = 10): Promise<We
     `/api/webhooks/${encodeURIComponent(String(id))}/deliveries?limit=${limit}`,
   )
   return { deliveries: Array.isArray(data?.deliveries) ? data.deliveries : [], count: data?.count ?? 0 }
+}
+
+// --- Phase 4: custom topology boards ---
+
+function normalizeBoard(raw: TopologyBoard): TopologyBoard {
+  const positions: Record<string, { x: number; y: number }> = {}
+  const src = raw?.positions
+  if (src && typeof src === 'object') {
+    for (const [k, p] of Object.entries(src)) {
+      if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) positions[k] = { x: p.x, y: p.y }
+    }
+  }
+  return { ...raw, positions: positions, device_count: raw?.device_count ?? Object.keys(positions).length }
+}
+
+export async function fetchBoards(): Promise<TopologyBoardsResponse> {
+  const data = await p2Request<TopologyBoardsResponse>('/api/topology/boards')
+  return {
+    boards: Array.isArray(data?.boards) ? data.boards.map(normalizeBoard) : [],
+    count: data?.count ?? (Array.isArray(data?.boards) ? data.boards.length : 0),
+  }
+}
+
+export async function createBoard(input: BoardInput): Promise<TopologyBoard> {
+  const body: BoardInput = { name: input.name ?? '' }
+  if (input.positions) body.positions = input.positions
+  const data = await request<TopologyBoard>('/api/topology/boards', { method: 'POST', body: JSON.stringify(body) })
+  return normalizeBoard(data)
+}
+
+export async function updateBoard(id: number, patch: BoardInput): Promise<TopologyBoard> {
+  const body: BoardInput = {}
+  if (patch.name !== undefined) body.name = patch.name
+  if (patch.positions !== undefined) body.positions = patch.positions
+  const data = await request<TopologyBoard>(`/api/topology/boards/${encodeURIComponent(String(id))}`, {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  })
+  return normalizeBoard(data)
+}
+
+export async function deleteBoard(id: number): Promise<void> {
+  await request(`/api/topology/boards/${encodeURIComponent(String(id))}`, { method: 'DELETE' })
 }
