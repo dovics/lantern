@@ -14,12 +14,12 @@ import {
   type NodeTypes,
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
-import { Check, LoaderCircle, Lock, RotateCcw, Save, Unlock, X } from 'lucide-react'
+import { Check, Eye, EyeOff, LoaderCircle, Lock, RotateCcw, Save, Unlock, X } from 'lucide-react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Device, TopologyBoard } from '../api/types'
 import { updateBoard, errorMessage } from '../api/client'
 import { queryKeys } from '../hooks/queries'
-import { TAILNET_COLOR, isTailnet } from '../lib/deviceMeta'
+import { TAILNET_COLOR, deviceTitle, isTailnet } from '../lib/deviceMeta'
 import {
   NODE_H,
   NODE_W,
@@ -33,6 +33,7 @@ import {
 import { DeviceNode, type DeviceNodeData } from './DeviceNode'
 import { LanternEdge, type LanternEdgeData } from './LanternEdge'
 import { useToast } from './Toast'
+import type { MenuItem } from './ContextMenu'
 
 const nodeTypes: NodeTypes = { device: DeviceNode }
 const edgeTypes: EdgeTypes = { lantern: LanternEdge }
@@ -69,7 +70,7 @@ export interface BoardCanvasProps {
   onHover: (id: number | null) => void
   onFocus: (id: number) => void
   onDoubleClickDevice: (device: Device) => void
-  onDeviceContextMenu: (e: React.MouseEvent, device: Device) => void
+  onDeviceContextMenu: (e: React.MouseEvent, device: Device, extraItems?: MenuItem[]) => void
   onPaneContextMenu: (point: { x: number; y: number }) => void
   onPaneClick: () => void
   onEdgeHover: (sourceId: number | null) => void
@@ -105,6 +106,11 @@ export function BoardCanvas({
   const [dragPos, setDragPos] = useState<Record<number, { x: number; y: number }>>({})
   const [saveState, setSaveState] = useState<SaveState>('idle')
   const [resetOpen, setResetOpen] = useState(false)
+  const [hidden, setHidden] = useState<string[]>(() => (board.hidden ?? []).slice())
+  const [hiddenOpen, setHiddenOpen] = useState(false)
+  const [hiddenSaving, setHiddenSaving] = useState(false)
+  const hiddenSupported = board.hidden_supported !== false
+  const hiddenPendingRef = useRef(false)
   const timerRef = useRef<number | undefined>(undefined)
   const pendingRef = useRef<Record<string, { x: number; y: number }> | null>(null)
   const boardIdRef = useRef(board.id)
@@ -120,8 +126,20 @@ export function BoardCanvas({
       setDragPos({})
       setSaveState('idle')
       setResetOpen(false)
+      setHidden((board.hidden ?? []).slice())
+      setHiddenOpen(false)
     }
-  }, [board.id, board.positions])
+  }, [board.id, board.positions, board.hidden])
+
+  // Adopt server-side hidden changes (other tabs / SSE refresh) when idle.
+  const hiddenKey = (board.hidden ?? []).join(',')
+  const prevHiddenKey = useRef(hiddenKey)
+  useEffect(() => {
+    if (prevHiddenKey.current === hiddenKey) return
+    prevHiddenKey.current = hiddenKey
+    if (hiddenPendingRef.current) return
+    setHidden((board.hidden ?? []).slice())
+  }, [hiddenKey, board.hidden])
 
   // Merge server-side positions when someone else updated the board and we're idle.
   const prevUpdatedAt = useRef(board.updated_at)
@@ -189,33 +207,103 @@ export function BoardCanvas({
     }
   }, [board.id])
 
+  // Hidden device ids (local optimistic state; PUT {hidden} only — positions untouched).
+  const hiddenSet = useMemo(() => new Set(hidden), [hidden])
+  const visibleDevices = useMemo(() => devices.filter((d) => !hiddenSet.has(String(d.id))), [devices, hiddenSet])
+
+  const persistHidden = useCallback(
+    (next: string[]) => {
+      const sorted = [...new Set(next.filter((v) => /^\d+$/.test(v)))].sort((a, b) => Number(a) - Number(b))
+      const prev = hidden
+      hiddenPendingRef.current = true
+      setHiddenSaving(true)
+      setHidden(sorted)
+      updateBoard(board.id, { hidden: sorted })
+        .then((updated) => {
+          hiddenPendingRef.current = false
+          setHiddenSaving(false)
+          const serverHidden = (updated.hidden ?? sorted).slice()
+          prevHiddenKey.current = serverHidden.join(',')
+          setHidden(serverHidden)
+          queryClient.setQueryData(
+            queryKeys.boards,
+            (old: { boards: TopologyBoard[]; count: number } | undefined) => {
+              if (!old) return old
+              return {
+                ...old,
+                boards: old.boards.map((b) =>
+                  b.id === updated.id
+                    ? { ...b, ...updated, hidden: serverHidden, hidden_supported: b.hidden_supported !== false }
+                    : b,
+                ),
+              }
+            },
+          )
+        })
+        .catch((err) => {
+          hiddenPendingRef.current = false
+          setHiddenSaving(false)
+          setHidden(prev)
+          const body = (err as { body?: unknown })?.body
+          const status = (err as { status?: number })?.status
+          const msg =
+            status === 404
+              ? '后端不支持隐藏设备（请更新后端）'
+              : errorMessage(body, err instanceof Error ? err.message : '保存失败')
+          toast.push(`保存隐藏状态失败：${msg}`, 'warn')
+        })
+    },
+    [board.id, hidden, queryClient, toast],
+  )
+
+  const hideDevice = useCallback(
+    (deviceId: number) => {
+      const key = String(deviceId)
+      if (hiddenSet.has(key)) return
+      persistHidden([...hidden, key])
+    },
+    [hidden, hiddenSet, persistHidden],
+  )
+
+  const showDevice = useCallback(
+    (deviceId: string) => {
+      persistHidden(hidden.filter((v) => v !== deviceId))
+    },
+    [hidden, persistHidden],
+  )
+
+  const showAllDevices = useCallback(() => {
+    if (hidden.length === 0) return
+    persistHidden([])
+  }, [hidden, persistHidden])
+
   // Effective positions: saved map when present, auto placement otherwise, live drag override.
   const resolved = useMemo(() => {
-    const fill = fillBoardPositions(devices, savedMap)
+    const fill = fillBoardPositions(visibleDevices, savedMap)
     const positions: Record<number, { x: number; y: number }> = {}
-    for (const d of devices) {
+    for (const d of visibleDevices) {
       const s = savedMap[String(d.id)]
       const auto = fill.positions[d.id]
       positions[d.id] = dragPos[d.id] ?? (s ? { x: Math.round(s.x), y: Math.round(s.y) } : auto) ?? ZERO
     }
     return positions
-  }, [devices, savedMap, dragPos])
+  }, [visibleDevices, savedMap, dragPos])
 
   const centres = useMemo(() => {
     const out: Record<number, { x: number; y: number }> = {}
-    for (const d of devices) {
+    for (const d of visibleDevices) {
       const p = resolved[d.id] ?? ZERO
       out[d.id] = { x: p.x + NODE_W / 2, y: p.y + NODE_H / 2 }
     }
     return out
-  }, [devices, resolved])
+  }, [visibleDevices, resolved])
 
-  const gateway = useMemo(() => devices.find((d) => d.is_gateway), [devices])
+  const gateway = useMemo(() => visibleDevices.find((d) => d.is_gateway), [visibleDevices])
 
   const { nodes, edges } = useMemo(() => {
     const ns: Node<DeviceNodeData>[] = []
     const es: Edge<LanternEdgeData>[] = []
-    for (const d of devices) {
+    for (const d of visibleDevices) {
       ns.push({
         id: String(d.id),
         type: 'device',
@@ -231,13 +319,13 @@ export function BoardCanvas({
       } as Node<DeviceNodeData>)
     }
     if (gateway) {
-      for (const d of devices) {
+      for (const d of visibleDevices) {
         if (d.id === gateway.id) continue
         const from = centres[gateway.id]
         const to = centres[d.id]
         if (!from || !to) continue
         const h = pickHandles(from, to)
-        const others = devices
+        const others = visibleDevices
           .filter((o) => o.id !== d.id && o.id !== gateway.id)
           .map((o) => centres[o.id])
           .filter((p): p is { x: number; y: number } => Boolean(p))
@@ -268,7 +356,7 @@ export function BoardCanvas({
       }
     }
     return { nodes: ns, edges: es }
-  }, [devices, resolved, centres, gateway, locked, hoveredId, focusedId, pulseKeys])
+  }, [visibleDevices, resolved, centres, gateway, locked, hoveredId, focusedId, pulseKeys])
 
   // React Flow owns drag updates; we only need to mirror position changes into
   // local state so edges follow live. React Flow keeps its own store for the
@@ -332,9 +420,20 @@ export function BoardCanvas({
         return
       }
       onFocus(d.id)
-      onDeviceContextMenu(e, d)
+      const extra: MenuItem[] = hiddenSupported
+        ? [
+            {
+              id: 'board-hide',
+              label: '在此面板隐藏该设备',
+              icon: EyeOff,
+              separatorBefore: true,
+              onSelect: () => hideDevice(d.id),
+            },
+          ]
+        : []
+      onDeviceContextMenu(e, d, extra)
     },
-    [devices, onFocus, onDeviceContextMenu, onPaneContextMenu],
+    [devices, hiddenSupported, hideDevice, onFocus, onDeviceContextMenu, onPaneContextMenu],
   )
 
   const toggleLock = () => {
@@ -399,6 +498,20 @@ export function BoardCanvas({
           className="glass pointer-events-auto flex items-center gap-1 rounded-full p-1"
           data-testid="board-toolbar"
         >
+          {hiddenSupported && (
+            <BoardToolButton
+              active={hiddenOpen || hidden.length > 0}
+              onClick={() => setHiddenOpen((v) => !v)}
+              icon={hidden.length > 0 ? <EyeOff size={12} /> : <Eye size={12} />}
+              label={`已隐藏${hidden.length > 0 ? ` (${hidden.length})` : ''}`}
+              title={
+                hidden.length > 0
+                  ? `当前面板隐藏了 ${hidden.length} 台设备（点击管理 / 恢复显示）`
+                  : '管理当前面板隐藏的设备'
+              }
+              testId="board-hidden-toggle"
+            />
+          )}
           <BoardToolButton
             active={locked}
             onClick={toggleLock}
@@ -463,6 +576,127 @@ export function BoardCanvas({
           )}
         </div>
       </div>
+
+      {/* Hidden devices popover */}
+      {hiddenOpen && hiddenSupported && (
+        <>
+          <div className="fixed inset-0 z-[9]" onClick={() => setHiddenOpen(false)} data-testid="board-hidden-backdrop" />
+          <div
+            className="glass-strong absolute top-[98px] left-1/2 z-20 w-[min(92vw,360px)] -translate-x-1/2 rounded-2xl p-3 shadow-[0_20px_60px_-20px_rgba(0,0,0,0.9)]"
+            data-testid="board-hidden-panel"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-100">
+                <EyeOff size={14} className="text-violet-200" />
+                已隐藏的设备
+                <span className="rounded-full bg-white/[0.07] px-1.5 py-px font-mono text-[10px] text-slate-300">
+                  {hidden.length}
+                </span>
+                {hiddenSaving && <LoaderCircle size={11} className="animate-spin text-cyan-300" />}
+              </div>
+              <button
+                type="button"
+                onClick={() => setHiddenOpen(false)}
+                data-testid="board-hidden-close"
+                className="flex h-6 w-6 items-center justify-center rounded-full text-slate-400 hover:bg-white/[0.07] hover:text-slate-100"
+                aria-label="关闭"
+              >
+                <X size={13} />
+              </button>
+            </div>
+            <div className="mt-1.5 text-[10.5px] leading-relaxed text-slate-500">
+              隐藏只作用于当前面板，不影响「局域网」「Tailscale」拓扑。隐藏设备的已保存坐标会保留。
+            </div>
+            {hidden.length === 0 ? (
+              <div className="mt-3 rounded-xl border border-white/8 bg-white/[0.02] px-3 py-4 text-center text-[11.5px] text-slate-500" data-testid="board-hidden-empty">
+                当前面板没有隐藏的设备。右键节点选择「在此面板隐藏该设备」即可隐藏。
+              </div>
+            ) : (
+              <ul className="mt-2.5 flex max-h-[min(50vh,300px)] flex-col gap-1 overflow-y-auto pr-0.5" data-testid="board-hidden-list">
+                {hidden.map((id) => {
+                  const dev = devices.find((d) => String(d.id) === id)
+                  return (
+                    <li
+                      key={id}
+                      data-testid="board-hidden-row"
+                      data-device-id={id}
+                      className="flex items-center gap-2 rounded-xl border border-white/6 bg-white/[0.025] px-2.5 py-1.5"
+                    >
+                      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-violet-400/12 text-[11px] text-violet-200">
+                        <EyeOff size={12} />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[12px] font-medium text-slate-200" title={dev ? deviceTitle(dev) : `#${id}`}>
+                          {dev ? deviceTitle(dev) : `已不存在的设备 #${id}`}
+                        </div>
+                        <div className="truncate font-mono text-[10px] text-slate-500">
+                          {dev ? dev.ip || dev.mac || `#${id}` : '设备已不在当前设备列表中'}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => showDevice(id)}
+                        disabled={hiddenSaving}
+                        data-testid="board-hidden-show"
+                        className="flex shrink-0 items-center gap-1 rounded-lg border border-cyan-300/30 bg-cyan-400/10 px-2.5 py-1 text-[11px] text-cyan-100 transition-colors hover:border-cyan-300/55 hover:bg-cyan-400/20 disabled:opacity-50"
+                      >
+                        <Eye size={11} /> 显示
+                      </button>
+                    </li>
+                  )
+                })}
+              </ul>
+            )}
+            {hidden.length > 0 && (
+              <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-white/6 pt-2.5">
+                <span className="text-[10.5px] text-slate-500">恢复后节点回到原保存坐标或自动落位</span>
+                <button
+                  type="button"
+                  onClick={showAllDevices}
+                  disabled={hiddenSaving}
+                  data-testid="board-hidden-show-all"
+                  className="flex shrink-0 items-center gap-1 rounded-lg border border-violet-300/30 bg-violet-400/12 px-2.5 py-1 text-[11px] text-violet-100 transition-colors hover:border-violet-300/55 hover:bg-violet-400/20 disabled:opacity-50"
+                >
+                  <Eye size={11} /> 全部显示
+                </button>
+              </div>
+            )}
+          </div>
+        </>
+      )}
+
+      {/* All devices hidden empty state */}
+      {hiddenSupported && visibleDevices.length === 0 && devices.length > 0 && (
+        <div className="pointer-events-none absolute inset-0 z-[3] flex items-center justify-center p-6">
+          <div className="glass pointer-events-auto flex max-w-[420px] flex-col items-center gap-3 rounded-2xl px-7 py-7 text-center" data-testid="board-all-hidden">
+            <div className="flex h-12 w-12 items-center justify-center rounded-full border border-violet-300/30 bg-violet-400/10 text-violet-200">
+              <EyeOff size={22} />
+            </div>
+            <div className="text-[14px] font-semibold text-slate-100">当前面板所有设备均已隐藏</div>
+            <div className="text-[12px] leading-relaxed text-slate-400">
+              共隐藏 {hidden.length} 台设备；隐藏只影响本面板，内置「局域网」拓扑仍显示全部设备。
+            </div>
+            <div className="mt-0.5 flex items-center gap-2">
+              <button
+                type="button"
+                onClick={showAllDevices}
+                data-testid="board-all-hidden-show-all"
+                className="flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-cyan-400 to-blue-500 px-3.5 py-1.5 text-[12px] font-semibold text-slate-950 hover:opacity-90"
+              >
+                <Eye size={13} /> 全部显示
+              </button>
+              <button
+                type="button"
+                onClick={() => setHiddenOpen(true)}
+                data-testid="board-all-hidden-manage"
+                className="flex items-center gap-1.5 rounded-xl border border-white/12 bg-white/[0.04] px-3.5 py-1.5 text-[12px] text-slate-200 hover:border-violet-300/40 hover:text-violet-100"
+              >
+                管理隐藏的设备
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <ReactFlow
         key={board.id}
@@ -612,6 +846,7 @@ function BoardToolButton({
   label,
   title,
   testId,
+  badge,
 }: {
   active?: boolean
   onClick: () => void
@@ -619,6 +854,7 @@ function BoardToolButton({
   label: string
   title: string
   testId: string
+  badge?: number
 }) {
   return (
     <button
@@ -636,6 +872,9 @@ function BoardToolButton({
     >
       {icon}
       <span className="whitespace-nowrap">{label}</span>
+      {badge != null && badge > 0 && (
+        <span className="rounded-full bg-violet-400/25 px-1.5 py-px font-mono text-[10px] text-violet-100">{badge}</span>
+      )}
     </button>
   )
 }

@@ -135,6 +135,8 @@ interface TopologyViewProps extends TopologyActions {
 interface ContextState {
   point: { x: number; y: number }
   device: Device | null
+  /** extra (board-specific) menu items shown for a device node */
+  extraItems?: MenuItem[]
 }
 
 type TopoNode = Node<DeviceNodeData> | Node<TailnetHubData>
@@ -504,7 +506,8 @@ function TopologyInner({
     // On a custom board: LAN devices are all shown, so stay on the board;
     // tailnet nodes are not part of boards, jump to the Tailscale tab.
     if (isBoardTab) {
-      if (!isTailnet(target)) {
+      const hiddenHere = (activeBoard?.hidden ?? []).includes(String(target.id))
+      if (!isTailnet(target) && !hiddenHere) {
         handledFocusKey.current = focusRequest.key
         setFocusedId(target.id)
         onFocusHandled?.(focusRequest.key)
@@ -513,7 +516,7 @@ function TopologyInner({
         }, 60)
         return
       }
-      switchTab('tailnet')
+      switchTab(isTailnet(target) ? 'tailnet' : 'lan')
       return
     }
     const want: TopologyTab = isTailnet(target) ? 'tailnet' : 'lan'
@@ -533,12 +536,12 @@ function TopologyInner({
         maxZoom: 1.3,
       })
     }, 60)
-  }, [focusRequest, devices, network, isBoardTab, switchTab, fitView, onFocusHandled])
+  }, [focusRequest, devices, network, isBoardTab, activeBoard, switchTab, fitView, onFocusHandled])
 
   const closeCtx = useCallback(() => setCtx(null), [])
 
   const deviceMenu = useCallback(
-    (device: Device): MenuItem[] => {
+    (device: Device, extraItems: MenuItem[] = []): MenuItem[] => {
       const typeChildren: MenuItem[] = DEVICE_TYPE_OPTIONS.map((t) => ({
         id: `type-${t}`,
         label: deviceMeta(t).label,
@@ -595,6 +598,7 @@ function TopologyInner({
           disabled: !device.mac,
           onSelect: () => onCopy(device.mac, 'MAC'),
         },
+        ...extraItems,
       ]
     },
     [onRename, onWake, onAddPortMapping, onViewHistory, onCopy, onSetType],
@@ -646,7 +650,7 @@ function TopologyInner({
   )
 
   const ctxDevice = ctx?.device ? (tabDevices.find((d) => d.id === ctx.device?.id) ?? ctx.device) : null
-  const ctxItems = ctxDevice ? deviceMenu(ctxDevice) : paneMenu
+  const ctxItems = ctxDevice ? deviceMenu(ctxDevice, ctx?.extraItems ?? []) : paneMenu
   const ctxTitle = ctxDevice ? deviceTitle(ctxDevice) : network === 'tailnet' ? 'Tailscale 画布' : '局域网画布'
 
   const isTailnetTab = network === 'tailnet'
@@ -849,7 +853,9 @@ function TopologyInner({
           onHover={setHoveredId}
           onFocus={(id) => setFocusedId((prev) => (prev === id ? null : id))}
           onDoubleClickDevice={(d) => onRename(d)}
-          onDeviceContextMenu={(e, d) => setCtx({ point: { x: e.clientX, y: e.clientY }, device: d })}
+          onDeviceContextMenu={(e, d, extra) =>
+            setCtx({ point: { x: e.clientX, y: e.clientY }, device: d, extraItems: extra })
+          }
           onPaneContextMenu={(point) => setCtx({ point, device: null })}
           onPaneClick={() => {
             setFocusedId(null)

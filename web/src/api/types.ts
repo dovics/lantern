@@ -920,6 +920,11 @@ export interface TopologyBoard {
   name: string
   /** device id (string) -> node top-left position (flow coords) */
   positions: Record<string, { x: number; y: number }>
+  /** hidden device ids (decimal strings, ascending) — Phase 4.1 */
+  hidden?: string[]
+  hidden_count?: number
+  /** Internal: false when an older backend's board JSON had no hidden field. */
+  hidden_supported?: boolean
   device_count?: number
   created_at?: number
   updated_at?: number
@@ -933,6 +938,7 @@ export interface TopologyBoardsResponse {
 export interface BoardInput {
   name?: string
   positions?: Record<string, { x: number; y: number }>
+  hidden?: string[]
 }
 
 /** SSE `layout` event payload (board created/updated/deleted). */

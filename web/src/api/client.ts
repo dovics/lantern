@@ -507,7 +507,22 @@ function normalizeBoard(raw: TopologyBoard): TopologyBoard {
       if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) positions[k] = { x: p.x, y: p.y }
     }
   }
-  return { ...raw, positions: positions, device_count: raw?.device_count ?? Object.keys(positions).length }
+  const hiddenRaw = Array.isArray(raw?.hidden) ? raw.hidden : []
+  const hiddenSeen = new Set<string>()
+  for (const v of hiddenRaw) {
+    if (v == null) continue
+    const str = String(v).trim()
+    if (/^\d+$/.test(str) && !hiddenSeen.has(str)) hiddenSeen.add(str)
+  }
+  const hidden = [...hiddenSeen].sort((a, b) => Number(a) - Number(b))
+  return {
+    ...raw,
+    positions: positions,
+    hidden: hidden,
+    hidden_count: raw?.hidden_count ?? hidden.length,
+    hidden_supported: Array.isArray(raw?.hidden) || raw?.hidden_count != null,
+    device_count: raw?.device_count ?? Object.keys(positions).length,
+  }
 }
 
 export async function fetchBoards(): Promise<TopologyBoardsResponse> {
@@ -521,6 +536,7 @@ export async function fetchBoards(): Promise<TopologyBoardsResponse> {
 export async function createBoard(input: BoardInput): Promise<TopologyBoard> {
   const body: BoardInput = { name: input.name ?? '' }
   if (input.positions) body.positions = input.positions
+  if (input.hidden) body.hidden = input.hidden
   const data = await request<TopologyBoard>('/api/topology/boards', { method: 'POST', body: JSON.stringify(body) })
   return normalizeBoard(data)
 }
@@ -529,6 +545,7 @@ export async function updateBoard(id: number, patch: BoardInput): Promise<Topolo
   const body: BoardInput = {}
   if (patch.name !== undefined) body.name = patch.name
   if (patch.positions !== undefined) body.positions = patch.positions
+  if (patch.hidden !== undefined) body.hidden = patch.hidden
   const data = await request<TopologyBoard>(`/api/topology/boards/${encodeURIComponent(String(id))}`, {
     method: 'PUT',
     body: JSON.stringify(body),
