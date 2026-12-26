@@ -59,15 +59,35 @@ export default function App() {
 function AppShell() {
   const [view, setView] = useState<ViewKey>('topology')
   const [focusRequest, setFocusRequest] = useState<{ deviceId: number; key: number } | null>(null)
+  const focusSeq = useRef(0)
 
   const openDevice = useCallback((t: NotificationTarget) => {
-    if (t.view) setView(t.view)
-    if (t.deviceId != null) setFocusRequest({ deviceId: t.deviceId, key: Date.now() })
+    if (t.view) {
+      setView(t.view)
+      if (t.view !== 'topology') setFocusRequest(null)
+    }
+    if (t.deviceId != null) setFocusRequest({ deviceId: t.deviceId, key: ++focusSeq.current })
+  }, [])
+
+  // A focus request is one-shot: TopologyView clears it once consumed.
+  const clearFocusRequest = useCallback((key: number) => {
+    setFocusRequest((cur) => (cur && cur.key === key ? null : cur))
+  }, [])
+
+  // Leaving the topology view abandons any pending focus request.
+  const changeView = useCallback((v: ViewKey) => {
+    setView(v)
+    if (v !== 'topology') setFocusRequest(null)
   }, [])
 
   return (
     <NavProvider onOpenDevice={openDevice}>
-      <AppInner view={view} setView={setView} focusRequest={focusRequest} />
+      <AppInner
+        view={view}
+        setView={changeView}
+        focusRequest={focusRequest}
+        onFocusHandled={clearFocusRequest}
+      />
     </NavProvider>
   )
 }
@@ -76,10 +96,12 @@ function AppInner({
   view,
   setView,
   focusRequest,
+  onFocusHandled,
 }: {
   view: ViewKey
   setView: (v: ViewKey) => void
   focusRequest: { deviceId: number; key: number } | null
+  onFocusHandled: (key: number) => void
 }) {
   const toast = useToast()
   const nav = useNav()
@@ -601,6 +623,7 @@ function AppInner({
               scanPhase={scan?.phase}
               pulseKeys={pulseKeys}
               focusRequest={focusRequest}
+              onFocusHandled={onFocusHandled}
               tailscale={demo ? undefined : systemQuery.data?.tailscale}
             />
           </div>

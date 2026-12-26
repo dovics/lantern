@@ -98,6 +98,8 @@ interface TopologyViewProps extends TopologyActions {
   pulseKeys: Record<number, number>
   /** request to focus/select a device (e.g. from a notification click) */
   focusRequest?: { deviceId: number; key: number } | null
+  /** called once a focus request key has been consumed (or abandoned) */
+  onFocusHandled?: (key: number) => void
   /** /api/system tailscale summary (optional; older backends omit it). */
   tailscale?: TailscaleSystemStatus
 }
@@ -259,6 +261,7 @@ function TopologyInner({
   scanPhase,
   pulseKeys,
   focusRequest,
+  onFocusHandled,
   tailscale,
 }: TopologyViewProps) {
   const { fitView } = useReactFlow()
@@ -320,17 +323,22 @@ function TopologyInner({
   }, [network, layoutMode, deviceCount, refit])
 
   // Focus a device when requested (notification click / device list jump);
-  // jump to the tab that owns it if needed.
+  // jump to the tab that owns it if needed. A request is one-shot: when the
+  // target tab is settled we focus once, then tell the parent to clear it.
+  const handledFocusKey = useRef<number | null>(null)
   useEffect(() => {
-    if (!focusRequest) return
+    if (!focusRequest || handledFocusKey.current === focusRequest.key) return
     const target = devices.find((d) => d.id === focusRequest.deviceId)
     if (!target) return
     const want: TopologyTab = isTailnet(target) ? 'tailnet' : 'lan'
     if (want !== network) {
+      // Wait for the tab to render before measuring/fitting nodes.
       switchTab(want)
       return
     }
+    handledFocusKey.current = focusRequest.key
     setFocusedId(target.id)
+    onFocusHandled?.(focusRequest.key)
     window.setTimeout(() => {
       void fitView({
         nodes: [{ id: String(target.id) }],
@@ -339,7 +347,7 @@ function TopologyInner({
         maxZoom: 1.3,
       })
     }, 60)
-  }, [focusRequest, devices, network, switchTab, fitView])
+  }, [focusRequest, devices, network, switchTab, fitView, onFocusHandled])
 
   const closeCtx = useCallback(() => setCtx(null), [])
 
