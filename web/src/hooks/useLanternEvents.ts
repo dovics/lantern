@@ -47,11 +47,28 @@ export function useLanternEvents({ onEvent, onStatus }: UseLanternEventsOptions 
           void queryClient.invalidateQueries({ queryKey: queryKeys.devices })
           void queryClient.invalidateQueries({ queryKey: queryKeys.deviceEvents })
           void queryClient.invalidateQueries({ queryKey: queryKeys.deviceIPs })
-          const payload = parsed.payload as { device?: { id?: number } } | undefined
+          const payload = parsed.payload as
+            | { device?: { id?: number; link?: unknown }; reason?: string }
+            | undefined
           const id = payload?.device?.id
           if (typeof id === 'number') {
             void queryClient.invalidateQueries({ queryKey: queryKeys.deviceIPsFor(id) })
           }
+          // Link changes are broadcast as a full `device` payload carrying `link`
+          // (reason "link_change"), and CurAddr updates use reason "cur_addr":
+          // refresh the device-links list too for those.
+          if (
+            (payload?.device && 'link' in payload.device) ||
+            /link|cur_addr/i.test(String(payload?.reason ?? ''))
+          ) {
+            void queryClient.invalidateQueries({ queryKey: queryKeys.deviceLinks })
+          }
+          break
+        }
+        case 'device_link': {
+          // Phase 5: link created/removed/recomputed. Unknown to older backends.
+          void queryClient.invalidateQueries({ queryKey: queryKeys.devices })
+          void queryClient.invalidateQueries({ queryKey: queryKeys.deviceLinks })
           break
         }
         case 'scan':
@@ -121,7 +138,7 @@ export function useLanternEvents({ onEvent, onStatus }: UseLanternEventsOptions 
       onStatusRef.current?.(everOpened ? 'connecting' : 'connecting')
       source = new EventSource('/api/events')
 
-      const named = ['notification', 'device', 'scan', 'public_ip', 'upnp', 'metrics', 'security', 'webhook', 'layout', 'heartbeat', 'hello'] as const
+      const named = ['notification', 'device', 'device_link', 'scan', 'public_ip', 'upnp', 'metrics', 'security', 'webhook', 'layout', 'heartbeat', 'hello'] as const
       for (const name of named) {
         source.addEventListener(name, handle as EventListener)
       }

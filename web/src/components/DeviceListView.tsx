@@ -7,6 +7,7 @@ import {
   Globe,
   History,
   Info,
+  Link2,
   Pencil,
   Power,
   Search,
@@ -28,8 +29,14 @@ import {
   osIcon,
   osLabel,
   relativeTime,
+  TAILNET_COLOR,
   typeHintText,
 } from '../lib/deviceMeta'
+import { linkAutoLabel, linksFeatureAvailable, mergedTailnetIds } from '../lib/deviceLinks'
+import { useDeviceLinkActions } from '../hooks/useDeviceLinkActions'
+import { useDeviceLinksQuery } from '../hooks/queries'
+import { buildLinkMenuItems } from './DeviceLinkMenu'
+import { ContextMenu } from './ContextMenu'
 
 interface DeviceListViewProps {
   devices: Device[]
@@ -117,6 +124,35 @@ export function DeviceListView({
 
   const lanCount = useMemo(() => devices.filter((d) => !isTailnet(d)).length, [devices])
   const tailnetCount = useMemo(() => devices.filter((d) => isTailnet(d)).length, [devices])
+  // --- LAN ↔ Tailscale links (optional backend feature) ---
+  const linksQuery = useDeviceLinksQuery()
+  const linksAvailable = linksFeatureAvailable(devices, Boolean(linksQuery.isSuccess))
+  const linkActions = useDeviceLinkActions()
+  const [linkMenu, setLinkMenu] = useState<{ point: { x: number; y: number }; device: Device } | null>(null)
+  const mergedIds = useMemo(() => mergedTailnetIds(devices), [devices])
+  const mergedByLan = useMemo(() => {
+    const m = new Map<number, Device>()
+    for (const t of devices) {
+      if (!isTailnet(t) || !mergedIds.has(t.id)) continue
+      const lanId = t.link?.linked_device_id
+      if (lanId != null) m.set(lanId, t)
+    }
+    return m
+  }, [devices, mergedIds])
+  const openLinkMenu = useCallback((e: React.MouseEvent, d: Device) => {
+    e.preventDefault()
+    e.stopPropagation()
+    setLinkMenu({ point: { x: e.clientX, y: e.clientY }, device: d })
+  }, [])
+  // Opens the link menu anchored to a clicked button (used by the row action
+  // icon, where the click coordinates would be far from the device row).
+  const openLinkMenuAt = useCallback(
+    (key: string, x: number, y: number, d: Device) => {
+      setLinkMenu({ point: { x, y }, device: d })
+      void key
+    },
+    [],
+  )
 
   // LAN devices whose hostname also appears on a tailnet node (same physical
   // machine discovered twice — shown side by side, never merged).
@@ -132,46 +168,75 @@ export function DeviceListView({
 
   const typeCounts = useMemo(() => {
     const m = new Map<DeviceType, number>()
-    for (const d of devices) m.set(d.type, (m.get(d.type) ?? 0) + 1)
+    for (const d of devices) {
+      if (mergedIds.has(d.id)) continue
+      m.set(d.type, (m.get(d.type) ?? 0) + 1)
+    }
     return m
-  }, [devices])
+  }, [devices, mergedIds])
 
+  /**
+   * Rows shown in the list: linked LAN + tailnet pairs collapse into one row
+   * (keyed by the LAN primary record, with `merged` = the tailnet record).
+   * Unlinked tailnet records stay as standalone rows. Filtering / searching
+   * matches either half of a merged row.
+   */
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
-    return devices
-      .filter((d) => (statusFilter === 'all' ? true : statusFilter === 'online' ? d.online : !d.online))
-      .filter((d) => (typeFilter === 'all' ? true : d.type === typeFilter))
-      .filter((d) =>
-        netFilter === 'all' ? true : netFilter === 'tailnet' ? isTailnet(d) : !isTailnet(d),
-      )
-      .filter((d) =>
-        !q
-          ? true
-          : [
-              d.name,
-              d.hostname,
-              d.ip,
-              d.mac,
-              d.vendor,
-              d.note,
-              d.os,
-              d.model,
-              d.tailnet_dns_name,
-              d.tailnet_id,
-              d.services?.join(' '),
-              deviceMeta(d.type).label,
-            ]
-              .join(' ')
-              .toLowerCase()
-              .includes(q),
-      )
-      .sort(
-        (a, b) =>
-          Number(isTailnet(a)) - Number(isTailnet(b)) ||
-          Number(b.is_gateway) - Number(a.is_gateway) ||
-          a.ip.localeCompare(b.ip, undefined, { numeric: true }),
-      )
-  }, [devices, statusFilter, typeFilter, netFilter, query])
+    const matches = (d: Device, merged: Device | undefined): boolean => {
+      const online = d.online || (merged?.online ?? false)
+      if (statusFilter === 'online' && !online) return false
+      if (statusFilter === 'offline' && online) return false
+      if (typeFilter !== 'all' && d.type !== typeFilter && merged?.type !== typeFilter) return false
+      if (netFilter === 'lan' && isTailnet(d)) return false
+      if (netFilter === 'tailnet' && !isTailnet(d) && !merged) return false
+      if (!q) return true
+      const parts = [d, ...(merged ? [merged] : [])]
+      return parts
+        .map((p) =>
+          [
+            p.name,
+            p.hostname,
+            p.ip,
+            p.mac,
+            p.vendor,
+            p.note,
+            p.os,
+            p.model,
+            p.tailnet_dns_name,
+            p.tailnet_id,
+            p.services?.join(' '),
+            deviceMeta(p.type).label,
+          ].join(' '),
+        )
+        .join(' ')
+        .toLowerCase()
+        .includes(q)
+    }
+    const rows: { device: Device; merged?: Device }[] = []
+    for (const d of devices) {
+      if (isTailnet(d)) {
+        // Linked tailnet records are merged into their LAN primary row;
+        // unmerged ones stay as standalone Tailscale rows.
+        if (mergedIds.has(d.id)) continue
+        if (netFilter === 'lan') continue
+        if (matches(d, undefined)) rows.push({ device: d })
+        continue
+      }
+      const merged = mergedByLan.get(d.id)
+      if (netFilter === 'tailnet' && !merged) continue
+      if (matches(d, merged)) rows.push({ device: d, merged })
+    }
+    return rows.sort(
+      (a, b) =>
+        Number(isTailnet(a.device)) - Number(isTailnet(b.device)) ||
+        Number(b.device.is_gateway) - Number(a.device.is_gateway) ||
+        a.device.ip.localeCompare(b.device.ip, undefined, { numeric: true }),
+    )
+  }, [devices, mergedIds, mergedByLan, statusFilter, typeFilter, netFilter, query])
+
+  const mergedPairCount = mergedIds.size
+  const displayDeviceCount = devices.length - mergedPairCount
 
   return (
     <div className="glass flex h-full flex-col overflow-hidden rounded-2xl">
@@ -179,8 +244,9 @@ export function DeviceListView({
         <div>
           <div className="text-[14px] font-semibold text-slate-100">设备台账</div>
           <div className="mt-0.5 text-[11px] text-slate-500">
-            共 {devices.length} 台设备 · {devices.filter((d) => d.online).length} 台在线
+            共 {displayDeviceCount} 台设备 · {devices.filter((d) => d.online).length} 台在线
             {tailnetCount > 0 ? ` · 局域网 ${lanCount} · Tailscale ${tailnetCount}` : ''}
+            {mergedPairCount > 0 ? ` · 已合并 ${mergedPairCount} 对` : ''}
             {demo ? ' · 演示数据' : ''}
           </div>
         </div>
@@ -304,18 +370,22 @@ export function DeviceListView({
           <>
             {/* Phone card list (<md): every action is tappable, no hover needed */}
             <div className="flex flex-col gap-2 p-2 md:hidden" data-testid="device-card-list">
-              {filtered.map((d) => (
+              {filtered.map(({ device: d, merged }) => (
                 <DeviceCard
                   key={d.id}
                   d={d}
+                  merged={merged}
                   tailnet={isTailnet(d)}
                   lanHostnames={lanHostnames}
+                  linksAvailable={linksAvailable}
                   infoOpen={infoDevice?.id === d.id}
                   onRename={() => onRename(d)}
                   onWake={() => onWake(d)}
                   onViewHistory={() => onViewHistory(d)}
+                  onViewMerged={merged ? () => onViewHistory(merged) : undefined}
                   onCopy={onCopy}
                   onSetType={(t) => onSetType(d, t)}
+                  onLinkMenu={(e) => openLinkMenu(e, d)}
                   onInfoToggle={(el) => {
                     if (infoDevice?.id === d.id) closeInfo()
                     else openInfo(d, el)
@@ -339,7 +409,7 @@ export function DeviceListView({
               </tr>
             </thead>
             <tbody>
-              {filtered.map((d) => {
+              {filtered.map(({ device: d, merged }) => {
                 const meta = deviceMeta(d.type)
                 const Icon = meta.icon
                 const manual = isManualType(d)
@@ -348,6 +418,9 @@ export function DeviceListView({
                 const OsIcon = osIcon(d.os)
                 const hint = typeHintText(d)
                 const extras = deviceExtras(d)
+                const mergedOs = merged ? osLabel(merged.os) : ''
+                const mergedOnline = merged ? merged.online : false
+                const linkLabel = d.link ? linkAutoLabel(d.link.source) : merged?.link ? linkAutoLabel(merged.link.source) : ''
                 const dupLanTitle = tailnet && !d.name && d.hostname ? lanHostnames.get(d.hostname.trim().toLowerCase()) : undefined
                 const uptime =
                   d.current_uptime_seconds ??
@@ -361,7 +434,11 @@ export function DeviceListView({
                     ].join(' ')}
                     data-network={tailnet ? 'tailnet' : 'lan'}
                     data-device-id={d.id}
+                    data-merged-tailnet-id={merged ? merged.id : undefined}
                     onClick={() => onViewHistory(d)}
+                    onContextMenu={(e) => {
+                      if (linksAvailable) openLinkMenu(e, d)
+                    }}
                   >
                     <td className="px-4 py-3 xl:px-5">
                       <div className="flex min-w-0 items-center gap-2.5">
@@ -385,6 +462,15 @@ export function DeviceListView({
                               <OsIcon size={9} strokeWidth={2.2} />
                             </span>
                           )}
+                          {merged && (
+                            <span
+                              className="absolute -top-1.5 -right-1.5 flex h-4 w-4 items-center justify-center rounded-full border border-teal-300/60 bg-ink-900 text-teal-200"
+                              title={`已关联 Tailscale${mergedOs ? ` · ${mergedOs}` : ''}${merged.ip ? ` · ${merged.ip}` : ''}`}
+                              data-testid="row-merged-tailscale-badge"
+                            >
+                              <Waypoints size={9} strokeWidth={2.2} />
+                            </span>
+                          )}
                         </span>
                         <div className="min-w-0 flex-1">
                           <div className="flex min-w-0 items-center gap-1.5 font-medium text-slate-100">
@@ -398,6 +484,25 @@ export function DeviceListView({
                                 title={`Tailscale tailnet 节点${osName ? ` · ${osName}` : ''}${d.tailnet_dns_name ? ` · ${d.tailnet_dns_name}` : ''}`}
                               >
                                 <Waypoints size={9} /> Tailscale
+                              </span>
+                            )}
+                            {merged && (
+                              <span
+                                className="inline-flex items-center gap-0.5 rounded bg-teal-400/15 px-1.5 py-px text-[9.5px] font-semibold text-teal-200"
+                                style={{ boxShadow: `inset 0 0 0 1px ${TAILNET_COLOR}40` }}
+                                title={`已关联 Tailscale 节点${mergedOs ? ` · ${mergedOs}` : ''}${merged.tailnet_dns_name ? ` · ${merged.tailnet_dns_name}` : ''}${linkLabel ? ` · ${linkLabel}` : ''}`}
+                                data-testid="row-merged-tailscale-tag"
+                              >
+                                <Waypoints size={9} /> Tailscale
+                              </span>
+                            )}
+                            {d.link_blocked && !d.link && tailnet && (
+                              <span
+                                className="rounded bg-slate-500/20 px-1.5 py-px text-[9.5px] text-slate-300"
+                                title="已手动解除自动关联；可在右键菜单中恢复自动关联"
+                                data-testid="row-link-blocked-tag"
+                              >
+                                已解除关联
                               </span>
                             )}
                             {manual && (
@@ -436,23 +541,61 @@ export function DeviceListView({
                               也可能对应局域网设备 {dupLanTitle}
                             </div>
                           )}
+                          {merged && (
+                            <div
+                              className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[10px] text-teal-200/80"
+                              title={`已关联 Tailscale 节点 ${deviceTitle(merged)} · ${merged.ip}${mergedOs ? ` · ${mergedOs}` : ''}${linkLabel ? ` · ${linkLabel}` : ''}`}
+                              data-testid="row-merged-tailnet-line"
+                            >
+                              <Link2 size={10} className="shrink-0 text-teal-300/80" />
+                              <span className="truncate font-mono">{merged.ip || '—'}</span>
+                              <span className="shrink-0 text-teal-100/70">{deviceTitle(merged)}</span>
+                              {mergedOs && <span className="shrink-0 text-slate-500">{mergedOs}</span>}
+                              <span
+                                className={[
+                                  'shrink-0 rounded px-1 py-px text-[9px]',
+                                  mergedOnline ? 'bg-emerald-400/12 text-emerald-300' : 'bg-slate-500/15 text-slate-400',
+                                ].join(' ')}
+                              >
+                                {mergedOnline ? '在线' : '离线'}
+                              </span>
+                            </div>
+                          )}
                         </div>
                       </div>
                     </td>
                     <td className="px-2.5 py-3 font-mono text-[11.5px] text-slate-300">
                       <div className="truncate" title={d.ip}>{d.ip || '—'}</div>
+                      {merged ? (
+                        <div className="truncate text-[10.5px] text-teal-300/75" title={`Tailscale ${merged.ip}`}>
+                          {merged.ip || '—'}
+                        </div>
+                      ) : null}
                       {d.mac ? (
                         <div className="truncate text-[10.5px] text-slate-500" title={d.mac}>{d.mac}</div>
-                      ) : tailnet ? (
+                      ) : !merged && tailnet ? (
                         <div className="truncate text-[10.5px] text-teal-300/60" title={d.tailnet_dns_name || d.tailnet_id}>
                           {d.tailnet_dns_name || 'Tailscale（无 MAC）'}
                         </div>
-                      ) : (
+                      ) : !merged ? (
                         <div className="text-[10.5px] text-slate-600">—</div>
-                      )}
+                      ) : null}
                     </td>
                     <td className="hidden px-2.5 py-3 text-[12px] text-slate-400 xl:table-cell">
-                      {tailnet ? (
+                      {merged ? (
+                        <span
+                          className="inline-flex max-w-full items-center gap-1"
+                          title={`局域网厂商 ${d.vendor || '—'} · Tailscale 系统 ${mergedOs || '—'}`}
+                        >
+                          <span className="truncate text-slate-400">{d.vendor || '—'}</span>
+                          {mergedOs && (
+                            <span className="inline-flex shrink-0 items-center gap-0.5 text-teal-200/80">
+                              <OsIcon size={11} className="text-teal-300/80" />
+                              {mergedOs}
+                            </span>
+                          )}
+                        </span>
+                      ) : tailnet ? (
                         <span className="inline-flex max-w-full items-center gap-1 text-teal-200/80">
                           <OsIcon size={12} className="shrink-0 text-teal-300/80" />
                           <span className="truncate" title={osName || 'Tailscale'}>{osName || 'Tailscale'}</span>
@@ -558,6 +701,17 @@ export function DeviceListView({
                         >
                           <Copy size={13} />
                         </IconBtn>
+                        {linksAvailable && (merged || tailnet || d.link) && (
+                          <IconBtn
+                            title={merged || d.link ? '管理 Tailscale 关联（解除 / 改关联）' : '关联到局域网设备'}
+                            onClick={(e) => {
+                              const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
+                              openLinkMenuAt('row', r.left, r.bottom + 4, d)
+                            }}
+                          >
+                            <Link2 size={13} />
+                          </IconBtn>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -580,6 +734,23 @@ export function DeviceListView({
           onMouseLeave={scheduleInfoClose}
         />
       )}
+
+      {/* LAN ↔ Tailscale link menu (right-click row / link button) */}
+      <ContextMenu
+        point={linkMenu?.point ?? null}
+        title={linkMenu ? `${deviceTitle(linkMenu.device)} · 设备关联` : undefined}
+        items={
+          linkMenu
+            ? buildLinkMenuItems(linkMenu.device, devices, linksAvailable, {
+                onViewDevice: (dev) => onViewHistory(dev),
+                onUnlink: (lan, tail) => void linkActions.unlink(lan, tail),
+                onLinkTailnet: (tail, lan) => void linkActions.link(lan, tail),
+                onRestoreAuto: (tail) => void linkActions.restoreAuto(tail),
+              })
+            : []
+        }
+        onClose={() => setLinkMenu(null)}
+      />
     </div>
   )
 }
@@ -587,25 +758,33 @@ export function DeviceListView({
 /** Phone-sized device card: icon, title, badges, IP/MAC, type select and tap actions. */
 function DeviceCard({
   d,
+  merged,
   tailnet,
   lanHostnames,
+  linksAvailable,
   infoOpen,
   onRename,
   onWake,
   onViewHistory,
+  onViewMerged,
   onCopy,
   onSetType,
+  onLinkMenu,
   onInfoToggle,
 }: {
   d: Device
+  merged?: Device
   tailnet: boolean
   lanHostnames: Map<string, string>
+  linksAvailable: boolean
   infoOpen: boolean
   onRename: () => void
   onWake: () => void
   onViewHistory: () => void
+  onViewMerged?: () => void
   onCopy: (text: string, label: string) => void
   onSetType: (type: DeviceType) => void
+  onLinkMenu: (e: React.MouseEvent) => void
   onInfoToggle: (el: HTMLElement) => void
 }) {
   const meta = deviceMeta(d.type)
@@ -615,6 +794,10 @@ function DeviceCard({
   const OsIcon = osIcon(d.os)
   const hint = typeHintText(d)
   const extras = deviceExtras(d)
+  const mergedOs = merged ? osLabel(merged.os) : ''
+  const mergedOnline = merged ? merged.online : false
+  const linkLabel = d.link ? linkAutoLabel(d.link.source) : merged?.link ? linkAutoLabel(merged.link.source) : ''
+  const showLinkAction = linksAvailable && (Boolean(merged) || Boolean(d.link) || tailnet)
   const dupLanTitle = tailnet && !d.name && d.hostname ? lanHostnames.get(d.hostname.trim().toLowerCase()) : undefined
   const uptime =
     d.current_uptime_seconds ??
@@ -626,11 +809,19 @@ function DeviceCard({
     <div
       className={[
         'rounded-xl border p-3',
-        tailnet ? 'border-teal-300/15 bg-teal-400/[0.03]' : 'border-white/8 bg-white/[0.025]',
+        merged
+          ? 'border-teal-300/20 bg-teal-400/[0.03]'
+          : tailnet
+            ? 'border-teal-300/15 bg-teal-400/[0.03]'
+            : 'border-white/8 bg-white/[0.025]',
       ].join(' ')}
       data-device-id={d.id}
       data-network={tailnet ? 'tailnet' : 'lan'}
+      data-merged-tailnet-id={merged ? merged.id : undefined}
       data-testid="device-card"
+      onContextMenu={(e) => {
+        if (linksAvailable) onLinkMenu(e)
+      }}
     >
       {/* Header row: tap opens history */}
       <div className="flex cursor-pointer items-start gap-2.5" onClick={onViewHistory}>
@@ -654,6 +845,14 @@ function DeviceCard({
               <OsIcon size={9} strokeWidth={2.2} />
             </span>
           )}
+          {merged && (
+            <span
+              className="absolute -top-1.5 -right-1.5 flex h-4 w-4 items-center justify-center rounded-full border border-teal-300/60 bg-ink-900 text-teal-200"
+              title={`已关联 Tailscale${mergedOs ? ` · ${mergedOs}` : ''}${merged.ip ? ` · ${merged.ip}` : ''}`}
+            >
+              <Waypoints size={9} strokeWidth={2.2} />
+            </span>
+          )}
         </span>
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5 font-medium text-slate-100">
@@ -666,13 +865,28 @@ function DeviceCard({
                 <Waypoints size={9} /> Tailscale
               </span>
             )}
+            {merged && (
+              <span
+                className="inline-flex items-center gap-0.5 rounded bg-teal-400/15 px-1.5 py-px text-[9.5px] font-semibold text-teal-200"
+                style={{ boxShadow: `inset 0 0 0 1px ${TAILNET_COLOR}40` }}
+                title={`已关联 Tailscale 节点${mergedOs ? ` · ${mergedOs}` : ''}${merged.tailnet_dns_name ? ` · ${merged.tailnet_dns_name}` : ''}${linkLabel ? ` · ${linkLabel}` : ''}`}
+              >
+                <Waypoints size={9} /> Tailscale
+              </span>
+            )}
+            {d.link_blocked && !d.link && tailnet && (
+              <span className="rounded bg-slate-500/20 px-1.5 py-px text-[9.5px] text-slate-300" title="已手动解除自动关联">
+                已解除关联
+              </span>
+            )}
             {manual && <span className="rounded bg-cyan-400/15 px-1.5 py-px text-[9.5px] text-cyan-100">手动指定</span>}
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11.5px] text-slate-300">
             <span>{d.ip || '—'}</span>
+            {merged && <span className="text-teal-200/85">{merged.ip || '—'}</span>}
             {d.mac ? (
               <span className="text-[10.5px] text-slate-500">{d.mac}</span>
-            ) : tailnet ? (
+            ) : !merged && tailnet ? (
               <span className="truncate text-[10.5px] text-teal-300/60">{d.tailnet_dns_name || 'Tailscale（无 MAC）'}</span>
             ) : null}
             <span
@@ -699,6 +913,37 @@ function DeviceCard({
           </div>
           {dupLanTitle && (
             <div className="mt-0.5 truncate text-[10px] text-teal-300/65">也可能对应局域网设备 {dupLanTitle}</div>
+          )}
+          {merged && (
+            <div
+              className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] text-teal-200/80"
+              data-testid="card-merged-tailnet-line"
+            >
+              <Link2 size={10} className="shrink-0 text-teal-300/80" />
+              <span className="font-mono">{merged.ip || '—'}</span>
+              <span className="truncate text-teal-100/70">{deviceTitle(merged)}</span>
+              {mergedOs && <span className="text-slate-500">{mergedOs}</span>}
+              <span
+                className={[
+                  'rounded px-1 py-px text-[9px]',
+                  mergedOnline ? 'bg-emerald-400/12 text-emerald-300' : 'bg-slate-500/15 text-slate-400',
+                ].join(' ')}
+              >
+                {mergedOnline ? '在线' : '离线'}
+              </span>
+              {onViewMerged && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    onViewMerged()
+                  }}
+                  className="ml-auto rounded-lg border border-teal-300/25 bg-teal-400/10 px-2 py-1 text-[10px] text-teal-100 active:bg-teal-400/20"
+                >
+                  查看 Tailscale 记录
+                </button>
+              )}
+            </div>
           )}
         </div>
       </div>
@@ -760,6 +1005,17 @@ function DeviceCard({
           <Copy size={13} /> MAC
         </button>
       </div>
+      {showLinkAction && (
+        <button
+          type="button"
+          onClick={onLinkMenu}
+          data-testid="card-link-action"
+          className="mt-1.5 flex h-10 w-full items-center justify-center gap-1.5 rounded-xl border border-teal-300/20 bg-teal-400/[0.06] text-[11.5px] text-teal-100 active:bg-teal-400/15"
+        >
+          <Link2 size={13} />
+          {merged || d.link ? '管理 Tailscale 关联（解除 / 改关联）' : '关联到局域网设备 / 恢复自动关联'}
+        </button>
+      )}
     </div>
   )
 }
@@ -876,7 +1132,7 @@ function IconBtn({
   children,
 }: {
   title: string
-  onClick: () => void
+  onClick: (e: React.MouseEvent<HTMLButtonElement>) => void
   disabled?: boolean
   children: React.ReactNode
 }) {

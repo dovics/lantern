@@ -1,5 +1,5 @@
 import { Handle, Position, useViewport, type Node, type NodeProps } from '@xyflow/react'
-import { Check, Copy, EyeOff, History, Power, WifiOff } from 'lucide-react'
+import { Check, Copy, EyeOff, History, Link2, Power, Waypoints, WifiOff } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { Device } from '../api/types'
 import {
@@ -16,12 +16,19 @@ import {
   TAILNET_COLOR,
   typeHintText,
 } from '../lib/deviceMeta'
+import { linkAutoLabel } from '../lib/deviceLinks'
 
 const BAR_BTN =
   'nodrag nopan flex h-7 w-7 items-center justify-center rounded-full text-slate-300 transition-colors hover:bg-cyan-400/15 hover:text-cyan-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300/70'
 
 export interface DeviceNodeData extends Record<string, unknown> {
   device: Device
+  /**
+   * Combined topology: the linked tailnet record merged into this LAN device.
+   * When present the card shows Tailscale info (IP / OS / online) as a second
+   * network line while keeping the LAN record as the primary identity.
+   */
+  mergedTailnet?: Device
   highlighted?: boolean
   dimmed?: boolean
   /** increments whenever an SSE update touches this device to trigger a bump */
@@ -41,7 +48,7 @@ const HANDLES: { id: string; position: Position }[] = [
 ]
 
 export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
-  const { device, highlighted, dimmed, pulseKey } = data
+  const { device, mergedTailnet, highlighted, dimmed, pulseKey } = data
   // Zoom of the flow viewport; phones counter-scale the floating action bar so
   // its buttons stay finger-sized even when the graph is zoomed far out.
   const { zoom } = useViewport()
@@ -51,6 +58,7 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
   const online = device.online
   const [copied, setCopied] = useState(false)
   const [bump, setBump] = useState(false)
+  const merged = mergedTailnet ?? null
 
   // Pulse the card briefly whenever the backend pushes an update for it.
   useEffect(() => {
@@ -68,9 +76,13 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
   const OsIcon = osIcon(device.os)
   const typeHint = typeHintText(device)
   const extras = deviceExtras(device)
+  const mergedOs = merged ? osLabel(merged.os) : ''
+  const mergedOnline = merged ? merged.online : false
+  const linkInfo = merged && device.link ? linkAutoLabel(device.link.source) : ''
   const tooltip = [
     title,
     tailnet ? `Tailscale${osName ? ` · ${osName}` : ''}` : '',
+    merged ? `已关联 Tailscale${merged.ip ? ` ${merged.ip}` : ''}${mergedOs ? ` · ${mergedOs}` : ''}（${linkInfo || '关联'}）` : '',
     meta.label,
     manual ? '类型：手动指定' : typeHint ? `类型依据：${typeHint}` : '',
     extras.join(' · '),
@@ -106,13 +118,14 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
       data-online={online ? 'true' : 'false'}
       data-device-type={device.type}
       data-network={tailnet ? 'tailnet' : 'lan'}
+      data-merged-tailnet-id={merged ? merged.id : undefined}
     >
     <div
       className={[
         'lantern-node-ring relative rounded-2xl px-3.5 py-3 transition-all duration-300',
         online ? 'glass' : 'glass opacity-60 saturate-50',
         highlighted ? 'glow-border-cyan' : '',
-        tailnet ? 'ring-1 ring-teal-300/25' : '',
+        merged ? 'ring-1 ring-teal-300/35' : tailnet ? 'ring-1 ring-teal-300/25' : '',
         dimmed ? 'opacity-35' : '',
         bump ? 'scale-[1.04]' : highlighted ? 'scale-[1.02]' : '',
       ].join(' ')}
@@ -174,6 +187,16 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
               <OsIcon size={11} strokeWidth={2.1} />
             </span>
           )}
+          {merged && (
+            <span
+              className="absolute -top-1 -left-1 flex h-5 w-5 items-center justify-center rounded-full border border-teal-300/50 bg-ink-900 text-teal-200 shadow-[0_0_10px_-2px_rgba(45,212,191,0.8)]"
+              title={`已关联 Tailscale${mergedOs ? ` · ${mergedOs}` : ''}${merged.ip ? ` · ${merged.ip}` : ''}`}
+              aria-label={`已关联 Tailscale${mergedOs ? ` ${mergedOs}` : ''}`}
+              data-testid="node-merged-tailscale-badge"
+            >
+              <Waypoints size={11} strokeWidth={2.1} />
+            </span>
+          )}
           {/* Online/offline status dot */}
           <span
             className={[
@@ -208,6 +231,16 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
                 Tailscale
               </span>
             )}
+            {merged && (
+              <span
+                className="inline-flex shrink-0 items-center gap-0.5 rounded bg-teal-400/15 px-1.5 py-px text-[9.5px] font-semibold text-teal-200"
+                title={`已关联 Tailscale 节点${mergedOs ? ` · ${mergedOs}` : ''}${merged.tailnet_dns_name ? ` · ${merged.tailnet_dns_name}` : ''}${linkInfo ? ` · ${linkInfo}` : ''}`}
+                style={{ boxShadow: `inset 0 0 0 1px ${TAILNET_COLOR}40` }}
+                data-testid="node-merged-tailscale-tag"
+              >
+                <Waypoints size={9} /> Tailscale
+              </span>
+            )}
             {manual && (
               <span
                 className="shrink-0 rounded bg-cyan-400/15 px-1.5 py-px text-[9.5px] font-medium text-cyan-100"
@@ -234,6 +267,25 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
               {device.tailnet_dns_name}
             </div>
           ) : null}
+          {merged && (
+            <div
+              className="mt-0.5 flex items-center gap-1.5 truncate text-[10.5px]"
+              title={`Tailscale${mergedOs ? ` · ${mergedOs}` : ''}${merged.tailnet_dns_name ? ` · ${merged.tailnet_dns_name}` : ''}${linkInfo ? ` · ${linkInfo}` : ''}`}
+              data-testid="node-merged-tailnet-line"
+            >
+              <Link2 size={10} className="shrink-0 text-teal-300/80" />
+              <span className="truncate font-mono text-teal-200/85">{merged.ip || '—'}</span>
+              {mergedOs && <span className="shrink-0 text-slate-500">{mergedOs}</span>}
+              <span
+                className={[
+                  'shrink-0 rounded px-1 py-px text-[9px]',
+                  mergedOnline ? 'bg-emerald-400/12 text-emerald-300' : 'bg-slate-500/15 text-slate-400',
+                ].join(' ')}
+              >
+                {mergedOnline ? '在线' : '离线'}
+              </span>
+            </div>
+          )}
           <div className="truncate text-[10.5px] text-slate-500">
             {tailnet
               ? [osName, device.exit_node ? 'Exit Node' : '', device.tags?.join(' ')]

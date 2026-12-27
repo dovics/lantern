@@ -556,3 +556,39 @@ export async function updateBoard(id: number, patch: BoardInput): Promise<Topolo
 export async function deleteBoard(id: number): Promise<void> {
   await request(`/api/topology/boards/${encodeURIComponent(String(id))}`, { method: 'DELETE' })
 }
+
+// --- Phase 5: LAN ↔ Tailscale device links ---
+
+import type { DeviceLinkUpdateInput, DeviceLinkUpdateResponse, DeviceLinksResponse } from './types'
+
+export type { DeviceLinkUpdateInput }
+
+/**
+ * GET /api/device-links — all links between LAN and tailnet devices.
+ * Optional backend feature: 404/501 (or a non-object payload) means the
+ * endpoint is not implemented yet; callers should treat that as "no links UI"
+ * (p2Request throws an ApiError with status 404 / the backend status).
+ */
+export async function fetchDeviceLinks(): Promise<DeviceLinksResponse> {
+  const data = await p2Request<DeviceLinksResponse>('/api/device-links')
+  const links = Array.isArray(data?.links) ? data.links : []
+  return { links, count: data?.count ?? links.length }
+}
+
+/**
+ * POST /api/device-links — manually link / unlink / restore auto linking.
+ * Throws ApiError on 400/404/503 with the backend `error` message.
+ */
+export async function updateDeviceLink(input: DeviceLinkUpdateInput): Promise<DeviceLinkUpdateResponse> {
+  const body: Record<string, number | string> = { action: input.action }
+  if (input.lan_device_id != null) body.lan_device_id = input.lan_device_id
+  if (input.tailnet_device_id != null) body.tailnet_device_id = input.tailnet_device_id
+  const data = await request<DeviceLinkUpdateResponse>('/api/device-links', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+  if (data == null || typeof data !== 'object') {
+    throw new ApiError(404, '设备关联接口尚未提供', undefined)
+  }
+  return data
+}

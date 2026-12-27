@@ -59,6 +59,79 @@ export interface Device {
   tags?: string[]
   /** Legacy alias kept for older frontend drafts; prefer tailnet_id. */
   tailnet_node_id?: string
+  // --- Phase 5: LAN ↔ Tailscale device links (optional; older backends omit) ---
+  /** Raw Tailscale CurAddr of a tailnet node, e.g. "192.168.1.49:41641". */
+  cur_addr?: string
+  /** Present only while this device is linked to its counterpart on the other network. */
+  link?: DeviceLink
+  /** True for a tailnet device whose automatic link was manually unlinked (auto-link blocked). */
+  link_blocked?: boolean
+}
+
+export type DeviceLinkSource = 'auto_cur_addr' | 'auto_hostname' | 'auto_similar' | 'manual'
+export type DeviceLinkConfidence = 'strong' | 'weak'
+
+/** Compact summary of the linked counterpart embedded in `Device.link`. */
+export interface DeviceLinkPeer {
+  id: number
+  network?: 'lan' | 'tailnet' | string
+  ip: string
+  mac?: string
+  hostname: string
+  name: string
+  online: boolean
+  os?: string
+  type: DeviceType
+}
+
+/** Embedded link info on a linked `Device` (both sides carry the other's summary). */
+export interface DeviceLink {
+  id: number
+  source: DeviceLinkSource | string
+  confidence: DeviceLinkConfidence | string
+  reason: string
+  linked_device_id: number
+  linked_device: DeviceLinkPeer
+}
+
+/** Row of GET /api/device-links. */
+export interface DeviceLinkRecord {
+  id?: number
+  lan_device_id: number
+  tailnet_device_id: number
+  source: DeviceLinkSource | string
+  confidence: DeviceLinkConfidence | string
+  reason: string
+  manual_blocked?: boolean
+  created_at?: number
+  updated_at?: number
+}
+
+export interface DeviceLinksResponse {
+  links: DeviceLinkRecord[]
+  count: number
+}
+
+export type DeviceLinkAction = 'link' | 'unlink' | 'auto'
+
+export interface DeviceLinkUpdateInput {
+  /** Required for link/unlink; optional (single-id auto) for auto. */
+  lan_device_id?: number
+  tailnet_device_id?: number
+  action: DeviceLinkAction
+}
+
+export interface DeviceLinkUpdateResponse {
+  ok?: boolean
+  action?: string
+  link?: DeviceLinkRecord | null
+  /** unlink: true when auto re-linking is blocked for the pair. */
+  manual_blocked?: boolean
+  /** unlink: the manual_blocked row written for the pair. */
+  block?: DeviceLinkRecord
+  links?: DeviceLinkRecord[]
+  count?: number
+  error?: string
 }
 
 /** `capabilities.tailscale` from /api/health and /api/system (optional enhancement). */
@@ -356,7 +429,7 @@ export interface WolResult {
 }
 
 export interface LanternEvent {
-  type: 'notification' | 'device' | 'scan' | 'public_ip' | 'upnp' | 'heartbeat' | 'hello' | string
+  type: 'notification' | 'device' | 'device_link' | 'scan' | 'public_ip' | 'upnp' | 'heartbeat' | 'hello' | string
   payload?: unknown
   at: number
 }
