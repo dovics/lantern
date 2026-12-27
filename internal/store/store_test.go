@@ -513,7 +513,7 @@ func TestMigration0004PreservesExistingData(t *testing.T) {
 	if _, err := st.DB().Exec(`DROP INDEX idx_devices_network`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.DB().Exec(`DELETE FROM schema_migrations WHERE version IN (4, 5, 6)`); err != nil {
+	if _, err := st.DB().Exec(`DELETE FROM schema_migrations WHERE version IN (4, 5, 6, 10)`); err != nil {
 		t.Fatal(err)
 	}
 	// Simulate a v3 devices table: rebuild without the 0004 columns.
@@ -571,8 +571,8 @@ func TestMigration0004PreservesExistingData(t *testing.T) {
 	if err := st2.DB().QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 9 {
-		t.Fatalf("schema version = %d, want 9", version)
+	if version != 10 {
+		t.Fatalf("schema version = %d, want 10", version)
 	}
 	got, err := st2.GetDevice(ctx, lan.ID)
 	if err != nil {
@@ -799,7 +799,7 @@ func TestMigration0005UpgradesTailnet0004DB(t *testing.T) {
 	if _, err := st.DB().Exec(`PRAGMA foreign_keys = ON`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.DB().Exec(`DELETE FROM schema_migrations WHERE version IN (5, 6)`); err != nil {
+	if _, err := st.DB().Exec(`DELETE FROM schema_migrations WHERE version IN (5, 6, 10)`); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Close(); err != nil {
@@ -816,8 +816,8 @@ func TestMigration0005UpgradesTailnet0004DB(t *testing.T) {
 	if err := st2.DB().QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 9 {
-		t.Fatalf("schema version = %d, want 9", version)
+	if version != 10 {
+		t.Fatalf("schema version = %d, want 10", version)
 	}
 	gotLAN, err := st2.GetDevice(ctx, lan.ID)
 	if err != nil {

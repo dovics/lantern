@@ -128,6 +128,14 @@ func (s *Service) enrichDevices(ctx context.Context) {
 			}
 		}
 	}
+	// Hostnames learned by reverse DNS / NetBIOS can create or remove
+	// hostname-based associations; recompute under ingestMu (enrichDevices is
+	// called from runScan, which does not hold ingestMu).
+	s.ingestMu.Lock()
+	if err := s.recomputeLinksLocked(ctx); err != nil {
+		s.log.Warn("recompute device links after enrich failed", "err", err)
+	}
+	s.ingestMu.Unlock()
 }
 
 // pickHTTPHint chooses the most informative HTTP hint (preferring a port with

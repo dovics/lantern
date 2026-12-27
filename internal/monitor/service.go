@@ -787,6 +787,16 @@ func (s *Service) runScan(ctx context.Context, trigger string) (scanResult, erro
 	s.setScanPhase("classify")
 	s.enrichDevices(ctx)
 
+	// Final association pass after the whole discovery scan (tailnet sync and
+	// enrich already recompute; this covers observations that did not flip
+	// online/IP/created state, e.g. a device that appeared with a new hostname
+	// and was already online).
+	s.ingestMu.Lock()
+	if lerr := s.recomputeLinksLocked(ctx); lerr != nil {
+		s.log.Warn("recompute device links after scan failed", "err", lerr)
+	}
+	s.ingestMu.Unlock()
+
 	if recordings == 0 {
 		s.log.Info("scan finished with no observations", "trigger", trigger, "duration_ms", res.Duration.Milliseconds())
 	}
@@ -1182,6 +1192,13 @@ func (s *Service) ingest(ctx context.Context, obs scanner.Observation, res *scan
 				reason = "ip_change"
 			}
 			s.broadcastDeviceEvent(updated, reason)
+		}
+	}
+	// A new LAN device, an IP change or an online transition can create,
+	// move or clear a LAN <-> Tailnet association (we already hold ingestMu).
+	if created || ipChanged || onlineFlipped {
+		if lerr := s.recomputeLinksLocked(ctx); lerr != nil {
+			s.log.Warn("recompute device links after ingest failed", "err", lerr)
 		}
 	}
 	return nil

@@ -257,6 +257,12 @@ func (s *Service) applyConfirm(ctx context.Context, d scanner.Device, method str
 			"上线 · "+d.IP+" · 来源 "+method, "", now.Unix())
 		s.broadcastDeviceEvent(updated, "online")
 		s.log.Info("device online", "mac", d.MAC, "ip", d.IP, "method", method)
+		// Online state is a tie-breaker for ambiguous hostname matches.
+		s.ingestMu.Lock()
+		if lerr := s.recomputeLinksLocked(ctx); lerr != nil {
+			s.log.Warn("recompute device links after online failed", "err", lerr)
+		}
+		s.ingestMu.Unlock()
 	}
 }
 
