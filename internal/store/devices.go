@@ -42,6 +42,9 @@ func (s *Store) ListDevices(ctx context.Context) ([]scanner.Device, error) {
 	if err := s.attachLinks(ctx, devices); err != nil {
 		return nil, err
 	}
+	if err := s.attachMerges(ctx, devices); err != nil {
+		return nil, err
+	}
 	return devices, nil
 }
 
@@ -60,10 +63,15 @@ func (s *Store) GetDevice(ctx context.Context, id int64) (scanner.Device, error)
 	return s.withLinks(ctx, d)
 }
 
-// withLinks returns d with Link/LinkBlocked filled from device_links.
+// withLinks returns d with Link/LinkBlocked filled from device_links and the
+// merge view fields (MergedInto/MergedDevices/MergeBlocked/GroupOnline)
+// filled from device_merges.
 func (s *Store) withLinks(ctx context.Context, d scanner.Device) (scanner.Device, error) {
 	list := []scanner.Device{d}
 	if err := s.attachLinks(ctx, list); err != nil {
+		return scanner.Device{}, err
+	}
+	if err := s.attachMerges(ctx, list); err != nil {
 		return scanner.Device{}, err
 	}
 	return list[0], nil

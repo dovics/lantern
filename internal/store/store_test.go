@@ -571,8 +571,8 @@ func TestMigration0004PreservesExistingData(t *testing.T) {
 	if err := st2.DB().QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 10 {
-		t.Fatalf("schema version = %d, want 10", version)
+	if version != 11 {
+		t.Fatalf("schema version = %d, want 11", version)
 	}
 	got, err := st2.GetDevice(ctx, lan.ID)
 	if err != nil {
@@ -816,8 +816,8 @@ func TestMigration0005UpgradesTailnet0004DB(t *testing.T) {
 	if err := st2.DB().QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 10 {
-		t.Fatalf("schema version = %d, want 10", version)
+	if version != 11 {
+		t.Fatalf("schema version = %d, want 11", version)
 	}
 	gotLAN, err := st2.GetDevice(ctx, lan.ID)
 	if err != nil {

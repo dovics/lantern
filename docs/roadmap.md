@@ -102,3 +102,14 @@
 - 底层仍是两条设备记录（LAN MAC 键 + tailnet_id 键），后端 `device_links`（迁移 0010）+ `internal/links` 纯算法自动关联：`cur_addr` 直连私网 IP 与 LAN IP 一致（strong）> 主机名规范化相等（strong）> 保守相似（weak，前缀/后缀边界且长度 ≥6）；排除网关，同名多候选按真实 OUI MAC > 在线 > 最近在线，仍并列则宁缺毋滥；手动 link/unlink/auto 覆盖（`GET/POST /api/device-links`），`Device` 新增 `cur_addr`/`link`/`link_blocked`，SSE `device` 事件 reason `link_change`/`cur_addr`。
 - 前端：内置默认 tab「组合拓扑」（LAN + Tailscale 同画布，关联对合并为一个节点）、设备列表合并行、节点/行右键（触摸长按）菜单解除关联/恢复自动关联/手动关联到局域网设备；旧后端缺字段时优雅降级；保留原「局域网拓扑」「Tailscale 拓扑」tab。
 - x99 实测：恰好 2 对自动关联（MacBook Air：直连地址 192.168.1.49；dev-tm1604：主机名一致），无误关联；Go 测试 291 项通过，web build 通过，Playwright 实测 UI↔API 链路与 360px 移动端无溢出。
+
+---
+
+## 2026-12-28 增量：随机 MAC 重复设备自动识别与合并（后端）
+
+实现与契约见 `docs/device-merge-notes.md`（分支 `lantern-dev/macmerge-backend`，只改 Go 后端/迁移/docs/测试，不改 `web/`）：
+
+- 底层 `devices` 行不删除（每条 MAC 照常采集/探活/历史）；新增迁移 `0011_device_merges.sql`（`device_merges` 表：星形 primary ← merged，`manual_blocked` 记录手动拆分）与 `internal/merge` 纯函数算法：只针对 LAN 非网关设备，要求至少一方随机 MAC、至少一方 Apple；证据优先级 `model_hostname`(strong) > `hostname_services`(strong) > `model_services`(weak) > `hostname`(weak)，双方模型都有意义且不等时拒绝；随机 MAC 设备按唯一核心归属（并列歧义不合并，宁缺勿滥），同一核心可吸附多个随机 MAC。
+- 自动重算在 `enrichDevices`/`runScan`/`ingest`（创建/IP/在线/身份变化）/上线/离线翻转/`syncTailnet` 末尾与启动时触发；保留 manual link 与 manual 拆分（blocked）。
+- API：`GET/POST /api/device-merges`（`link`/`unlink`/`auto`）；`Device` 新增 `merged_into`/`merged_devices`（摘要含 `merge_source`/`merge_confidence`/`merge_reason`/`has_tailnet_link`/`linked_tailnet_device`）/`merge_blocked`/`group_online`；SSE 复用 `device` 事件 `reason:"merge_change"`；CSV 导出追加 `merged_into,merged_device_ids,merge_sources,group_online,merge_blocked`。
+- x99 实测：真实快照 v10→v11 平滑升级，自动结果恰好 2 组（iPad Pro 3←21 `auto_model_hostname`、MacBook Air 22←9 `auto_hostname_services`），其余随机 MAC、网关、tailnet 均不参与；手动 link/unlink/auto、blocked 持久化、SSE、CSV/JSON 导出均验证；Go 测试 318 项通过。

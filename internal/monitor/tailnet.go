@@ -181,6 +181,9 @@ func (s *Service) syncTailnet(ctx context.Context) error {
 	if rerr := s.recomputeLinksLocked(ctx); rerr != nil {
 		s.log.Warn("recompute device links after tailnet sync failed", "err", rerr)
 	}
+	if merr := s.recomputeMergesLocked(ctx); merr != nil {
+		s.log.Warn("recompute device merges after tailnet sync failed", "err", merr)
+	}
 	s.ingestMu.Unlock()
 	s.tailnetBaselineDone = true
 

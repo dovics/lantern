@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -477,6 +478,12 @@ func (s *Service) Start(ctx context.Context) error {
 		}()
 	} else {
 		s.policy.EndBaseline()
+		// No startup scan: still recompute automatic LAN duplicate merge
+		// groups once so a freshly upgraded database gets its groups without
+		// waiting for the next manual scan.
+		if merr := s.RecomputeMerges(runCtx); merr != nil && runCtx.Err() == nil {
+			s.log.Warn("startup recompute device merges failed", "err", merr)
+		}
 	}
 	return nil
 }
@@ -794,6 +801,9 @@ func (s *Service) runScan(ctx context.Context, trigger string) (scanResult, erro
 	s.ingestMu.Lock()
 	if lerr := s.recomputeLinksLocked(ctx); lerr != nil {
 		s.log.Warn("recompute device links after scan failed", "err", lerr)
+	}
+	if merr := s.recomputeMergesLocked(ctx); merr != nil {
+		s.log.Warn("recompute device merges after scan failed", "err", merr)
 	}
 	s.ingestMu.Unlock()
 
@@ -1143,6 +1153,9 @@ func (s *Service) ingest(ctx context.Context, obs scanner.Observation, res *scan
 
 	// Identity update (IP/hostname/vendor/type/services/gateway).
 	isGW := isGateway
+	identityChanged := !created && (obs.Hostname != "" && !equalFoldHost(obs.Hostname, dev.Hostname)) ||
+		(!created && obs.Model != "" && obs.Model != dev.Model) ||
+		(!created && hasNewService(dev.Services, obs.Services))
 	if err := s.opts.Store.UpdateDeviceIdentity(ctx, dev.ID, store.DeviceIdentity{
 		IP: obs.IP, Hostname: obs.Hostname, Vendor: vendor, Type: devType,
 		Services: obs.Services, IsGateway: &isGW, Model: obs.Model,
@@ -1199,6 +1212,14 @@ func (s *Service) ingest(ctx context.Context, obs scanner.Observation, res *scan
 	if created || ipChanged || onlineFlipped {
 		if lerr := s.recomputeLinksLocked(ctx); lerr != nil {
 			s.log.Warn("recompute device links after ingest failed", "err", lerr)
+		}
+	}
+	// Duplicate-device merge evidence lives in hostname/model/services, so a
+	// learned identity change (not just create/IP/online) can create or change
+	// a merge group.
+	if created || ipChanged || onlineFlipped || identityChanged {
+		if merr := s.recomputeMergesLocked(ctx); merr != nil {
+			s.log.Warn("recompute device merges after ingest failed", "err", merr)
 		}
 	}
 	return nil
@@ -1296,6 +1317,25 @@ func defaultSource(s string) string {
 		return "unknown"
 	}
 	return s
+}
+
+// hasNewService reports whether added contains a service label not present in
+// existing (case-insensitive).
+func hasNewService(existing, added []string) bool {
+	if len(added) == 0 {
+		return false
+	}
+	have := map[string]bool{}
+	for _, e := range existing {
+		have[strings.ToLower(strings.TrimSpace(e))] = true
+	}
+	for _, a := range added {
+		a = strings.ToLower(strings.TrimSpace(a))
+		if a != "" && !have[a] {
+			return true
+		}
+	}
+	return false
 }
 
 func timeFromUnix(sec int64) time.Time {
