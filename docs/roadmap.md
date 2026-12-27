@@ -92,3 +92,13 @@
 - "重议原 C/D 组剩余想法"：C（安全嗅觉）与 D（自动化出口）核心均已纳入本轮；剩余扩展想法（如外部公网探测回调、更多通知渠道等）后续按需再议。
 
 **整体状态**：Phase 0/1/2/3 路线图功能全部完成；仅 Phase 1 的 7 天连续稳定性观察仍在计时（待主人更新 18080 镜像到最新 main 后建议重新起算）。
+
+---
+
+## 2026-12-27 增量：LAN ↔ Tailscale 自动合并 + 组合拓扑页
+
+实现与契约见 `docs/device-links-notes.md`（后端 `links-backend` + 前端 `links-frontend`，main `73ef7cb`）：
+
+- 底层仍是两条设备记录（LAN MAC 键 + tailnet_id 键），后端 `device_links`（迁移 0010）+ `internal/links` 纯算法自动关联：`cur_addr` 直连私网 IP 与 LAN IP 一致（strong）> 主机名规范化相等（strong）> 保守相似（weak，前缀/后缀边界且长度 ≥6）；排除网关，同名多候选按真实 OUI MAC > 在线 > 最近在线，仍并列则宁缺毋滥；手动 link/unlink/auto 覆盖（`GET/POST /api/device-links`），`Device` 新增 `cur_addr`/`link`/`link_blocked`，SSE `device` 事件 reason `link_change`/`cur_addr`。
+- 前端：内置默认 tab「组合拓扑」（LAN + Tailscale 同画布，关联对合并为一个节点）、设备列表合并行、节点/行右键（触摸长按）菜单解除关联/恢复自动关联/手动关联到局域网设备；旧后端缺字段时优雅降级；保留原「局域网拓扑」「Tailscale 拓扑」tab。
+- x99 实测：恰好 2 对自动关联（MacBook Air：直连地址 192.168.1.49；dev-tm1604：主机名一致），无误关联；Go 测试 291 项通过，web build 通过，Playwright 实测 UI↔API 链路与 360px 移动端无溢出。
