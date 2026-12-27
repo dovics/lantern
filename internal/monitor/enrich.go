@@ -135,6 +135,9 @@ func (s *Service) enrichDevices(ctx context.Context) {
 	if err := s.recomputeLinksLocked(ctx); err != nil {
 		s.log.Warn("recompute device links after enrich failed", "err", err)
 	}
+	if err := s.recomputeMergesLocked(ctx); err != nil {
+		s.log.Warn("recompute device merges after enrich failed", "err", err)
+	}
 	s.ingestMu.Unlock()
 }
 

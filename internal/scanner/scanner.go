@@ -94,6 +94,19 @@ type Device struct {
 	// counterpart (or the pair was manually unlinked); informational.
 	LinkBlocked bool `json:"link_blocked,omitempty"`
 
+	// MergedInto is set on a secondary LAN device that is automatically or
+	// manually merged into a primary duplicate device (its primary's id).
+	MergedInto int64 `json:"merged_into,omitempty"`
+	// MergedDevices is set on a primary device: the summaries of every
+	// secondary device merged into it.
+	MergedDevices []MergeDeviceSummary `json:"merged_devices,omitempty"`
+	// MergeBlocked is true when the device is part of a manual "unlink"
+	// (manual_blocked) pair that forbids automatic re-merging.
+	MergeBlocked bool `json:"merge_blocked,omitempty"`
+	// GroupOnline is true for any member of a merge group (primary or
+	// secondary) when at least one member of the group is online.
+	GroupOnline bool `json:"group_online,omitempty"`
+
 	// TypeReason is a short Chinese explanation of the current type (e.g.
 	// "62078 端口（苹果设备同步服务）"). Empty when no evidence exists.
 	TypeReason string `json:"type_reason,omitempty"`
