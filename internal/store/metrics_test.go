@@ -248,7 +248,7 @@ func TestMigration0006UpgradesV5DBWithData(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := st.DB().Exec(`DELETE FROM schema_migrations WHERE version = 6`); err != nil {
+	if _, err := st.DB().Exec(`DELETE FROM schema_migrations WHERE version IN (6, 10)`); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Close(); err != nil {
@@ -265,8 +265,8 @@ func TestMigration0006UpgradesV5DBWithData(t *testing.T) {
 	if err := st2.DB().QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 9 {
-		t.Fatalf("schema version = %d, want 9", version)
+	if version != 10 {
+		t.Fatalf("schema version = %d, want 10", version)
 	}
 	gotGW, err := st2.GetDevice(ctx, gw.ID)
 	if err != nil {

@@ -97,6 +97,15 @@ func (s *Server) handleCreateDevice(w http.ResponseWriter, r *http.Request) {
 	s.center.Broadcast(notify.Event{Type: notify.EventDevice, Payload: map[string]any{
 		"id": d.ID, "online": d.Online, "device": d, "reason": "create",
 	}})
+	if s.monitor != nil {
+		// A manually created LAN device may match an existing tailnet node.
+		if err := s.monitor.RecomputeLinks(r.Context()); err != nil {
+			s.log.Warn("recompute links after device create failed", "err", err)
+		}
+	}
+	if reloaded, gerr := s.store.GetDevice(r.Context(), d.ID); gerr == nil {
+		d = reloaded
+	}
 	writeJSON(w, http.StatusCreated, d)
 }
 
@@ -345,7 +354,9 @@ type exportDevice struct {
 // JSON (?format=json). CSV columns: mac,ip,hostname,name,note,vendor,type,
 // online,is_gateway,services,first_seen,last_seen,online_since,disconnects,
 // uptime_seconds,current_uptime_seconds,type_source,type_reason,model,open_ports,
-// network,tailnet_id,tailnet_dns_name,os,exit_node,tags.
+// network,tailnet_id,tailnet_dns_name,os,exit_node,tags,cur_addr,
+// linked_device_id,link_source,link_confidence,link_reason.
+// JSON export embeds scanner.Device, so cur_addr/link/link_blocked are included.
 func (s *Server) handleExportDevices(w http.ResponseWriter, r *http.Request) {
 	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
 	if format == "" {
@@ -384,6 +395,7 @@ func (s *Server) handleExportDevices(w http.ResponseWriter, r *http.Request) {
 			"uptime_seconds", "current_uptime_seconds", "type_source",
 			"type_reason", "model", "open_ports",
 			"network", "tailnet_id", "tailnet_dns_name", "os", "exit_node", "tags",
+			"cur_addr", "linked_device_id", "link_source", "link_confidence", "link_reason",
 		})
 		for _, d := range devices {
 			svcs, _ := json.Marshal(d.Services)
@@ -392,6 +404,11 @@ func (s *Server) handleExportDevices(w http.ResponseWriter, r *http.Request) {
 				ports = []byte("[]")
 			}
 			tags, _ := json.Marshal(nonNilStrings(d.Tags))
+			linkedID, linkSource, linkConfidence, linkReason := "", "", "", ""
+			if d.Link != nil {
+				linkedID = strconv.FormatInt(d.Link.LinkedDeviceID, 10)
+				linkSource, linkConfidence, linkReason = d.Link.Source, d.Link.Confidence, d.Link.Reason
+			}
 			_ = cw.Write([]string{
 				d.MAC, d.IP, d.Hostname, d.Name, d.Note, d.Vendor, string(d.Type),
 				strconv.FormatBool(d.Online), strconv.FormatBool(d.IsGateway),
@@ -401,6 +418,7 @@ func (s *Server) handleExportDevices(w http.ResponseWriter, r *http.Request) {
 				d.TypeSource, d.TypeReason, d.Model, string(ports),
 				d.Network, d.TailnetID, d.TailnetDNSName, d.OS,
 				strconv.FormatBool(d.ExitNode), string(tags),
+				d.CurAddr, linkedID, linkSource, linkConfidence, linkReason,
 			})
 		}
 		cw.Flush()

@@ -82,6 +82,17 @@ type Device struct {
 	ExitNode bool `json:"exit_node,omitempty"`
 	// Tags are the Tailscale ACL tags of the node.
 	Tags []string `json:"tags,omitempty"`
+	// CurAddr is the raw Tailscale CurAddr of a tailnet node (for example
+	// "192.168.1.49:41641" for a LAN-direct connection or "" for relay).
+	// Only tailnet devices carry it.
+	CurAddr string `json:"cur_addr,omitempty"`
+	// Link is the computed association with the linked LAN/tailnet device
+	// (see docs/device-links-notes.md). Nil when the device is not linked or
+	// the user manually unlinked it.
+	Link *DeviceLinkView `json:"link,omitempty"`
+	// LinkBlocked is true when the user manually unlinked this device from a
+	// counterpart (or the pair was manually unlinked); informational.
+	LinkBlocked bool `json:"link_blocked,omitempty"`
 
 	// TypeReason is a short Chinese explanation of the current type (e.g.
 	// "62078 端口（苹果设备同步服务）"). Empty when no evidence exists.
