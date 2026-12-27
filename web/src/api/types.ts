@@ -66,6 +66,83 @@ export interface Device {
   link?: DeviceLink
   /** True for a tailnet device whose automatic link was manually unlinked (auto-link blocked). */
   link_blocked?: boolean
+  // --- Phase 6: duplicate LAN devices (random MAC) auto-merge (optional; older backends omit) ---
+  /** Secondary LAN device: id of the primary device this record is merged into. */
+  merged_into?: number
+  /**
+   * Primary LAN device: summaries of every secondary device merged into it.
+   * Summaries intentionally omit `link` / `merged_devices` (no recursion).
+   */
+  merged_devices?: DeviceSummary[]
+  /** True when this device is involved in a user manual split (auto-merge blocked). */
+  merge_blocked?: boolean
+  /** Aggregated online state: true when any device in the merge group is online. */
+  group_online?: boolean
+  /** Tolerated optional merge metadata (older/alternate backends may put it on the record). */
+  merge_source?: string
+  merge_confidence?: string
+  merge_reason?: string
+}
+
+/** Compact summary of a merged LAN member embedded in `primary.merged_devices`. */
+export interface DeviceSummary {
+  id: number
+  network?: 'lan' | 'tailnet' | string
+  ip: string
+  mac?: string
+  hostname: string
+  name: string
+  online: boolean
+  os?: string
+  type: DeviceType
+  vendor?: string
+  model?: string
+  services?: string[]
+  merge_source?: string
+  merge_confidence?: string
+  merge_reason?: string
+  has_tailnet_link?: boolean
+  /** Compact summary of the tailnet node linked to this member (when has_tailnet_link). */
+  linked_tailnet_device?: DeviceLinkPeer
+}
+
+/** Row of GET /api/device-merges. */
+export interface DeviceMerge {
+  id?: number
+  primary_device_id: number
+  merged_device_id: number
+  source: string
+  confidence: string
+  reason: string
+  manual_blocked?: boolean
+  created_at?: number
+  updated_at?: number
+}
+
+export interface DeviceMergesResponse {
+  merges: DeviceMerge[]
+  count: number
+}
+
+export type DeviceMergeAction = 'link' | 'unlink' | 'auto'
+
+export interface DeviceMergeUpdateInput {
+  primary_device_id?: number
+  merged_device_id?: number
+  action: DeviceMergeAction
+}
+
+export interface DeviceMergeUpdateResponse {
+  ok?: boolean
+  action?: string
+  /** Tolerate either singular naming for the affected merge row. */
+  merge?: DeviceMerge | null
+  merged?: DeviceMerge | null
+  manual_blocked?: boolean
+  block?: DeviceMerge
+  merges?: DeviceMerge[]
+  count?: number
+  error?: string
 }
 
 export type DeviceLinkSource = 'auto_cur_addr' | 'auto_hostname' | 'auto_similar' | 'manual'

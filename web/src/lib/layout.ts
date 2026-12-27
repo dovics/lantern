@@ -12,6 +12,10 @@ export const TAILNET_HUB_H = 112
 export const TAILNET_DEVICE_H = 172
 /** Measured height of a LAN node merged with a linked tailnet device (extra Tailscale line). */
 export const COMBINED_MERGED_H = 178
+/** LAN node representing a merge group (extra random-MAC / multi-IP line). */
+export const MERGED_GROUP_H = 170
+/** LAN node with both merged random-MAC members and a linked tailnet record. */
+export const COMBINED_MERGED_GROUP_H = 194
 
 export type LayoutMode = 'radial' | 'ring' | 'grid'
 
@@ -60,12 +64,14 @@ function toResult(
   centres: Record<number, { x: number; y: number }>,
   routes?: Record<number, Point[]>,
   nodeH: number = NODE_H,
+  heights?: Record<number, number>,
 ): LayoutResult {
   const positions: Record<number, { x: number; y: number }> = {}
   for (const key of Object.keys(centres)) {
     const id = Number(key)
     const c = centres[id]
-    positions[id] = { x: Math.round(c.x - NODE_W / 2), y: Math.round(c.y - nodeH / 2) }
+    const h = heights?.[id] ?? nodeH
+    positions[id] = { x: Math.round(c.x - NODE_W / 2), y: Math.round(c.y - h / 2) }
   }
   return routes ? { positions, centres, routes } : { positions, centres }
 }
@@ -221,14 +227,14 @@ function dedupePoints(pts: Point[]): Point[] {
 }
 
 /** Builds a grid spec and assigns cells: hub at the centre cell, satellites fill the rest. */
-function buildGrid(satellites: Device[], hubId: number | null): GridSpec {
+function buildGrid(satellites: Device[], hubId: number | null, maxH: number = NODE_H): GridSpec {
   const total = satellites.length + (hubId != null ? 1 : 0)
   const cols = Math.max(1, Math.ceil(Math.sqrt(Math.max(1, total) * 1.55)))
   const rows = Math.max(1, Math.ceil(total / cols))
   const gapX = NODE_W + 56
-  // Extra vertical room: nodes can grow ~1 line taller (classification hint)
-  // and the hover quick-action bar floats just below each card.
-  const gapY = NODE_H + 86
+  // Extra vertical room: nodes can grow ~1 line taller (classification hint,
+  // merged-member line) and the hover quick-action bar floats just below each card.
+  const gapY = Math.max(NODE_H + 86, maxH + 64)
   const centreCol = Math.floor((cols - 1) / 2)
   // Bias the centre cell to the middle row so the gateway sits visually centred.
   const centreRow = hubId != null ? Math.floor((rows - 1) / 2) : -1
@@ -254,15 +260,21 @@ function buildGrid(satellites: Device[], hubId: number | null): GridSpec {
  * - grid: gateway in the centre cell; other devices fill the remaining cells
  *   and edges are routed orthogonally through the gutters (`routes`).
  */
-export function layoutDevices(devices: Device[], mode: LayoutMode): LayoutResult {
+export function layoutDevices(
+  devices: Device[],
+  mode: LayoutMode,
+  opts: { heights?: Record<number, number> } = {},
+): LayoutResult {
+  const heights = opts.heights ?? {}
+  const maxH = Math.max(NODE_H, ...Object.values(heights))
   const centres: Record<number, { x: number; y: number }> = {}
-  if (devices.length === 0) return toResult(centres)
+  if (devices.length === 0) return toResult(centres, undefined, NODE_H, heights)
 
   const gateway = devices.find((d) => d.is_gateway)
   const satellites = gateway ? devices.filter((d) => d.id !== gateway.id) : devices
 
   if (mode === 'grid') {
-    const spec = buildGrid(satellites, gateway ? gateway.id : null)
+    const spec = buildGrid(satellites, gateway ? gateway.id : null, maxH)
     if (gateway) centres[gateway.id] = gridCellCentre(spec.centre.col, spec.centre.row, spec)
     satellites.forEach((d) => {
       const cell = spec.cellOf.get(d.id)
@@ -275,12 +287,12 @@ export function layoutDevices(devices: Device[], mode: LayoutMode): LayoutResult
         if (r.length >= 2) routes[d.id] = r
       }
     }
-    return toResult(centres, routes)
+    return toResult(centres, routes, NODE_H, heights)
   }
 
   if (!gateway && satellites.length === 1) {
     centres[satellites[0].id] = { x: 0, y: 0 }
-    return toResult(centres)
+    return toResult(centres, undefined, NODE_H, heights)
   }
 
   if (gateway) centres[gateway.id] = { x: 0, y: 0 }
@@ -291,7 +303,7 @@ export function layoutDevices(devices: Device[], mode: LayoutMode): LayoutResult
   satellites.forEach((d, i) => {
     centres[d.id] = points[i] ?? { x: 0, y: 0 }
   })
-  return toResult(centres)
+  return toResult(centres, undefined, NODE_H, heights)
 }
 
 /**
@@ -379,8 +391,14 @@ export function layoutCombinedDevices(
 ): CombinedLayoutResult {
   const includeHub = opts.includeHub ?? true
   const heights = opts.heights ?? {}
+  if (includeHub && tailnetDevices.length === 0) {
+    // LAN-only combined view (Tailscale unavailable): still use the plain LAN
+    // layout, honouring taller merge-group cards and padding the card height.
+    const base = layoutDevices(lanDevices, mode, { heights })
+    return { ...base, hub: { x: 0, y: 0 }, gatewayCentre: null }
+  }
   if (!includeHub) {
-    const base = layoutDevices(lanDevices, mode)
+    const base = layoutDevices(lanDevices, mode, { heights })
     return { ...base, hub: { x: 0, y: 0 }, gatewayCentre: null }
   }
 
@@ -404,7 +422,8 @@ export function layoutCombinedDevices(
     const cols = Math.max(1, Math.ceil(Math.sqrt(Math.max(1, total) * 1.55)))
     const rows = Math.max(1, Math.ceil(total / cols))
     const gapX = NODE_W + 56
-    const gapY = NODE_H + 86
+    const maxH = Math.max(NODE_H, ...Object.values(heights))
+    const gapY = Math.max(NODE_H + 86, maxH + 64)
     const centreRow = Math.floor((rows - 1) / 2)
     const gwCol = Math.floor((cols - 1) / 2)
     const gatewayCell = gateway ? { col: gwCol, row: centreRow } : null
@@ -497,12 +516,12 @@ export function layoutCombinedDevices(
   if (gateway && gatewayCentre) centres[gateway.id] = gatewayCentre
 
   const lanBase = gatewayCentre ?? { x: 0, y: -Math.round(gap / 2) }
-  const lanPoints = fanPoints(lanSatellites.length, -1, spacing, minRadius, 195)
+  const lanPoints = fanPoints(lanSatellites.length, -1, spacing, minRadius, 210)
   lanSatellites.forEach((d, i) => {
     const p = lanPoints[i] ?? { x: 0, y: 0 }
     centres[d.id] = { x: lanBase.x + p.x, y: lanBase.y + p.y }
   })
-  const tailPoints = fanPoints(tailnetDevices.length, 1, spacing, minRadius, 205)
+  const tailPoints = fanPoints(tailnetDevices.length, 1, spacing, minRadius, 215)
   tailnetDevices.forEach((d, i) => {
     const p = tailPoints[i] ?? { x: 0, y: 0 }
     centres[d.id] = { x: hub.x + p.x, y: hub.y + p.y }

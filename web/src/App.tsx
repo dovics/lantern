@@ -34,6 +34,7 @@ import { TopologyView } from './components/TopologyView'
 import { useToast } from './components/Toast'
 import {
   queryKeys,
+  useDeviceMergesQuery,
   useDevicesQuery,
   useHealthQuery,
   useNotificationsQuery,
@@ -44,6 +45,7 @@ import {
 import { useLanternEvents, type SseStatus } from './hooks/useLanternEvents'
 import type { LayoutMode } from './lib/layout'
 import { deviceTitle, isTailnet } from './lib/deviceMeta'
+import { buildDeviceGroups } from './lib/deviceGroups'
 import { MOCK_DEVICES } from './lib/mock'
 
 function readBoolSetting(settings: Record<string, string> | undefined, key: string): boolean {
@@ -352,6 +354,8 @@ function AppInner({
         void queryClient.invalidateQueries({ queryKey: ['security-events'] })
         void queryClient.invalidateQueries({ queryKey: queryKeys.exposure })
         void queryClient.invalidateQueries({ queryKey: queryKeys.webhooks })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.deviceLinks })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.deviceMerges })
       }
     },
     [queryClient, settings, toast],
@@ -540,7 +544,15 @@ function AppInner({
     [demo, renameMutation, toast],
   )
 
-  const onlineCount = devices.filter((d) => d.online).length
+  // Unified device counts: merged groups (random MAC duplicates + linked
+  // tailnet records) count as one device, matching the list/topology view model.
+  const deviceMergesQuery = useDeviceMergesQuery()
+  const deviceGroups = useMemo(
+    () => buildDeviceGroups(devices, deviceMergesQuery.data?.merges ?? []),
+    [devices, deviceMergesQuery.data],
+  )
+  const mergedOnlineCount = deviceGroups.filter((g) => g.anyOnline).length
+  const mergedTotalCount = deviceGroups.length
   const prefillKey = prefillDevice?.id ?? 'none'
 
   // If the device list stops being demo data, clear optimistic patches.
@@ -563,8 +575,8 @@ function AppInner({
       <div className="pointer-events-none fixed inset-0 -z-10 bg-[radial-gradient(ellipse_at_top,rgba(30,58,138,0.28),transparent_55%),radial-gradient(ellipse_at_bottom_right,rgba(8,145,178,0.14),transparent_50%)]" />
 
       <TopBar
-        onlineCount={demo ? devices.filter((d) => d.online).length : (systemQuery.data?.online_count ?? onlineCount)}
-        totalCount={demo ? devices.length : (systemQuery.data?.device_count ?? devices.length)}
+        onlineCount={demo ? devices.filter((d) => d.online).length : mergedOnlineCount}
+        totalCount={demo ? devices.length : mergedTotalCount}
         sseStatus={sseStatus}
         publicIp={demo ? undefined : publicIp}
         publicIpSince={demo ? undefined : publicIpSince}
@@ -592,7 +604,7 @@ function AppInner({
         <Sidebar
           active={view}
           onChange={setView}
-          deviceCount={devices.length}
+          deviceCount={demo ? devices.length : mergedTotalCount}
           unread={unreadCount}
           scan={demo ? undefined : scan}
           degraded={demo ? false : degraded}
