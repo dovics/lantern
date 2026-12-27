@@ -1,5 +1,5 @@
 import { Handle, Position, useViewport, type Node, type NodeProps } from '@xyflow/react'
-import { Check, Copy, EyeOff, History, Link2, Power, Waypoints, WifiOff } from 'lucide-react'
+import { Check, Copy, EyeOff, History, Layers, Link2, Power, Waypoints, WifiOff } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { Device } from '../api/types'
 import {
@@ -29,6 +29,23 @@ export interface DeviceNodeData extends Record<string, unknown> {
    * network line while keeping the LAN record as the primary identity.
    */
   mergedTailnet?: Device
+  /**
+   * Duplicate-device merge group info: secondary random-MAC members folded
+   * into this primary card (multi-IP line + "×N" / "随机 MAC" badges).
+   */
+  mergedMembers?: {
+    id: number
+    title: string
+    ip: string
+    mac: string
+    online: boolean
+    isRandomMac: boolean
+    reason?: string
+  }[]
+  /** Aggregated online state across the merge group (falls back to device.online). */
+  groupOnline?: boolean
+  /** Tailscale tab only: the name of the LAN merge group this peer is linked to. */
+  linkedGroupName?: string
   highlighted?: boolean
   dimmed?: boolean
   /** increments whenever an SSE update touches this device to trigger a bump */
@@ -48,17 +65,20 @@ const HANDLES: { id: string; position: Position }[] = [
 ]
 
 export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
-  const { device, mergedTailnet, highlighted, dimmed, pulseKey } = data
+  const { device, mergedTailnet, mergedMembers, groupOnline, linkedGroupName, highlighted, dimmed, pulseKey } = data
   // Zoom of the flow viewport; phones counter-scale the floating action bar so
   // its buttons stay finger-sized even when the graph is zoomed far out.
   const { zoom } = useViewport()
   const invZoom = zoom > 0 ? Math.min(3.5, 1 / zoom) : 1
   const meta = deviceMeta(device.type)
   const Icon = meta.icon
-  const online = device.online
+  const online = groupOnline ?? device.online
   const [copied, setCopied] = useState(false)
   const [bump, setBump] = useState(false)
   const merged = mergedTailnet ?? null
+  const members = mergedMembers ?? []
+  const hasMembers = members.length > 0
+  const hasRandomMember = members.some((m) => m.isRandomMac)
 
   // Pulse the card briefly whenever the backend pushes an update for it.
   useEffect(() => {
@@ -79,10 +99,20 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
   const mergedOs = merged ? osLabel(merged.os) : ''
   const mergedOnline = merged ? merged.online : false
   const linkInfo = merged && device.link ? linkAutoLabel(device.link.source) : ''
+  const memberIps = members.map((m) => m.ip).filter(Boolean)
   const tooltip = [
     title,
     tailnet ? `Tailscale${osName ? ` · ${osName}` : ''}` : '',
     merged ? `已关联 Tailscale${merged.ip ? ` ${merged.ip}` : ''}${mergedOs ? ` · ${mergedOs}` : ''}（${linkInfo || '关联'}）` : '',
+    linkedGroupName ? `对应局域网合并组：${linkedGroupName}` : '',
+    hasMembers
+      ? `已合并 ${members.length} 个随机 MAC 记录：${members
+          .map(
+            (m) =>
+              `${m.title} ${m.ip || m.mac}${m.online ? ' 在线' : ' 离线'}${m.reason ? `（${m.reason}）` : ''}`,
+          )
+          .join('；')}`
+      : '',
     meta.label,
     manual ? '类型：手动指定' : typeHint ? `类型依据：${typeHint}` : '',
     extras.join(' · '),
@@ -119,13 +149,14 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
       data-device-type={device.type}
       data-network={tailnet ? 'tailnet' : 'lan'}
       data-merged-tailnet-id={merged ? merged.id : undefined}
+      data-merged-count={hasMembers ? members.length : undefined}
     >
     <div
       className={[
         'lantern-node-ring relative rounded-2xl px-3.5 py-3 transition-all duration-300',
         online ? 'glass' : 'glass opacity-60 saturate-50',
         highlighted ? 'glow-border-cyan' : '',
-        merged ? 'ring-1 ring-teal-300/35' : tailnet ? 'ring-1 ring-teal-300/25' : '',
+        merged || hasMembers ? 'ring-1 ring-teal-300/35' : tailnet ? 'ring-1 ring-teal-300/25' : '',
         dimmed ? 'opacity-35' : '',
         bump ? 'scale-[1.04]' : highlighted ? 'scale-[1.02]' : '',
       ].join(' ')}
@@ -241,6 +272,26 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
                 <Waypoints size={9} /> Tailscale
               </span>
             )}
+            {hasMembers && (
+              <span
+                className="inline-flex shrink-0 items-center gap-0.5 rounded bg-sky-400/15 px-1.5 py-px text-[9.5px] font-semibold text-sky-200"
+                title={`已自动合并 ${members.length} 个随机 MAC 成员：${members
+                  .map((m) => `${m.title} ${m.ip || m.mac}${m.reason ? `（${m.reason}）` : ''}`)
+                  .join('；')}`}
+                data-testid="node-merged-members-tag"
+              >
+                <Layers size={9} /> ×{members.length + 1}
+                {hasRandomMember ? ' · 随机 MAC' : ''}
+              </span>
+            )}
+            {linkedGroupName && !hasMembers && (
+              <span
+                className="inline-flex shrink-0 items-center gap-0.5 rounded bg-teal-400/15 px-1.5 py-px text-[9.5px] font-semibold text-teal-200"
+                title={`对应局域网合并组：${linkedGroupName}`}
+              >
+                <Link2 size={9} /> {linkedGroupName}
+              </span>
+            )}
             {manual && (
               <span
                 className="shrink-0 rounded bg-cyan-400/15 px-1.5 py-px text-[9.5px] font-medium text-cyan-100"
@@ -260,6 +311,16 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
               </span>
             )}
           </div>
+          {hasMembers && memberIps.length > 0 && (
+            <div
+              className="mt-0.5 flex items-center gap-1 truncate font-mono text-[10px] text-sky-200/85"
+              title={`合并组成员 IP：${memberIps.join(' · ')}`}
+              data-testid="node-merged-members-ips"
+            >
+              <Layers size={9} className="shrink-0 text-sky-300/80" />
+              <span className="truncate">{memberIps.join(' · ')}</span>
+            </div>
+          )}
           {device.mac ? (
             <div className="mt-0.5 truncate font-mono text-[10px] text-slate-500">{device.mac}</div>
           ) : tailnet && device.tailnet_dns_name ? (

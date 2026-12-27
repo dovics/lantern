@@ -48,7 +48,7 @@ export function useLanternEvents({ onEvent, onStatus }: UseLanternEventsOptions 
           void queryClient.invalidateQueries({ queryKey: queryKeys.deviceEvents })
           void queryClient.invalidateQueries({ queryKey: queryKeys.deviceIPs })
           const payload = parsed.payload as
-            | { device?: { id?: number; link?: unknown }; reason?: string }
+            | { device?: { id?: number; link?: unknown; merged_into?: unknown; merged_devices?: unknown }; reason?: string }
             | undefined
           const id = payload?.device?.id
           if (typeof id === 'number') {
@@ -61,6 +61,20 @@ export function useLanternEvents({ onEvent, onStatus }: UseLanternEventsOptions 
             (payload?.device && 'link' in payload.device) ||
             /link|cur_addr/i.test(String(payload?.reason ?? ''))
           ) {
+            void queryClient.invalidateQueries({ queryKey: queryKeys.deviceLinks })
+          }
+          // Duplicate-device merge changes reuse `device` with reason
+          // "merge_change" (full Device carrying merged_into / merged_devices /
+          // merge_blocked / group_online). Refresh the merge list and the link
+          // list as well (a secondary member's tailnet link moves with the group).
+          if (
+            /merge/i.test(String(payload?.reason ?? '')) ||
+            (payload?.device &&
+              ('merged_into' in payload.device ||
+                'merged_devices' in payload.device ||
+                'merge_blocked' in payload.device))
+          ) {
+            void queryClient.invalidateQueries({ queryKey: queryKeys.deviceMerges })
             void queryClient.invalidateQueries({ queryKey: queryKeys.deviceLinks })
           }
           break

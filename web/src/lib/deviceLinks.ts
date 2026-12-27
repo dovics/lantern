@@ -91,10 +91,10 @@ export function mergedTailnetIds(all: Device[]): Set<number> {
   return out
 }
 
-/** LAN devices eligible as manual link targets for a tailnet device (excludes the gateway). */
+/** LAN devices eligible as manual link targets for a tailnet device (excludes the gateway and merged secondaries). */
 export function linkableLanDevices(all: Device[]): Device[] {
   return all
-    .filter((d) => !isTailnet(d) && !d.is_gateway)
+    .filter((d) => !isTailnet(d) && !d.is_gateway && d.merged_into == null)
     .sort((a, b) => a.ip.localeCompare(b.ip, undefined, { numeric: true }))
 }
 

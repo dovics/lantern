@@ -21,8 +21,6 @@ import { updateBoard, errorMessage } from '../api/client'
 import { queryKeys } from '../hooks/queries'
 import { TAILNET_COLOR, deviceTitle, isTailnet } from '../lib/deviceMeta'
 import {
-  NODE_H,
-  NODE_W,
   fillBoardPositions,
   layoutDevices,
   LAYOUT_LABELS,
@@ -30,6 +28,8 @@ import {
   radialCurve,
   type LayoutMode,
 } from '../lib/layout'
+import { groupForDeviceId, type DeviceGroup } from '../lib/deviceGroups'
+import { groupNodeFields, lanGroupNodeHeight } from './topologyGraph'
 import { DeviceNode, type DeviceNodeData } from './DeviceNode'
 import { LanternEdge, type LanternEdgeData } from './LanternEdge'
 import { useToast } from './Toast'
@@ -64,6 +64,8 @@ export interface BoardCanvasProps {
   board: TopologyBoard
   /** LAN devices only (custom boards show LAN devices) */
   devices: Device[]
+  /** Merge groups for the LAN devices (primary anchor + members + link). */
+  groups?: DeviceGroup[]
   layoutMode: LayoutMode
   hoveredId: number | null
   focusedId: number | null
@@ -87,6 +89,7 @@ export interface BoardCanvasProps {
 export function BoardCanvas({
   board,
   devices,
+  groups = [],
   layoutMode,
   hoveredId,
   focusedId,
@@ -278,9 +281,22 @@ export function BoardCanvas({
     persistHidden([])
   }, [hidden, persistHidden])
 
+  const groupOf = useCallback(
+    (d: Device): DeviceGroup | null => groupForDeviceId(groups, d.id) ?? null,
+    [groups],
+  )
+  const heightOf = useCallback(
+    (d: Device): number => {
+      const g = groupOf(d)
+      return g ? lanGroupNodeHeight(g) : 152
+    },
+    [groupOf],
+  )
+
   // Effective positions: saved map when present, auto placement otherwise, live drag override.
   const resolved = useMemo(() => {
-    const fill = fillBoardPositions(visibleDevices, savedMap)
+    const maxH = Math.max(152, ...visibleDevices.map(heightOf))
+    const fill = fillBoardPositions(visibleDevices, savedMap, { nodeH: maxH })
     const positions: Record<number, { x: number; y: number }> = {}
     for (const d of visibleDevices) {
       const s = savedMap[String(d.id)]
@@ -288,16 +304,16 @@ export function BoardCanvas({
       positions[d.id] = dragPos[d.id] ?? (s ? { x: Math.round(s.x), y: Math.round(s.y) } : auto) ?? ZERO
     }
     return positions
-  }, [visibleDevices, savedMap, dragPos])
+  }, [visibleDevices, savedMap, dragPos, heightOf])
 
   const centres = useMemo(() => {
     const out: Record<number, { x: number; y: number }> = {}
     for (const d of visibleDevices) {
       const p = resolved[d.id] ?? ZERO
-      out[d.id] = { x: p.x + NODE_W / 2, y: p.y + NODE_H / 2 }
+      out[d.id] = { x: p.x + 224 / 2, y: p.y + heightOf(d) / 2 }
     }
     return out
-  }, [visibleDevices, resolved])
+  }, [visibleDevices, resolved, heightOf])
 
   const gateway = useMemo(() => visibleDevices.find((d) => d.is_gateway), [visibleDevices])
 
@@ -312,6 +328,7 @@ export function BoardCanvas({
         draggable: !locked,
         data: {
           device: d,
+          ...(groupOf(d) ? groupNodeFields(groupOf(d) as DeviceGroup, true) : {}),
           highlighted: hoveredId === d.id || focusedId === d.id,
           dimmed: hoveredId != null && hoveredId !== d.id && !d.is_gateway && hoveredId !== gateway?.id,
           pulseKey: pulseKeys[d.id] ?? 0,
@@ -332,9 +349,9 @@ export function BoardCanvas({
           .map((o) => centres[o.id])
           .filter((p): p is { x: number; y: number } => Boolean(p))
         const curve = radialCurve(from, to, {
-          fromSize: { w: NODE_W, h: NODE_H },
-          toSize: { w: NODE_W, h: NODE_H },
-          otherSize: { w: NODE_W, h: NODE_H },
+          fromSize: { w: 224, h: heightOf(d) },
+          toSize: { w: 224, h: heightOf(d) },
+          otherSize: { w: 224, h: Math.max(152, ...visibleDevices.map(heightOf)) },
           others,
         })
         const related = hoveredId === gateway.id || hoveredId === d.id
@@ -349,7 +366,7 @@ export function BoardCanvas({
           focusable: false,
           zIndex: 0,
           data: {
-            online: d.online,
+            online: groupOf(d)?.online ?? d.online,
             highlighted: related,
             dimmed: hoveredId != null && !related,
             curve,
@@ -358,7 +375,7 @@ export function BoardCanvas({
       }
     }
     return { nodes: ns, edges: es }
-  }, [visibleDevices, resolved, centres, gateway, locked, hoveredId, focusedId, pulseKeys, hiddenSupported, hideDevice])
+  }, [visibleDevices, resolved, centres, gateway, locked, hoveredId, focusedId, pulseKeys, hiddenSupported, hideDevice, groupOf, heightOf])
 
   // React Flow owns drag updates; we only need to mirror position changes into
   // local state so edges follow live. React Flow keeps its own store for the
@@ -463,7 +480,9 @@ export function BoardCanvas({
   }
 
   const applyAutoLayout = () => {
-    const layout = layoutDevices(devices, layoutMode)
+    const heights: Record<number, number> = {}
+    for (const d of devices) heights[d.id] = heightOf(d)
+    const layout = layoutDevices(devices, layoutMode, { heights })
     const next: Record<string, { x: number; y: number }> = {}
     for (const d of devices) {
       const p = layout.positions[d.id]

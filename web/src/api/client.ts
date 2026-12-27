@@ -592,3 +592,39 @@ export async function updateDeviceLink(input: DeviceLinkUpdateInput): Promise<De
   }
   return data
 }
+
+// --- Phase 6: duplicate LAN device (random MAC) merging ---
+
+import type { DeviceMergeUpdateInput, DeviceMergeUpdateResponse, DeviceMergesResponse } from './types'
+
+export type { DeviceMergeUpdateInput }
+
+/**
+ * GET /api/device-merges — merge records (active merges + manual split blocks).
+ * Optional backend feature: 404/501 means the endpoint is not implemented; UI
+ * treats that as "no merge controls" and renders the plain device list.
+ */
+export async function fetchDeviceMerges(): Promise<DeviceMergesResponse> {
+  const data = await p2Request<DeviceMergesResponse>('/api/device-merges')
+  const merges = Array.isArray(data?.merges) ? data.merges : []
+  return { merges, count: data?.count ?? merges.length }
+}
+
+/**
+ * POST /api/device-merges — manually merge (`link`) / split (`unlink`) /
+ * restore automatic merging (`auto`). Throws ApiError with the backend
+ * Chinese `error` message on failure.
+ */
+export async function updateDeviceMerge(input: DeviceMergeUpdateInput): Promise<DeviceMergeUpdateResponse> {
+  const body: Record<string, number | string> = { action: input.action }
+  if (input.primary_device_id != null) body.primary_device_id = input.primary_device_id
+  if (input.merged_device_id != null) body.merged_device_id = input.merged_device_id
+  const data = await request<DeviceMergeUpdateResponse>('/api/device-merges', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+  if (data == null || typeof data !== 'object') {
+    throw new ApiError(404, '设备合并接口尚未提供', undefined)
+  }
+  return data
+}
