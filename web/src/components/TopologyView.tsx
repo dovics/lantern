@@ -21,6 +21,7 @@ import {
   History,
   LayoutDashboard,
   LayoutGrid,
+  Layers,
   LoaderCircle,
   Network,
   Pencil,
@@ -36,7 +37,7 @@ import {
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Device, DeviceType, TailscaleSystemStatus, TopologyBoard } from '../api/types'
 import { createBoard, deleteBoard, updateBoard, ApiError, errorMessage } from '../api/client'
-import { queryKeys, useBoardsQuery } from '../hooks/queries'
+import { queryKeys, useBoardsQuery, useDeviceLinksQuery } from '../hooks/queries'
 import { useToast } from './Toast'
 import { BoardDialog } from './BoardDialog'
 import { isP3NotReady } from '../lib/p3Error'
@@ -49,6 +50,15 @@ import {
   TAILNET_COLOR,
 } from '../lib/deviceMeta'
 import {
+  combinedFocusTarget,
+  linksFeatureAvailable,
+  mergedTailnetIds,
+} from '../lib/deviceLinks'
+import { buildLinkMenuItems } from './DeviceLinkMenu'
+import { useDeviceLinkActions } from '../hooks/useDeviceLinkActions'
+import {
+  COMBINED_MERGED_H,
+  layoutCombinedDevices,
   layoutDevices,
   layoutTailnetDevices,
   LAYOUT_LABELS,
@@ -72,7 +82,7 @@ import { useLongPress } from '../lib/useLongPress'
 const nodeTypes: NodeTypes = { device: DeviceNode, tailnetHub: TailnetHubNode }
 const edgeTypes: EdgeTypes = { lantern: LanternEdge }
 
-export type TopologyTab = 'lan' | 'tailnet'
+export type TopologyTab = 'lan' | 'tailnet' | 'combined'
 /** Active topology view: a built-in network tab or a custom board (`board:<id>`). */
 export type TopologySelection = TopologyTab | `board:${number}`
 
@@ -81,12 +91,14 @@ const TAB_STORAGE_KEY = 'lantern:topology-tab'
 function readStoredTab(): TopologySelection {
   try {
     const v = window.localStorage.getItem(TAB_STORAGE_KEY)
-    if (v === 'tailnet' || v === 'lan') return v
+    if (v === 'tailnet' || v === 'lan' || v === 'combined') return v
     const m = /^board:(\d+)$/.exec(v ?? '')
     if (m) return `board:${Number(m[1])}` as TopologySelection
-    return 'lan'
+    // No stored selection (first visit): the combined LAN+Tailscale view is
+    // the default page; an explicit older stored value is still respected.
+    return 'combined'
   } catch {
-    return 'lan'
+    return 'combined'
   }
 }
 
@@ -142,6 +154,285 @@ interface ContextState {
 
 type TopoNode = Node<DeviceNodeData> | Node<TailnetHubData>
 
+const HUB_NODE_ID = '__tailnet_hub__'
+/** Sentinel hoveredId used while the pointer is over the Tailscale hub card. */
+const HUB_HOVER_SENTINEL = -999
+/** Maps an edge source node id back to the hovered device/sentinel id. */
+function edgeHoverId(source: string): number | null {
+  if (source === HUB_NODE_ID) return HUB_HOVER_SENTINEL
+  const n = Number(source)
+  return Number.isFinite(n) ? n : null
+}
+
+/**
+ * Combined LAN + Tailscale topology graph:
+ * - gateway ↔ LAN devices (linked LAN devices become one merged node showing
+ *   both networks; the linked tailnet record is NOT rendered separately);
+ * - Tailscale hub ↔ tailnet-only devices (unlinked tailnet records);
+ * - Tailscale hub ↔ LAN gateway (bridge between the two cores).
+ * Hovering/focusing/long-press always uses the real device id: the LAN primary
+ * id for a merged node, the tailnet id for a tailnet-only node.
+ */
+function buildCombinedGraph(
+  all: Device[],
+  layoutMode: LayoutMode,
+  hoveredId: number | null,
+  focusedId: number | null,
+  pulseKeys: Record<number, number>,
+  tailscale: TailscaleSystemStatus | undefined,
+): { nodes: TopoNode[]; edges: Edge<LanternEdgeData>[] } {
+  const nodes: TopoNode[] = []
+  const edges: Edge<LanternEdgeData>[] = []
+  const lanDevices = all.filter((d) => !isTailnet(d))
+  const tailnetAll = all.filter((d) => isTailnet(d))
+  const mergedIds = mergedTailnetIds(all)
+  const tailnetAvailable = tailscale ? tailscale.available !== false : true
+  // When Tailscale is unavailable the combined view still shows LAN devices
+  // (incl. their merged tailnet info from stored links) but hides the hub and
+  // the stale tailnet-only peers.
+  const tailnetOnly = tailnetAvailable ? tailnetAll.filter((d) => !mergedIds.has(d.id)) : []
+  if (lanDevices.length === 0 && tailnetOnly.length === 0 && mergedIds.size === 0) return { nodes, edges }
+
+  const mergedByLan = new Map<number, Device>()
+  for (const d of tailnetAll) {
+    if (!mergedIds.has(d.id)) continue
+    const lanId = d.link?.linked_device_id
+    if (lanId != null) mergedByLan.set(lanId, d)
+  }
+  const includeHub = tailnetAvailable && (tailnetOnly.length > 0 || mergedByLan.size > 0)
+
+  const heights: Record<number, number> = {}
+  let maxH = NODE_H
+  for (const d of lanDevices) {
+    if (mergedByLan.has(d.id)) {
+      heights[d.id] = COMBINED_MERGED_H
+      maxH = Math.max(maxH, COMBINED_MERGED_H)
+    }
+  }
+  for (const d of tailnetOnly) {
+    heights[d.id] = TAILNET_DEVICE_H
+    maxH = Math.max(maxH, TAILNET_DEVICE_H)
+  }
+
+  const { positions, centres, routes, hub, gatewayCentre } = layoutCombinedDevices(lanDevices, tailnetOnly, layoutMode, {
+    includeHub,
+    heights,
+  })
+  const gateway = lanDevices.find((d) => d.is_gateway) ?? null
+  const otherSize = { w: NODE_W, h: maxH }
+  const allCentres = [...lanDevices, ...tailnetOnly]
+    .map((d) => centres[d.id])
+    .filter((p): p is { x: number; y: number } => Boolean(p))
+  const hoveredLan = hoveredId != null && lanDevices.some((d) => d.id === hoveredId)
+  const hoveredTail = hoveredId != null && tailnetOnly.some((d) => d.id === hoveredId)
+  const hoveredHub = hoveredId === HUB_HOVER_SENTINEL
+  const allRelated = hoveredId != null
+
+  // Tailscale hub card (hidden when Tailscale is unavailable or there is no
+  // tailnet relation at all — the combined page then shows LAN devices only).
+  if (includeHub) {
+    nodes.push({
+      id: HUB_NODE_ID,
+      type: 'tailnetHub',
+      position: { x: Math.round(hub.x - TAILNET_HUB_W / 2), y: Math.round(hub.y - TAILNET_HUB_H / 2) },
+      data: {
+        tailnet: tailscale?.tailnet || tailscale?.magic_dns_suffix,
+        selfIp: tailscale?.self_ip,
+        selfHostname: tailscale?.self_hostname,
+        online: tailscale?.online_count ?? tailnetAll.filter((d) => d.online).length,
+        count: tailscale?.peer_count ?? tailnetAll.length,
+        available: true,
+        lastSyncAt: tailscale?.last_sync_at,
+      },
+      draggable: false,
+      selectable: false,
+      focusable: false,
+      connectable: false,
+      zIndex: 2,
+      style: { pointerEvents: 'none' },
+    } as Node<TailnetHubData>)
+  }
+
+  // LAN devices (merged ones carry their linked tailnet record in `data`).
+  for (const d of lanDevices) {
+    const pos = positions[d.id] ?? { x: 0, y: 0 }
+    const merged = mergedByLan.get(d.id)
+    const highlighted = hoveredId === d.id || focusedId === d.id
+    const dimmed = hoveredTail || (hoveredLan && hoveredId !== d.id && !d.is_gateway && hoveredId !== gateway?.id)
+    nodes.push({
+      id: String(d.id),
+      type: 'device',
+      position: pos,
+      data: {
+        device: d,
+        ...(merged ? { mergedTailnet: merged } : {}),
+        highlighted,
+        dimmed,
+        pulseKey: pulseKeys[d.id] ?? 0,
+      },
+      zIndex: hoveredId === d.id ? 30 : d.is_gateway ? 10 : 1,
+    } as Node<DeviceNodeData>)
+  }
+
+  // Tailnet-only devices (unlinked peers — each its own node with the badge).
+  for (const d of tailnetOnly) {
+    const pos = positions[d.id] ?? { x: 0, y: 0 }
+    const highlighted = hoveredId === d.id || focusedId === d.id
+    const dimmed = hoveredLan || (hoveredTail && hoveredId !== d.id)
+    nodes.push({
+      id: String(d.id),
+      type: 'device',
+      position: pos,
+      data: {
+        device: d,
+        highlighted,
+        dimmed,
+        pulseKey: pulseKeys[d.id] ?? 0,
+      },
+      zIndex: hoveredId === d.id ? 30 : 1,
+    } as Node<DeviceNodeData>)
+  }
+
+  // Gateway → LAN satellite edges (LAN star).
+  if (gateway) {
+    const from = centres[gateway.id]
+    if (from) {
+      for (const d of lanDevices) {
+        if (d.id === gateway.id) continue
+        const to = centres[d.id]
+        if (!to) continue
+        const route = routes?.[d.id]
+        const h = route && route.length >= 2 ? pickRouteHandles(route) : pickHandles(from, to)
+        if (!h) continue
+        const others = allCentres.filter((_, i) => {
+          const id = [...lanDevices, ...tailnetOnly][i]?.id
+          return id !== d.id && id !== gateway.id
+        })
+        const curve = route
+          ? undefined
+          : radialCurve(from, to, {
+              fromSize: { w: NODE_W, h: NODE_H },
+              toSize: { w: NODE_W, h: heights[d.id] ?? NODE_H },
+              otherSize,
+              others,
+            })
+        const related = hoveredId === gateway.id || hoveredId === d.id
+        edges.push({
+          id: `combined-lan-${gateway.id}-${d.id}`,
+          source: String(gateway.id),
+          target: String(d.id),
+          sourceHandle: h.sourceHandle,
+          targetHandle: h.targetHandle,
+          type: 'lantern',
+          selectable: false,
+          focusable: false,
+          zIndex: 0,
+          data: {
+            online: d.online,
+            highlighted: related,
+            dimmed: allRelated && !related,
+            label: deviceTitle(d),
+            ...(route ? { route } : {}),
+            ...(curve ? { curve } : {}),
+          },
+        })
+      }
+    }
+  }
+
+  if (includeHub) {
+    // Hub ↔ tailnet-only devices (tailnet star).
+    for (const d of tailnetOnly) {
+      const to = centres[d.id]
+      if (!to) continue
+      const route = routes?.[d.id]
+      const h =
+        route && route.length >= 2
+          ? pickRouteHandles(route)
+          : pickHandles(hub, to, { w: TAILNET_HUB_W, h: TAILNET_HUB_H }, { w: NODE_W, h: TAILNET_DEVICE_H })
+      if (!h) continue
+      const others = [...lanDevices, ...tailnetOnly]
+        .filter((o) => o.id !== d.id)
+        .map((o) => centres[o.id])
+        .filter((p): p is { x: number; y: number } => Boolean(p))
+      const curve = route
+        ? undefined
+        : radialCurve(hub, to, {
+            fromSize: { w: TAILNET_HUB_W, h: TAILNET_HUB_H },
+            toSize: { w: NODE_W, h: TAILNET_DEVICE_H },
+            otherSize,
+            others,
+          })
+      const related = hoveredId === d.id || hoveredHub
+      edges.push({
+        id: `combined-tailnet-${d.id}`,
+        source: HUB_NODE_ID,
+        target: String(d.id),
+        sourceHandle: h.sourceHandle,
+        targetHandle: h.targetHandle,
+        type: 'lantern',
+        selectable: false,
+        focusable: false,
+        zIndex: 0,
+        data: {
+          online: d.online,
+          highlighted: related,
+          dimmed: allRelated && !related,
+          tone: 'tailnet',
+          animated: true,
+          label: deviceTitle(d),
+          ...(route ? { route } : {}),
+          ...(curve ? { curve } : {}),
+        },
+      })
+    }
+
+    // Hub ↔ LAN gateway bridge edge (down the corridor between the two fans).
+    if (gateway && gatewayCentre) {
+      const route = routes?.[gateway.id]
+      const h =
+        route && route.length >= 2
+          ? pickRouteHandles(route)
+          : pickHandles(hub, gatewayCentre, { w: TAILNET_HUB_W, h: TAILNET_HUB_H }, { w: NODE_W, h: NODE_H })
+      if (h) {
+        const others = allCentres.filter((_, i) => [...lanDevices, ...tailnetOnly][i]?.id !== gateway.id)
+        const curve = route
+          ? undefined
+          : radialCurve(hub, gatewayCentre, {
+              fromSize: { w: TAILNET_HUB_W, h: TAILNET_HUB_H },
+              toSize: { w: NODE_W, h: NODE_H },
+              otherSize,
+              others,
+            })
+        const related = hoveredId === gateway.id || hoveredHub
+        edges.push({
+          id: `combined-hub-gateway-${gateway.id}`,
+          source: HUB_NODE_ID,
+          target: String(gateway.id),
+          sourceHandle: h.sourceHandle,
+          targetHandle: h.targetHandle,
+          type: 'lantern',
+          selectable: false,
+          focusable: false,
+          zIndex: 0,
+          data: {
+            online: tailnetAvailable,
+            highlighted: related,
+            dimmed: allRelated && !related,
+            tone: 'tailnet',
+            animated: true,
+            label: 'Tailscale',
+            ...(route ? { route } : {}),
+            ...(curve ? { curve } : {}),
+          },
+        })
+      }
+    }
+  }
+
+  return { nodes, edges }
+}
+
 function buildGraph(
   network: TopologyTab,
   devices: Device[],
@@ -153,6 +444,10 @@ function buildGraph(
 ): { nodes: TopoNode[]; edges: Edge<LanternEdgeData>[] } {
   const nodes: TopoNode[] = []
   const edges: Edge<LanternEdgeData>[] = []
+
+  if (network === 'combined') {
+    return buildCombinedGraph(devices, layoutMode, hoveredId, focusedId, pulseKeys, tailscale)
+  }
 
   if (network === 'tailnet') {
     if (devices.length === 0) return { nodes, edges }
@@ -366,13 +661,28 @@ function TopologyInner({
 
   const lanDevices = useMemo(() => devices.filter((d) => !isTailnet(d)), [devices])
   const tailnetDevices = useMemo(() => devices.filter((d) => isTailnet(d)), [devices])
+  const mergedIds = useMemo(() => mergedTailnetIds(devices), [devices])
+  const tailnetOnlyCount = useMemo(
+    () => tailnetDevices.filter((d) => !mergedIds.has(d.id)).length,
+    [tailnetDevices, mergedIds],
+  )
   const isBoardTab = boardId != null
-  const network: TopologyTab = selection === 'tailnet' ? 'tailnet' : 'lan'
-  const tabDevices = isBoardTab ? lanDevices : network === 'tailnet' ? tailnetDevices : lanDevices
+  const network: TopologyTab = selection === 'tailnet' ? 'tailnet' : selection === 'combined' ? 'combined' : 'lan'
+  const isCombinedTab = network === 'combined'
+  const tabDevices = isBoardTab
+    ? lanDevices
+    : network === 'tailnet'
+      ? tailnetDevices
+      : network === 'combined'
+        ? devices
+        : lanDevices
   const lanOnline = useMemo(() => lanDevices.filter((d) => d.online).length, [lanDevices])
   const tailnetOnline = useMemo(() => tailnetDevices.filter((d) => d.online).length, [tailnetDevices])
   const tailnetAvailable = tailscale ? tailscale.available !== false : undefined
   const tailnetReason = tailscale?.reason || tailscale?.error
+  const deviceLinksQuery = useDeviceLinksQuery()
+  const linksAvailable = linksFeatureAvailable(devices, Boolean(deviceLinksQuery.isSuccess))
+  const linkActions = useDeviceLinkActions()
 
   const switchTab = useCallback((next: TopologySelection) => {
     setSelection((prev) => (prev === next ? prev : next))
@@ -467,7 +777,13 @@ function TopologyInner({
   // Drop stale focus/hover if a device disappears or the tab changes.
   useEffect(() => {
     if (focusedId != null && !tabDevices.some((d) => d.id === focusedId)) setFocusedId(null)
-    if (hoveredId != null && !tabDevices.some((d) => d.id === hoveredId)) setHoveredId(null)
+    if (
+      hoveredId != null &&
+      hoveredId !== HUB_HOVER_SENTINEL &&
+      !tabDevices.some((d) => d.id === hoveredId)
+    ) {
+      setHoveredId(null)
+    }
   }, [tabDevices, focusedId, hoveredId])
 
   // Reset transient state and persist the selected tab (incl. custom board).
@@ -483,7 +799,9 @@ function TopologyInner({
   }, [selection])
 
   // Refit whenever the tab, layout mode or active device count changes.
-  const deviceCount = tabDevices.length
+  // On the combined tab the rendered node count changes when links merge or
+  // split, so use it to trigger a refit as well.
+  const deviceCount = isCombinedTab ? nodes.length : tabDevices.length
   // Large topologies get a tighter fit margin so cards stay as readable as
   // possible at the minimum zoom level.
   const fitPadding = deviceCount >= 15 ? 0.05 : 0.16
@@ -520,6 +838,29 @@ function TopologyInner({
       switchTab(isTailnet(target) ? 'tailnet' : 'lan')
       return
     }
+    // Combined tab: a linked tailnet record focuses its merged LAN primary node.
+    if (network === 'combined') {
+      const focusId = combinedFocusTarget(target.id, devices) ?? target.id
+      const isCombinedNode = focusId === target.id ? !isTailnet(target) || tailnetAvailable !== false : true
+      if (!isCombinedNode) {
+        // Tailscale unavailable: tailnet-only nodes are hidden on the combined
+        // view, so jump to the Tailscale tab to show the empty/unavailable state.
+        switchTab('tailnet')
+        return
+      }
+      handledFocusKey.current = focusRequest.key
+      setFocusedId(focusId)
+      onFocusHandled?.(focusRequest.key)
+      window.setTimeout(() => {
+        void fitView({
+          nodes: [{ id: String(focusId) }],
+          padding: 0.6,
+          duration: 500,
+          maxZoom: 1.3,
+        })
+      }, 60)
+      return
+    }
     const want: TopologyTab = isTailnet(target) ? 'tailnet' : 'lan'
     if (want !== network) {
       // Wait for the tab to render before measuring/fitting nodes.
@@ -537,7 +878,7 @@ function TopologyInner({
         maxZoom: 1.3,
       })
     }, 60)
-  }, [focusRequest, devices, network, isBoardTab, activeBoard, switchTab, fitView, onFocusHandled])
+  }, [focusRequest, devices, network, isBoardTab, activeBoard, switchTab, fitView, onFocusHandled, tailnetAvailable])
 
   const closeCtx = useCallback(() => setCtx(null), [])
 
@@ -561,6 +902,12 @@ function TopologyInner({
         hint: device.type === t ? (device.type_source === 'manual' ? '已手动指定' : '当前') : undefined,
         onSelect: () => onSetType(device, t),
       }))
+      const linkItems = buildLinkMenuItems(device, devices, linksAvailable, {
+        onViewDevice: (dev) => onViewHistory(dev),
+        onUnlink: (lan, tailnet) => void linkActions.unlink(lan, tailnet),
+        onLinkTailnet: (tailnet, lan) => void linkActions.link(lan, tailnet),
+        onRestoreAuto: (tailnet) => void linkActions.restoreAuto(tailnet),
+      }).map((it, i) => (i === 0 ? { ...it, separatorBefore: true } : it))
       return [
         {
           id: 'rename',
@@ -610,10 +957,11 @@ function TopologyInner({
           disabled: !device.mac,
           onSelect: () => onCopy(device.mac, 'MAC'),
         },
+        ...linkItems,
         ...extraItems,
       ]
     },
-    [onRename, onWake, onAddPortMapping, onViewHistory, onCopy, onSetType],
+    [onRename, onWake, onAddPortMapping, onViewHistory, onCopy, onSetType, devices, linksAvailable, linkActions],
   )
 
   const paneMenu = useMemo<MenuItem[]>(
@@ -663,19 +1011,31 @@ function TopologyInner({
 
   const ctxDevice = ctx?.device ? (tabDevices.find((d) => d.id === ctx.device?.id) ?? ctx.device) : null
   const ctxItems = ctxDevice ? deviceMenu(ctxDevice, ctx?.extraItems ?? []) : paneMenu
-  const ctxTitle = ctxDevice ? deviceTitle(ctxDevice) : network === 'tailnet' ? 'Tailscale 画布' : '局域网画布'
+  const ctxTitle = ctxDevice
+    ? deviceTitle(ctxDevice)
+    : network === 'tailnet'
+      ? 'Tailscale 画布'
+      : network === 'combined'
+        ? '组合拓扑画布'
+        : '局域网画布'
 
   const isTailnetTab = network === 'tailnet'
+  const combinedOnline = useMemo(
+    () => lanOnline + tailnetDevices.filter((d) => !mergedIds.has(d.id) && d.online).length,
+    [lanOnline, tailnetDevices, mergedIds],
+  )
+  const combinedDisplayCount = lanDevices.length + tailnetOnlyCount
+  const combinedMergedCount = mergedIds.size
   const boardsUnsupported = boardsQuery.isError && isP3NotReady(boardsQuery.error)
   const boardsError = boardsQuery.isError ? boardErrorText(boardsQuery.error, '无法读取自定义面板') : null
   const boardsAvailable = !boardsQuery.isLoading && !boardsQuery.isError
   const showGraph = tabDevices.length > 0
   const showLoadError = !loading && !demo && Boolean(loadError)
-  const showLanEmpty = !loading && !demo && !loadError && !isTailnetTab && !isBoardTab && lanDevices.length === 0
+  const showLanEmpty = !loading && !demo && !loadError && !isTailnetTab && !isCombinedTab && !isBoardTab && lanDevices.length === 0
   const showTailnetEmpty = !loading && !demo && !loadError && isTailnetTab && tailnetDevices.length === 0
   const showInitialEmpty = !loading && !demo && !loadError && empty && !isTailnetTab && !isBoardTab
   const showBoardMissing =
-    isBoardTab && !boardsQuery.isLoading && !boardsQuery.isError && !activeBoard 
+    isBoardTab && !boardsQuery.isLoading && !boardsQuery.isError && !activeBoard
 
   return (
     <div className="relative h-full w-full" data-topology-tab={isBoardTab ? 'board' : network} data-topology-selection={selection}>
@@ -695,8 +1055,19 @@ function TopologyInner({
           className="glass-strong touch-scroll no-scrollbar flex max-w-full items-center gap-1 overflow-x-auto rounded-full p-1 shadow-[0_12px_40px_-16px_rgba(0,0,0,0.9)]"
           data-testid="topology-tabs"
         >
+          {/* Combined LAN + Tailscale view is listed first and is the default tab. */}
           <TabButton
-            active={!isTailnetTab && !isBoardTab}
+            active={isCombinedTab}
+            onClick={() => switchTab('combined')}
+            icon={<Layers size={13} />}
+            label="组合拓扑"
+            badge={`${combinedDisplayCount} · ${combinedOnline} 在线`}
+            hint={combinedMergedCount > 0 ? `已合并 ${combinedMergedCount} 对` : undefined}
+            tone="combined"
+            testId="topology-tab-combined"
+          />
+          <TabButton
+            active={!isTailnetTab && !isCombinedTab && !isBoardTab}
             onClick={() => switchTab('lan')}
             icon={<Network size={13} />}
             label="局域网拓扑"
@@ -792,6 +1163,8 @@ function TopologyInner({
           onNodeMouseEnter={(_, n) => {
             const id = Number(n.id)
             if (Number.isFinite(id) && n.type === 'device') setHoveredId(id)
+            // Hovering the hub highlights its edges too.
+            if (n.type === 'tailnetHub') setHoveredId(HUB_HOVER_SENTINEL)
           }}
           onNodeMouseLeave={() => setHoveredId(null)}
           onNodeClick={(_, n) => {
@@ -826,8 +1199,8 @@ function TopologyInner({
             closeCtx()
           }}
           onEdgeMouseEnter={(_, edge) => {
-            const src = Number(edge.source)
-            setHoveredId(Number.isFinite(src) ? src : null)
+            const hov = edgeHoverId(edge.source)
+            setHoveredId(hov)
           }}
           onEdgeClick={() => {}}
           onEdgeMouseLeave={() => setHoveredId(null)}
@@ -842,8 +1215,10 @@ function TopologyInner({
             maskColor="rgb(5 8 16 / 0.72)"
             nodeColor={(n) => {
               if (n.type === 'tailnetHub') return TAILNET_COLOR
-              const d = (n.data as DeviceNodeData | undefined)?.device
+              const nd = n.data as DeviceNodeData | undefined
+              const d = nd?.device
               if (!d) return '#475569'
+              if (nd?.mergedTailnet) return '#5eead4'
               if (!d.online) return '#334155'
               if (isTailnet(d)) return TAILNET_COLOR
               return d.is_gateway ? '#67e8f9' : '#60a5fa'
@@ -1148,13 +1523,22 @@ function TabButton({
   label: string
   badge: string
   hint?: string
-  tone: 'lan' | 'tailnet'
+  tone: 'lan' | 'tailnet' | 'combined'
   testId: string
 }) {
   const activeCls =
     tone === 'tailnet'
       ? 'bg-gradient-to-r from-teal-400/25 to-teal-500/10 text-teal-50 ring-1 ring-teal-300/40'
-      : 'bg-gradient-to-r from-cyan-400/22 to-blue-500/10 text-cyan-50 ring-1 ring-cyan-300/40'
+      : tone === 'combined'
+        ? 'bg-gradient-to-r from-cyan-400/20 via-teal-400/15 to-teal-500/10 text-teal-50 ring-1 ring-cyan-300/45'
+        : 'bg-gradient-to-r from-cyan-400/22 to-blue-500/10 text-cyan-50 ring-1 ring-cyan-300/40'
+  const activeIcon = tone === 'tailnet' ? 'text-teal-300' : tone === 'combined' ? 'text-cyan-200' : 'text-cyan-300'
+  const activeBadge =
+    tone === 'tailnet'
+      ? 'bg-teal-400/20 text-teal-100'
+      : tone === 'combined'
+        ? 'bg-cyan-400/15 text-teal-100'
+        : 'bg-cyan-400/20 text-cyan-100'
   return (
     <button
       type="button"
@@ -1167,16 +1551,12 @@ function TabButton({
         active ? activeCls : 'text-slate-400 hover:bg-white/[0.06] hover:text-slate-200',
       ].join(' ')}
     >
-      <span className={active ? (tone === 'tailnet' ? 'text-teal-300' : 'text-cyan-300') : 'text-slate-500'}>{icon}</span>
+      <span className={active ? activeIcon : 'text-slate-500'}>{icon}</span>
       <span className="whitespace-nowrap font-medium">{label}</span>
       <span
         className={[
           'whitespace-nowrap rounded-full px-1.5 py-px font-mono text-[10px]',
-          active
-            ? tone === 'tailnet'
-              ? 'bg-teal-400/20 text-teal-100'
-              : 'bg-cyan-400/20 text-cyan-100'
-            : 'bg-white/5 text-slate-500',
+          active ? activeBadge : 'bg-white/5 text-slate-500',
         ].join(' ')}
       >
         {badge}

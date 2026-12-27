@@ -33,8 +33,11 @@ interface ContextMenuProps {
  */
 export function ContextMenu({ point, items, onClose, title }: ContextMenuProps) {
   const ref = useRef<HTMLDivElement>(null)
+  const subRef = useRef<HTMLDivElement>(null)
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null)
   const [openSub, setOpenSub] = useState<string | null>(null)
+  // Desktop fly-out submenu vertical nudge (px, <= 0) to keep it on screen.
+  const [subShift, setSubShift] = useState(0)
   const pointKey = point ? `${point.x}:${point.y}` : null
   const prevKey = useRef<string | null>(null)
 
@@ -59,6 +62,24 @@ export function ContextMenu({ point, items, onClose, title }: ContextMenuProps) 
   // Re-measure after submenu open/close too (inline submenus on phones change
   // the menu height), so the clamped position stays inside the viewport.
   }, [point, pointKey, items.length, openSub])
+
+  // Keep the desktop fly-out submenu inside the viewport: if it would extend
+  // below the bottom edge (e.g. the LAN device picker has many entries), shift
+  // it up (it also has its own max-height + scroll).
+  useLayoutEffect(() => {
+    const el = subRef.current
+    if (!openSub || !el || window.innerWidth < 768) {
+      setSubShift(0)
+      return
+    }
+    el.style.transform = ''
+    const rect = el.getBoundingClientRect()
+    const pad = 8
+    let shift = 0
+    if (rect.bottom > window.innerHeight - pad) shift = window.innerHeight - pad - rect.bottom
+    if (rect.top + shift < pad) shift += pad - (rect.top + shift)
+    setSubShift(shift)
+  }, [openSub, pos, items])
 
   useEffect(() => {
     if (!point) return
@@ -159,11 +180,15 @@ export function ContextMenu({ point, items, onClose, title }: ContextMenuProps) 
 
               {item.children && openSub === item.id && (
                 <div
+                  ref={subRef}
+                  style={window.innerWidth >= 768 && subShift !== 0 ? { transform: `translateY(${subShift}px)` } : undefined}
                   className={[
-                    // Phones: expand inline inside the scrollable menu so the
-                    // submenu can never fall outside the viewport. Desktop:
-                    // keep the floating fly-out.
-                    'glass-strong relative mt-1 w-full rounded-xl p-1.5 md:absolute md:top-0 md:mt-0 md:w-auto md:min-w-[190px]',
+                    // On desktop the fly-out opens beside the menu with its top
+                    // aligned to the item; `subShift` nudges it up when it
+                    // would overflow the viewport bottom (many entries, e.g.
+                    // the LAN device picker, also scroll internally). Phones
+                    // expand inline inside the scrollable menu.
+                    'glass-strong relative mt-1 w-full rounded-xl p-1.5 md:absolute md:top-0 md:mt-0 md:max-h-[min(60vh,340px)] md:w-auto md:min-w-[190px] md:overflow-y-auto',
                     pos && pos.x + 420 > window.innerWidth ? 'md:right-full md:mr-1' : 'md:left-full md:ml-1',
                   ].join(' ')}
                   role="menu"
