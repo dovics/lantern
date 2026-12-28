@@ -19,7 +19,8 @@ const deviceColumns = `id, mac, ip, hostname, name, note, vendor, type, online, 
 	first_seen, last_seen, online_since, uptime_seconds, disconnects, type_source,
 	type_reason, type_confidence, open_ports, model,
 	http_title, http_server, http_port,
-	network, tailnet_id, tailnet_dns_name, os, exit_node, tags, cur_addr`
+	network, tailnet_id, tailnet_dns_name, os, exit_node, tags, cur_addr,
+	ports_scanned_at, mdns_services`
 
 // ListDevices returns all known devices (LAN and tailnet), self rows first
 // (is_self DESC), then the gateway, then LAN devices sorted by IP followed by
@@ -164,6 +165,10 @@ func (s *Store) UpsertDevice(ctx context.Context, d scanner.Device) (scanner.Dev
 	if err != nil {
 		return scanner.Device{}, fmt.Errorf("store: marshal open_ports: %w", err)
 	}
+	mdnsServices, err := json.Marshal(nonNilMDNSServices(d.MDNSServices))
+	if err != nil {
+		return scanner.Device{}, fmt.Errorf("store: marshal mdns_services: %w", err)
+	}
 	onlineSince := int64(0)
 	if d.Online {
 		onlineSince = now
@@ -181,8 +186,9 @@ func (s *Store) UpsertDevice(ctx context.Context, d scanner.Device) (scanner.Dev
 			first_seen, last_seen, online_since, uptime_seconds, disconnects, type_source,
 			type_reason, type_confidence, open_ports, model, http_title, http_server, http_port,
 			created_at, updated_at,
-			network, tailnet_id, tailnet_dns_name, os, exit_node, tags, cur_addr)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			network, tailnet_id, tailnet_dns_name, os, exit_node, tags, cur_addr,
+			ports_scanned_at, mdns_services)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`+conflict+` DO UPDATE SET
 			ip         = CASE WHEN excluded.ip <> '' THEN excluded.ip ELSE devices.ip END,
 			hostname   = CASE WHEN excluded.hostname <> '' THEN excluded.hostname ELSE devices.hostname END,
@@ -214,12 +220,15 @@ func (s *Store) UpsertDevice(ctx context.Context, d scanner.Device) (scanner.Dev
 			exit_node  = excluded.exit_node,
 			tags       = excluded.tags,
 			cur_addr   = CASE WHEN excluded.cur_addr <> '' THEN excluded.cur_addr ELSE devices.cur_addr END,
+			ports_scanned_at = CASE WHEN excluded.ports_scanned_at > 0 THEN excluded.ports_scanned_at ELSE devices.ports_scanned_at END,
+			mdns_services = CASE WHEN excluded.mdns_services <> '[]' THEN excluded.mdns_services ELSE devices.mdns_services END,
 			updated_at = excluded.updated_at
 	`, d.MAC, d.IP, d.Hostname, d.Name, d.Note, d.Vendor, d.Type, d.Online, d.IsGateway,
 		string(services), d.FirstSeen, d.LastSeen, onlineSince, typeSource,
 		d.TypeReason, d.TypeConfidence, string(openPorts), d.Model,
 		d.HTTPTitle, d.HTTPServer, d.HTTPPort, now, now,
-		network, d.TailnetID, d.TailnetDNSName, d.OS, d.ExitNode, string(tags), d.CurAddr)
+		network, d.TailnetID, d.TailnetDNSName, d.OS, d.ExitNode, string(tags), d.CurAddr,
+		d.PortsScannedAt, string(mdnsServices))
 	if err != nil {
 		return scanner.Device{}, fmt.Errorf("store: upsert device: %w", err)
 	}
@@ -275,6 +284,10 @@ func (s *Store) InsertDeviceIfMissing(ctx context.Context, d scanner.Device) (de
 	if err != nil {
 		return scanner.Device{}, false, fmt.Errorf("store: marshal open_ports: %w", err)
 	}
+	mdnsServices, err := json.Marshal(nonNilMDNSServices(d.MDNSServices))
+	if err != nil {
+		return scanner.Device{}, false, fmt.Errorf("store: marshal mdns_services: %w", err)
+	}
 	online := 0
 	onlineSince := int64(0)
 	if d.Online {
@@ -294,14 +307,16 @@ func (s *Store) InsertDeviceIfMissing(ctx context.Context, d scanner.Device) (de
 			first_seen, last_seen, online_since, uptime_seconds, disconnects, type_source,
 			type_reason, type_confidence, open_ports, model, http_title, http_server, http_port,
 			created_at, updated_at,
-			network, tailnet_id, tailnet_dns_name, os, exit_node, tags, cur_addr)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			network, tailnet_id, tailnet_dns_name, os, exit_node, tags, cur_addr,
+			ports_scanned_at, mdns_services)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`+conflict+` DO NOTHING
 	`, d.MAC, d.IP, d.Hostname, d.Name, d.Note, d.Vendor, d.Type, online, d.IsGateway,
 		string(services), d.FirstSeen, d.LastSeen, onlineSince, typeSource,
 		d.TypeReason, d.TypeConfidence, string(openPorts), d.Model,
 		d.HTTPTitle, d.HTTPServer, d.HTTPPort, now, now,
-		network, d.TailnetID, d.TailnetDNSName, d.OS, d.ExitNode, string(tags), d.CurAddr)
+		network, d.TailnetID, d.TailnetDNSName, d.OS, d.ExitNode, string(tags), d.CurAddr,
+		d.PortsScannedAt, string(mdnsServices))
 	if err != nil {
 		return scanner.Device{}, false, fmt.Errorf("store: insert device: %w", err)
 	}
@@ -358,6 +373,16 @@ type DeviceIdentity struct {
 	HTTPTitle  string
 	HTTPServer string
 	HTTPPort   int
+	// ResetHTTP, when true, clears the stored HTTP fingerprint before applying
+	// HTTPTitle/HTTPServer/HTTPPort (used by a rescan so a stale hint from a
+	// previously open port does not linger when the new scan finds none).
+	ResetHTTP bool
+	// PortsScannedAt, when > 0, records the unix second of the latest port
+	// fingerprint (0 leaves it unchanged).
+	PortsScannedAt int64
+	// MDNSServices, when non-nil, is merged into the stored mDNS service
+	// instances (deduplicated, capped at 32). nil leaves them unchanged.
+	MDNSServices []scanner.MDNSServiceInstance
 }
 
 // UpdateDeviceIdentity applies discovery-derived metadata to a device.
@@ -369,7 +394,8 @@ func (s *Store) UpdateDeviceIdentity(ctx context.Context, id int64, in DeviceIde
 	if d.IsSelf {
 		// Self rows are maintained exclusively by UpsertSelfDevice: discovery
 		// observations (mDNS/SSDP/ARP/probe) must never rewrite their identity,
-		// services or online-derived metadata.
+		// services or online-derived metadata. Manual rescan results go through
+		// UpdateDeviceScanResult instead.
 		return nil
 	}
 	ip := d.IP
@@ -444,6 +470,9 @@ func (s *Store) UpdateDeviceIdentity(ctx context.Context, id int64, in DeviceIde
 		openPorts = in.OpenPorts
 	}
 	httpTitle, httpServer, httpPort := d.HTTPTitle, d.HTTPServer, d.HTTPPort
+	if in.ResetHTTP {
+		httpTitle, httpServer, httpPort = "", "", 0
+	}
 	if in.HTTPTitle != "" {
 		httpTitle = in.HTTPTitle
 	}
@@ -452,6 +481,14 @@ func (s *Store) UpdateDeviceIdentity(ctx context.Context, id int64, in DeviceIde
 	}
 	if in.HTTPPort > 0 {
 		httpPort = in.HTTPPort
+	}
+	portsScannedAt := d.PortsScannedAt
+	if in.PortsScannedAt > 0 {
+		portsScannedAt = in.PortsScannedAt
+	}
+	mdnsServices := d.MDNSServices
+	if in.MDNSServices != nil {
+		mdnsServices = scanner.MergeMDNSServices(d.MDNSServices, in.MDNSServices)
 	}
 	svcJSON, err := json.Marshal(services)
 	if err != nil {
@@ -465,17 +502,146 @@ func (s *Store) UpdateDeviceIdentity(ctx context.Context, id int64, in DeviceIde
 	if err != nil {
 		return fmt.Errorf("store: marshal open_ports: %w", err)
 	}
+	mdnsJSON, err := json.Marshal(nonNilMDNSServices(mdnsServices))
+	if err != nil {
+		return fmt.Errorf("store: marshal mdns_services: %w", err)
+	}
 	_, err = s.db.ExecContext(ctx, `
 		UPDATE devices SET ip = ?, hostname = ?, vendor = ?, type = ?, type_reason = ?, type_confidence = ?,
 			services = ?, open_ports = ?, model = ?, http_title = ?, http_server = ?, http_port = ?, is_gateway = ?,
-			last_seen = ?, updated_at = ?, tailnet_dns_name = ?, os = ?, exit_node = ?, tags = ?, cur_addr = ? WHERE id = ?`,
+			last_seen = ?, updated_at = ?, tailnet_dns_name = ?, os = ?, exit_node = ?, tags = ?, cur_addr = ?,
+			ports_scanned_at = ?, mdns_services = ? WHERE id = ?`,
 		ip, hostname, vendor, devType, typeReason, typeConfidence, string(svcJSON), string(portsJSON),
 		model, httpTitle, httpServer, httpPort, isGateway, lastSeen, time.Now().Unix(),
-		tailnetDNSName, osName, exitNode, string(tagsJSON), curAddr, id)
+		tailnetDNSName, osName, exitNode, string(tagsJSON), curAddr,
+		portsScannedAt, string(mdnsJSON), id)
 	if err != nil {
 		return fmt.Errorf("store: update device identity: %w", err)
 	}
 	return nil
+}
+
+// ScanResultUpdate carries the port-scan result columns written by
+// UpdateDeviceScanResult (used by POST /api/services/rescan, including the
+// LAN self row whose identity UpdateDeviceIdentity intentionally ignores).
+type ScanResultUpdate struct {
+	// OpenPorts, when non-nil, replaces the stored port fingerprint (an empty
+	// non-nil slice clears it). nil leaves it unchanged.
+	OpenPorts []int
+	// HTTP fingerprint. ResetHTTP clears the stored hint before applying the
+	// non-empty title/server/port below.
+	ResetHTTP  bool
+	HTTPTitle  string
+	HTTPServer string
+	HTTPPort   int
+	// PortsScannedAt, when > 0, records the scan completion time (unix s).
+	PortsScannedAt int64
+	// MDNSServices, when non-nil, is merged into the stored instances.
+	MDNSServices []scanner.MDNSServiceInstance
+}
+
+// UpdateDeviceScanResult applies a port scan result (open_ports, http_*,
+// ports_scanned_at, optional mdns_services merge) to any device row, including
+// the LAN self row, without touching its identity fields.
+func (s *Store) UpdateDeviceScanResult(ctx context.Context, id int64, in ScanResultUpdate) error {
+	d, err := s.GetDevice(ctx, id)
+	if err != nil {
+		return err
+	}
+	openPorts := d.OpenPorts
+	if in.OpenPorts != nil {
+		openPorts = in.OpenPorts
+	}
+	httpTitle, httpServer, httpPort := d.HTTPTitle, d.HTTPServer, d.HTTPPort
+	if in.ResetHTTP {
+		httpTitle, httpServer, httpPort = "", "", 0
+	}
+	if in.HTTPTitle != "" {
+		httpTitle = in.HTTPTitle
+	}
+	if in.HTTPServer != "" {
+		httpServer = in.HTTPServer
+	}
+	if in.HTTPPort > 0 {
+		httpPort = in.HTTPPort
+	}
+	portsScannedAt := d.PortsScannedAt
+	if in.PortsScannedAt > 0 {
+		portsScannedAt = in.PortsScannedAt
+	}
+	mdnsServices := d.MDNSServices
+	if in.MDNSServices != nil {
+		mdnsServices = scanner.MergeMDNSServices(d.MDNSServices, in.MDNSServices)
+	}
+	portsJSON, err := json.Marshal(nonNilInts(openPorts))
+	if err != nil {
+		return fmt.Errorf("store: marshal open_ports: %w", err)
+	}
+	mdnsJSON, err := json.Marshal(nonNilMDNSServices(mdnsServices))
+	if err != nil {
+		return fmt.Errorf("store: marshal mdns_services: %w", err)
+	}
+	_, err = s.db.ExecContext(ctx, `
+		UPDATE devices SET open_ports = ?, http_title = ?, http_server = ?, http_port = ?,
+			ports_scanned_at = ?, mdns_services = ?, updated_at = ? WHERE id = ?`,
+		string(portsJSON), httpTitle, httpServer, httpPort, portsScannedAt, string(mdnsJSON), time.Now().Unix(), d.ID)
+	if err != nil {
+		return fmt.Errorf("store: update device scan result: %w", err)
+	}
+	return nil
+}
+
+// applyScanResultFields is kept for reference by self-row callers; it is not
+// used by UpdateDeviceIdentity (which ignores self rows entirely).
+func (s *Store) applyScanResultFields(ctx context.Context, d scanner.Device, in DeviceIdentity) error {
+	openPorts := d.OpenPorts
+	if in.OpenPorts != nil {
+		openPorts = in.OpenPorts
+	}
+	httpTitle, httpServer, httpPort := d.HTTPTitle, d.HTTPServer, d.HTTPPort
+	if in.ResetHTTP {
+		httpTitle, httpServer, httpPort = "", "", 0
+	}
+	if in.HTTPTitle != "" {
+		httpTitle = in.HTTPTitle
+	}
+	if in.HTTPServer != "" {
+		httpServer = in.HTTPServer
+	}
+	if in.HTTPPort > 0 {
+		httpPort = in.HTTPPort
+	}
+	portsScannedAt := d.PortsScannedAt
+	if in.PortsScannedAt > 0 {
+		portsScannedAt = in.PortsScannedAt
+	}
+	mdnsServices := d.MDNSServices
+	if in.MDNSServices != nil {
+		mdnsServices = scanner.MergeMDNSServices(d.MDNSServices, in.MDNSServices)
+	}
+	portsJSON, err := json.Marshal(nonNilInts(openPorts))
+	if err != nil {
+		return fmt.Errorf("store: marshal open_ports: %w", err)
+	}
+	mdnsJSON, err := json.Marshal(nonNilMDNSServices(mdnsServices))
+	if err != nil {
+		return fmt.Errorf("store: marshal mdns_services: %w", err)
+	}
+	_, err = s.db.ExecContext(ctx, `
+		UPDATE devices SET open_ports = ?, http_title = ?, http_server = ?, http_port = ?,
+			ports_scanned_at = ?, mdns_services = ?, updated_at = ? WHERE id = ?`,
+		string(portsJSON), httpTitle, httpServer, httpPort, portsScannedAt, string(mdnsJSON), time.Now().Unix(), d.ID)
+	if err != nil {
+		return fmt.Errorf("store: update scan result fields: %w", err)
+	}
+	return nil
+}
+
+func nonNilMDNSServices(s []scanner.MDNSServiceInstance) []scanner.MDNSServiceInstance {
+	if s == nil {
+		return []scanner.MDNSServiceInstance{}
+	}
+	return s
 }
 
 // SetOnline marks a device online or offline and maintains the session
@@ -712,13 +878,16 @@ func scanDevice(r rowScanner) (scanner.Device, error) {
 		exitNode            int
 		tags                string
 		openPorts           string
+		portsScannedAt      int64
+		mdnsServices        string
 	)
 	err := r.Scan(&d.ID, &d.MAC, &d.IP, &d.Hostname, &d.Name, &d.Note, &d.Vendor, &d.Type,
 		&online, &gateway, &isSelf, &services, &firstSeen, &lastSeen,
 		&onlineSince, &uptime, &disconnects, &typeSource,
 		&d.TypeReason, &d.TypeConfidence, &openPorts, &d.Model,
 		&d.HTTPTitle, &d.HTTPServer, &d.HTTPPort,
-		&network, &tailnetID, &tailnetDNSName, &osName, &exitNode, &tags, &d.CurAddr)
+		&network, &tailnetID, &tailnetDNSName, &osName, &exitNode, &tags, &d.CurAddr,
+		&portsScannedAt, &mdnsServices)
 	if err != nil {
 		return scanner.Device{}, err
 	}
@@ -747,6 +916,13 @@ func scanDevice(r rowScanner) (scanner.Device, error) {
 		_ = json.Unmarshal([]byte(openPorts), &d.OpenPorts)
 	}
 	d.OpenPorts = nonNilInts(d.OpenPorts)
+	d.PortsScannedAt = portsScannedAt
+	if mdnsServices != "" {
+		_ = json.Unmarshal([]byte(mdnsServices), &d.MDNSServices)
+	}
+	if len(d.MDNSServices) == 0 {
+		d.MDNSServices = nil
+	}
 	return d, nil
 }
 
