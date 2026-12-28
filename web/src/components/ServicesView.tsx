@@ -246,11 +246,56 @@ export function ServicesView({ devices, demo }: ServicesViewProps) {
             </div>
           </div>
         </div>
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
           {updated != null && (
             <span className="hidden text-[10.5px] text-slate-600 sm:inline">
               更新于 {new Date((updated > 1e12 ? updated : updated * 1000)).toLocaleTimeString()}
             </span>
+          )}
+          {rescanSupported && (
+            <>
+              <label className="sr-only" htmlFor="services-rescan-scope">
+                扫描范围
+              </label>
+              <select
+                id="services-rescan-scope"
+                value={scope}
+                onChange={(e) => setScope(e.target.value as 'lan' | 'all' | 'tailnet')}
+                disabled={scanningActive}
+                data-testid="services-rescan-scope"
+                title="选择「重新扫描服务」的扫描范围"
+                className="rounded-xl border border-white/10 bg-white/[0.04] px-2 py-1.5 text-[11.5px] text-slate-200 outline-none transition-colors hover:border-cyan-300/40 focus:border-cyan-300/50 disabled:opacity-50"
+              >
+                <option value="lan" className="bg-slate-900">
+                  仅局域网
+                </option>
+                <option value="all" className="bg-slate-900">
+                  局域网 + Tailscale
+                </option>
+                <option value="tailnet" className="bg-slate-900">
+                  仅 Tailscale
+                </option>
+              </select>
+              <button
+                type="button"
+                onClick={() => startQuick(scope)}
+                disabled={scanningActive || submitting || demo}
+                data-testid="services-rescan"
+                title={
+                  scanningActive
+                    ? '服务扫描正在进行中'
+                    : '按当前指纹端口（含自定义端口）重新扫描所选范围内的设备'
+                }
+                className="flex items-center gap-1.5 rounded-xl border border-cyan-300/30 bg-cyan-400/12 px-3 py-1.5 text-[12px] font-medium text-cyan-100 transition-colors hover:border-cyan-300/55 hover:bg-cyan-400/18 disabled:cursor-not-allowed disabled:opacity-55"
+              >
+                {scanningActive ? (
+                  <RefreshCw size={13} className="animate-spin" />
+                ) : (
+                  <Radar size={13} />
+                )}
+                {scanningActive ? '扫描中…' : '重新扫描服务'}
+              </button>
+            </>
           )}
           <button
             type="button"
@@ -264,6 +309,14 @@ export function ServicesView({ devices, demo }: ServicesViewProps) {
           </button>
         </div>
       </div>
+
+      {/* Scan progress */}
+      {scan.active && (
+        <ScanProgress
+          scan={scan}
+          devices={deviceById}
+        />
+      )}
 
       {/* Filters */}
       <div className="glass flex shrink-0 flex-col gap-2.5 rounded-2xl px-4 py-3">
@@ -339,6 +392,20 @@ export function ServicesView({ devices, demo }: ServicesViewProps) {
         </div>
       </div>
 
+      {/* Per-device scan status: last scan time + quick rescan / full port scan */}
+      {rescanSupported && devices.length > 0 && (
+        <DeviceScanStrip
+          devices={devices}
+          services={services}
+          scanningActive={scanningActive}
+          activeDeviceId={scan.active ? scan.deviceId : undefined}
+          open={deviceGroupOpen}
+          onToggle={() => setDeviceGroupOpen((v) => !v)}
+          onQuickRescan={startDeviceQuick}
+          onFullScan={(d) => setFullTarget(d)}
+        />
+      )}
+
       {/* Body */}
       <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
         {query.isLoading ? (
@@ -363,7 +430,11 @@ export function ServicesView({ devices, demo }: ServicesViewProps) {
         ) : total === 0 ? (
           <EmptyCard
             title="尚未发现服务"
-            text="后端已连接，但暂未识别到可访问的服务。可在「设置」中开启 Web/SSH 探测，或稍后刷新扫描。"
+            text={
+              rescanSupported
+                ? '后端已连接，但暂未识别到可访问的服务。点击上方「重新扫描服务」按指纹端口扫描局域网（可在「设置」中追加自定义端口），或对单台局域网设备执行「全端口扫描」。'
+                : '后端已连接，但暂未识别到可访问的服务。可在「设置」中配置「服务指纹端口」，或稍后刷新查看后台发现结果。'
+            }
             onRetry={() => void query.refetch()}
           />
         ) : filtered.length === 0 ? (
@@ -539,6 +610,19 @@ export function ServicesView({ devices, demo }: ServicesViewProps) {
                           mstsc /v:{action.copyValue}
                         </span>
                       )}
+                      {rescanSupported && deviceById.has(s.device_id) && (
+                        <button
+                          type="button"
+                          onClick={() => startDeviceQuick(s.device_id)}
+                          disabled={scanningActive}
+                          title={`重新扫描 ${s.device_name || deviceById.get(s.device_id)?.hostname || '该设备'} 的常用服务端口`}
+                          data-testid="service-rescan-device"
+                          className="ml-auto flex items-center gap-1 rounded-xl border border-white/10 bg-white/[0.03] px-2 py-1.5 text-[10.5px] text-slate-400 transition-colors hover:border-cyan-300/40 hover:text-cyan-100 disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          <Radar size={11} className={scan.active && scan.deviceId === s.device_id ? 'animate-spin' : ''} />
+                          重扫此设备
+                        </button>
+                      )}
                     </div>
                   </motion.article>
                 )
@@ -547,6 +631,14 @@ export function ServicesView({ devices, demo }: ServicesViewProps) {
           </motion.div>
         )}
       </div>
+
+      <FullScanDialog
+        device={fullTarget}
+        deviceIps={fullTarget?.ip || ''}
+        disabled={scanningActive}
+        onCancel={() => setFullTarget(null)}
+        onConfirm={confirmFullScan}
+      />
     </div>
   )
 }
@@ -603,6 +695,8 @@ function sourceLabel(source: string): string {
       return '设备特征'
     case 'mdns':
       return 'mDNS'
+    case 'mdns-srv':
+      return 'mDNS SRV'
     case 'ssdp':
       return 'SSDP'
     case 'type':
@@ -680,6 +774,291 @@ function EmptyCard({
             <RefreshCw size={13} /> {retryLabel}
           </button>
         )}
+      </div>
+    </div>
+  )
+}
+
+/** Live progress for an in-flight quick or full service scan (SSE driven). */
+function ScanProgress({
+  scan,
+  devices,
+}: {
+  scan: ServiceScanLike
+  devices: Map<number, Device>
+}) {
+  const isFull = scan.mode === 'full'
+  const total = scan.totalPorts && scan.totalPorts > 0 ? scan.totalPorts : 0
+  const done = Math.min(scan.donePorts ?? 0, total || Number.MAX_SAFE_INTEGER)
+  const pct = total > 0 ? Math.max(0, Math.min(100, Math.round((done / total) * 100))) : null
+  const dev = scan.deviceId != null ? devices.get(scan.deviceId) : undefined
+  const devName =
+    dev != null
+      ? deviceTitle(dev)
+      : scan.deviceId != null
+        ? `设备 #${scan.deviceId}`
+        : scan.deviceIds && scan.deviceIds.length > 0
+          ? `${scan.deviceIds.length} 台设备`
+          : undefined
+  const openPorts = scan.openPorts ?? []
+  const phaseLabel =
+    scan.phase === 'enrich' ? '指纹识别中' : scan.phase === 'done' ? '已完成' : '扫描端口'
+  return (
+    <div
+      className="glass shrink-0 rounded-2xl px-4 py-3"
+      data-testid="services-scan-progress"
+      role="status"
+      aria-live="polite"
+    >
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-slate-200">
+        <span className="flex items-center gap-1.5 font-medium text-cyan-100">
+          <Radar size={13} className="animate-spin" />
+          {isFull ? '全端口扫描中' : '服务扫描中'}
+        </span>
+        <span className="text-slate-400" data-testid="services-scan-progress-text">
+          {phaseLabel}
+          {total > 0 ? ` ${done}/${total} 端口` : ''}
+          {pct != null ? `（${pct}%）` : ''}
+          {devName ? ` · ${devName}` : ''}
+        </span>
+        {openPorts.length > 0 && (
+          <span className="font-mono text-[11px] text-emerald-200/90" data-testid="services-scan-found">
+            已发现 {openPorts.length} 个开放端口{isFull ? `：${openPorts.slice(0, 16).join(', ')}${openPorts.length > 16 ? '…' : ''}` : ''}
+          </span>
+        )}
+      </div>
+      <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/8">
+        <div
+          className={[
+            'h-full rounded-full transition-all duration-300',
+            pct == null ? 'w-full animate-pulse bg-cyan-400/40' : 'bg-gradient-to-r from-cyan-400 to-blue-500',
+          ].join(' ')}
+          style={pct == null ? undefined : { width: `${pct}%` }}
+          data-testid="services-scan-progress-bar"
+        />
+      </div>
+    </div>
+  )
+}
+
+/** Minimal structural type accepted by ScanProgress (keeps the store decoupled). */
+interface ServiceScanLike {
+  mode?: string
+  deviceId?: number
+  deviceIds?: number[]
+  phase?: string
+  donePorts?: number
+  totalPorts?: number
+  openPorts?: number[]
+}
+
+/**
+ * Per-device scan status strip: last port scan time (ports_scanned_at),
+ * last result (open ports), mDNS SRV instances, quick rescan and full port
+ * scan entry points (full scan is LAN-only).
+ */
+function DeviceScanStrip({
+  devices,
+  services,
+  scanningActive,
+  activeDeviceId,
+  open,
+  onToggle,
+  onQuickRescan,
+  onFullScan,
+}: {
+  devices: Device[]
+  services: ServiceEntry[]
+  scanningActive: boolean
+  activeDeviceId?: number
+  open: boolean
+  onToggle: () => void
+  onQuickRescan: (deviceId: number) => void
+  onFullScan: (device: Device) => void
+}) {
+  // Service counts per device for the "上次结果" summary.
+  const serviceCounts = useMemo(() => {
+    const m = new Map<number, number>()
+    for (const s of services) m.set(s.device_id, (m.get(s.device_id) ?? 0) + 1)
+    return m
+  }, [services])
+  // Only devices with services or on the LAN need a scan row? Show all except
+  // tailnet rows (tailnet quick scan is via the top scope), but keep it compact.
+  const rows = devices
+  return (
+    <div className="glass shrink-0 rounded-2xl px-4 py-2.5" data-testid="services-device-scan">
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={open}
+        data-testid="services-device-scan-toggle"
+        className="flex w-full items-center gap-2 text-left text-[12px] font-medium text-slate-200"
+      >
+        <Clock size={13} className="text-cyan-300" />
+        设备扫描状态
+        <span className="text-[10.5px] font-normal text-slate-500">
+          {rows.length} 台设备 · 上次扫描时间与按设备重扫 / 全端口扫描
+        </span>
+        <span className="ml-auto text-[10.5px] text-slate-500">{open ? '收起' : '展开'}</span>
+      </button>
+      {open && (
+        <div className="mt-2 flex max-h-[220px] flex-col gap-1.5 overflow-y-auto pr-0.5 md:max-h-[180px]">
+          {rows.map((d) => {
+            const tailnet = (d.network ?? 'lan') === 'tailnet'
+            const scannedAt = d.ports_scanned_at
+            const openPorts = d.open_ports ?? []
+            const mdns = d.mdns_services ?? []
+            const svcCount = serviceCounts.get(d.id) ?? 0
+            const busy = scanningActive && activeDeviceId === d.id
+            return (
+              <div
+                key={d.id}
+                className="flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-xl border border-white/8 bg-white/[0.03] px-3 py-2"
+                data-testid={`device-scan-row-${d.id}`}
+              >
+                <div className="min-w-0 flex-1 basis-[190px]">
+                  <div className="flex items-center gap-1.5 text-[12px] text-slate-200">
+                    <span className="truncate">{deviceTitle(d)}</span>
+                    <span className="font-mono text-[10px] text-slate-500">{d.ip || '—'}</span>
+                    {tailnet && (
+                      <span className="shrink-0 rounded-full bg-teal-400/15 px-1.5 py-px text-[9px] text-teal-200">
+                        Tailscale
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] text-slate-500">
+                    <span
+                      data-testid={`device-scan-last-${d.id}`}
+                      title={scannedAt ? formatDateTime(scannedAt) : '该设备尚未经过端口扫描'}
+                    >
+                      {scannedAt
+                        ? `上次扫描：${relativeTime(scannedAt)}`
+                        : '尚未扫描'}
+                    </span>
+                    <span
+                      data-testid={`device-scan-result-${d.id}`}
+                      title={openPorts.length > 0 ? `开放端口：${openPorts.join(', ')}` : undefined}
+                    >
+                      上次结果：{openPorts.length > 0 ? `开放 ${openPorts.length} 个端口` : '无开放端口'}
+                      {svcCount > 0 ? ` · ${svcCount} 项服务` : ''}
+                    </span>
+                    {mdns.length > 0 && (
+                      <span
+                        className="truncate text-slate-400"
+                        title={mdns
+                          .map((m) => `${m.service}${m.port ? `:${m.port}` : ''}${m.name ? ` (${m.name})` : ''}`)
+                          .join('\n')}
+                        data-testid={`device-mdns-${d.id}`}
+                      >
+                        mDNS：{mdns.slice(0, 3).map((m) => `${m.service}${m.port ? `:${m.port}` : ''}`).join('、')}
+                        {mdns.length > 3 ? ` 等 ${mdns.length} 项` : ''}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onQuickRescan(d.id)}
+                    disabled={scanningActive}
+                    data-testid={`device-rescan-${d.id}`}
+                    title="按指纹端口快速重扫此设备"
+                    className="flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1 text-[10.5px] text-slate-300 transition-colors hover:border-cyan-300/40 hover:text-cyan-100 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <Radar size={11} className={busy ? 'animate-spin' : ''} />
+                    重扫
+                  </button>
+                  {!tailnet && (
+                    <button
+                      type="button"
+                      onClick={() => onFullScan(d)}
+                      disabled={scanningActive}
+                      data-testid={`device-fullscan-${d.id}`}
+                      title="扫描此设备的全部 1-65535 端口（耗时较长，仅限局域网设备）"
+                      className="flex items-center gap-1 rounded-lg border border-amber-300/25 bg-amber-400/10 px-2 py-1 text-[10.5px] text-amber-100 transition-colors hover:border-amber-300/50 hover:bg-amber-400/16 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      全端口扫描
+                    </button>
+                  )}
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** Confirmation modal for the long-running full 1-65535 port scan of one LAN device. */
+function FullScanDialog({
+  device,
+  deviceIps,
+  disabled,
+  onCancel,
+  onConfirm,
+}: {
+  device: Device | null
+  deviceIps: string
+  disabled: boolean
+  onCancel: () => void
+  onConfirm: () => void
+}) {
+  useEffect(() => {
+    if (!device) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onCancel()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [device, onCancel])
+
+  if (!device) return null
+  return (
+    <div
+      className="fixed inset-0 z-[900] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onCancel()
+      }}
+      role="dialog"
+      aria-modal="true"
+      aria-label="确认全端口扫描"
+      data-testid="fullscan-dialog"
+    >
+      <div className="glass-strong w-full max-w-[420px] rounded-2xl p-5 shadow-[0_24px_80px_-24px_rgba(0,0,0,0.9)]">
+        <div className="flex items-center gap-2 text-[14px] font-semibold text-slate-100">
+          <TriangleAlert size={16} className="text-amber-300" />
+          确认全端口扫描
+        </div>
+        <div className="mt-2 text-[12.5px] leading-relaxed text-slate-300">
+          将对 <span className="font-medium text-slate-100">{deviceTitle(device)}</span>
+          {deviceIps ? `（${deviceIps}）` : ''} 的 <span className="font-mono text-amber-200">1–65535</span>{' '}
+          全部 TCP 端口执行连接探测。
+        </div>
+        <ul className="mt-3 list-inside list-disc space-y-1 text-[11.5px] leading-relaxed text-slate-400">
+          <li>全端口扫描耗时较长（通常数分钟，最长约 10 分钟自动停止）。</li>
+          <li>同一时间只允许一个服务扫描任务；扫描期间其他重扫入口会暂时禁用。</li>
+          <li>仅支持局域网（LAN）设备，结果会更新该设备的开放端口与服务目录。</li>
+        </ul>
+        <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={onCancel}
+            data-testid="fullscan-cancel"
+            className="rounded-xl px-3.5 py-2 text-[12.5px] text-slate-400 transition-colors hover:bg-white/[0.06] hover:text-slate-200"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            onClick={onConfirm}
+            disabled={disabled}
+            data-testid="fullscan-confirm"
+            className="flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-amber-400 to-orange-500 px-4 py-2 text-[12.5px] font-semibold text-slate-950 transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <CheckCircle2 size={13} /> 开始全端口扫描
+          </button>
+        </div>
       </div>
     </div>
   )
