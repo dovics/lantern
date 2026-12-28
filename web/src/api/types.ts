@@ -839,6 +839,13 @@ export interface SpeedPoint {
   bytes?: number | null
   ok: boolean
   error?: string
+  /** Upload probe result. Three states: absent/null = not measured, up_ok=false + up_error = failed, up_ok=true = success. */
+  up_mbps?: number | null
+  up_bytes?: number | null
+  up_duration_ms?: number | null
+  up_ttfb_ms?: number | null
+  up_ok?: boolean | null
+  up_error?: string
 }
 
 export interface SpeedSummary {
@@ -846,6 +853,11 @@ export interface SpeedSummary {
   max_mbps?: number | null
   min_mbps?: number | null
   samples?: number
+  /** Upload summary: only successful upload samples are counted. */
+  up_avg_mbps?: number | null
+  up_max_mbps?: number | null
+  up_min_mbps?: number | null
+  up_samples?: number
 }
 
 export interface SpeedMetricsResponse {
@@ -853,6 +865,10 @@ export interface SpeedMetricsResponse {
   from?: number
   to?: number
   url?: string
+  /** Current upload probe endpoint (empty/omitted when not configured). */
+  upload_url?: string
+  upload_bytes?: number
+  upload_timeout_ms?: number
   interval_sec?: number
   running?: boolean
   last_run_at?: number
