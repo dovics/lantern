@@ -8,7 +8,6 @@ import {
   deviceTitle,
   formatDuration,
   formatTime,
-  isManualType,
   isTailnet,
   osIcon,
   osLabel,
@@ -90,7 +89,6 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
 
   const accent = online ? meta.color : '#64748b'
   const title = deviceTitle(device)
-  const manual = isManualType(device)
   const tailnet = isTailnet(device)
   const osName = osLabel(device.os)
   const OsIcon = osIcon(device.os)
@@ -100,6 +98,18 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
   const mergedOnline = merged ? merged.online : false
   const linkInfo = merged && device.link ? linkAutoLabel(device.link.source) : ''
   const memberIps = members.map((m) => m.ip).filter(Boolean)
+  // Dual-network cards (LAN device linked to a Tailscale record, or a tailnet
+  // peer linked to a LAN device) show BOTH IPs clearly: LAN IP first for LAN
+  // groups, then the Tailscale IP on its own line.
+  const linkedLanPeer = tailnet && !merged ? device.link?.linked_device ?? null : null
+  const linkedLanIp = linkedLanPeer && linkedLanPeer.network !== 'tailnet' ? linkedLanPeer.ip || '' : ''
+  const lanIp = tailnet && !merged ? linkedLanIp : device.ip || ''
+  const tailnetIp = merged ? merged.ip || '' : tailnet ? device.ip || '' : ''
+  const isDual = Boolean(lanIp && tailnetIp)
+  const primaryIsLan = !tailnet || Boolean(merged)
+  const hasBadges = Boolean(device.is_gateway || tailnet || merged || hasMembers || (linkedGroupName && !hasMembers))
+  const longTitle = title.length > 26
+  const veryLongTitle = title.length > 36
   const tooltip = [
     title,
     tailnet ? `Tailscale${osName ? ` · ${osName}` : ''}` : '',
@@ -114,7 +124,7 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
           .join('；')}`
       : '',
     meta.label,
-    manual ? '类型：手动指定' : typeHint ? `类型依据：${typeHint}` : '',
+    typeHint ? `类型依据：${typeHint}` : '',
     extras.join(' · '),
     tailnet ? '右键更多操作' : '双击重命名 · 右键更多操作',
   ]
@@ -239,81 +249,132 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
         </div>
 
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5">
-            <div
-              className={[
-                'truncate text-[13px] font-semibold tracking-tight',
-                online ? 'text-slate-50' : 'text-slate-400',
-              ].join(' ')}
-            >
-              {title}
+          {/* Title gets its own full-width line(s) so the device name is never
+              squeezed by badges; long names wrap up to two lines. */}
+          <div
+            className={[
+              'break-words [overflow-wrap:anywhere] font-semibold leading-snug tracking-tight',
+              veryLongTitle ? 'line-clamp-4 text-[10.5px] leading-tight' : longTitle ? 'line-clamp-2 text-[12px]' : 'line-clamp-2 text-[13px]',
+              online ? 'text-slate-50' : 'text-slate-400',
+            ].join(' ')}
+            title={title}
+            data-testid="node-title"
+          >
+            {title}
+          </div>
+          {hasBadges && (
+            <div className="mt-1 flex flex-wrap items-center gap-1" data-testid="node-badges">
+              {device.is_gateway && (
+                <span className="shrink-0 rounded bg-cyan-400/15 px-1.5 py-px text-[9.5px] font-medium text-cyan-200">
+                  网关
+                </span>
+              )}
+              {tailnet && (
+                <span
+                  className="shrink-0 rounded bg-teal-400/15 px-1.5 py-px text-[9.5px] font-semibold text-teal-200"
+                  title={`Tailscale tailnet 节点${osName ? ` · ${osName}` : ''}${device.tailnet_dns_name ? ` · ${device.tailnet_dns_name}` : ''}`}
+                  style={{ boxShadow: `inset 0 0 0 1px ${TAILNET_COLOR}40` }}
+                >
+                  Tailscale
+                </span>
+              )}
+              {merged && (
+                <span
+                  className="inline-flex shrink-0 items-center gap-0.5 rounded bg-teal-400/15 px-1.5 py-px text-[9.5px] font-semibold text-teal-200"
+                  title={`已关联 Tailscale 节点${mergedOs ? ` · ${mergedOs}` : ''}${merged.tailnet_dns_name ? ` · ${merged.tailnet_dns_name}` : ''}${linkInfo ? ` · ${linkInfo}` : ''}`}
+                  style={{ boxShadow: `inset 0 0 0 1px ${TAILNET_COLOR}40` }}
+                  data-testid="node-merged-tailscale-tag"
+                >
+                  <Waypoints size={9} /> Tailscale
+                </span>
+              )}
+              {hasMembers && (
+                <span
+                  className="inline-flex shrink-0 items-center gap-0.5 rounded bg-sky-400/15 px-1.5 py-px text-[9.5px] font-semibold text-sky-200"
+                  title={`已自动合并 ${members.length} 个随机 MAC 成员：${members
+                    .map((m) => `${m.title} ${m.ip || m.mac}${m.reason ? `（${m.reason}）` : ''}`)
+                    .join('；')}`}
+                  data-testid="node-merged-members-tag"
+                >
+                  <Layers size={9} /> ×{members.length + 1}
+                  {hasRandomMember ? ' · 随机 MAC' : ''}
+                </span>
+              )}
+              {linkedGroupName && !hasMembers && (
+                <span
+                  className="inline-flex shrink-0 items-center gap-0.5 rounded bg-teal-400/15 px-1.5 py-px text-[9.5px] font-semibold text-teal-200"
+                  title={`对应局域网合并组：${linkedGroupName}`}
+                >
+                  <Link2 size={9} /> {linkedGroupName}
+                </span>
+              )}
             </div>
-            {device.is_gateway && (
-              <span className="shrink-0 rounded bg-cyan-400/15 px-1.5 py-px text-[9.5px] font-medium text-cyan-200">
-                网关
+          )}
+          {/* Primary IP row: LAN IP for LAN groups (also on dual-network cards),
+              Tailscale IP for tailnet-only cards. */}
+          {primaryIsLan ? (
+            <div className="mt-1 flex items-center gap-1.5 whitespace-nowrap font-mono text-[11px] text-slate-400">
+              <span data-testid="node-lan-ip" className={online ? 'text-slate-200' : ''}>
+                {lanIp || '—'}
               </span>
-            )}
-            {tailnet && (
-              <span
-                className="shrink-0 rounded bg-teal-400/15 px-1.5 py-px text-[9.5px] font-semibold text-teal-200"
-                title={`Tailscale tailnet 节点${osName ? ` · ${osName}` : ''}${device.tailnet_dns_name ? ` · ${device.tailnet_dns_name}` : ''}`}
-                style={{ boxShadow: `inset 0 0 0 1px ${TAILNET_COLOR}40` }}
-              >
-                Tailscale
+              {isDual && (
+                <span className="shrink-0 rounded bg-cyan-400/12 px-1 py-px font-sans text-[9px] text-cyan-200/90">局域网</span>
+              )}
+              {online ? (
+                <span className="shrink-0 font-sans text-[10px] text-emerald-300/80">在线</span>
+              ) : (
+                <span className="inline-flex shrink-0 items-center gap-0.5 font-sans text-[10px] text-slate-500">
+                  <WifiOff size={10} /> 离线
+                </span>
+              )}
+            </div>
+          ) : (
+            <div className="mt-1 flex items-center gap-1.5 whitespace-nowrap font-mono text-[11px] text-slate-400">
+              <span data-testid="node-tailnet-ip" className={online ? 'text-teal-200' : 'text-teal-200/70'}>
+                {tailnetIp || '—'}
               </span>
-            )}
-            {merged && (
-              <span
-                className="inline-flex shrink-0 items-center gap-0.5 rounded bg-teal-400/15 px-1.5 py-px text-[9.5px] font-semibold text-teal-200"
-                title={`已关联 Tailscale 节点${mergedOs ? ` · ${mergedOs}` : ''}${merged.tailnet_dns_name ? ` · ${merged.tailnet_dns_name}` : ''}${linkInfo ? ` · ${linkInfo}` : ''}`}
-                style={{ boxShadow: `inset 0 0 0 1px ${TAILNET_COLOR}40` }}
-                data-testid="node-merged-tailscale-tag"
-              >
-                <Waypoints size={9} /> Tailscale
+              {isDual && (
+                <span className="shrink-0 rounded bg-teal-400/12 px-1 py-px font-sans text-[9px] text-teal-200/90">Tailscale</span>
+              )}
+              {online ? (
+                <span className="shrink-0 font-sans text-[10px] text-emerald-300/80">在线</span>
+              ) : (
+                <span className="inline-flex shrink-0 items-center gap-0.5 font-sans text-[10px] text-slate-500">
+                  <WifiOff size={10} /> 离线
+                </span>
+              )}
+            </div>
+          )}
+          {/* Dual-network: second IP line in the same clear font size. */}
+          {primaryIsLan && tailnetIp && (
+            <div
+              className="mt-1 flex items-center gap-1.5 whitespace-nowrap font-mono text-[11px] text-slate-400"
+              title={`Tailscale${mergedOs ? ` · ${mergedOs}` : ''}${merged?.tailnet_dns_name ? ` · ${merged.tailnet_dns_name}` : ''}${linkInfo ? ` · ${linkInfo}` : ''}`}
+              data-testid="node-merged-tailnet-line"
+            >
+              <Waypoints size={10} className="shrink-0 text-teal-300/80" />
+              <span data-testid="node-tailnet-ip" className={mergedOnline ? 'text-teal-200' : 'text-teal-200/70'}>
+                {tailnetIp || '—'}
               </span>
-            )}
-            {hasMembers && (
-              <span
-                className="inline-flex shrink-0 items-center gap-0.5 rounded bg-sky-400/15 px-1.5 py-px text-[9.5px] font-semibold text-sky-200"
-                title={`已自动合并 ${members.length} 个随机 MAC 成员：${members
-                  .map((m) => `${m.title} ${m.ip || m.mac}${m.reason ? `（${m.reason}）` : ''}`)
-                  .join('；')}`}
-                data-testid="node-merged-members-tag"
-              >
-                <Layers size={9} /> ×{members.length + 1}
-                {hasRandomMember ? ' · 随机 MAC' : ''}
+              <span className="shrink-0 rounded bg-teal-400/12 px-1 py-px font-sans text-[9px] text-teal-200/90">Tailscale</span>
+            </div>
+          )}
+          {!primaryIsLan && lanIp && (
+            <div
+              className="mt-1 flex items-center gap-1.5 whitespace-nowrap font-mono text-[11px] text-slate-400"
+              title={`对应局域网设备 IP：${lanIp}`}
+              data-testid="node-linked-lan-line"
+            >
+              <Link2 size={10} className="shrink-0 text-cyan-300/80" />
+              <span data-testid="node-lan-ip" className="text-slate-200">
+                {lanIp}
               </span>
-            )}
-            {linkedGroupName && !hasMembers && (
-              <span
-                className="inline-flex shrink-0 items-center gap-0.5 rounded bg-teal-400/15 px-1.5 py-px text-[9.5px] font-semibold text-teal-200"
-                title={`对应局域网合并组：${linkedGroupName}`}
-              >
-                <Link2 size={9} /> {linkedGroupName}
-              </span>
-            )}
-            {manual && (
-              <span
-                className="shrink-0 rounded bg-cyan-400/15 px-1.5 py-px text-[9.5px] font-medium text-cyan-100"
-                title="类型由用户手动指定并固定"
-              >
-                手动指定
-              </span>
-            )}
-          </div>
-          <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[11px] text-slate-400">
-            <span className={online ? 'text-slate-300' : ''}>{device.ip || '—'}</span>
-            {online ? (
-              <span className="text-emerald-300/80">在线</span>
-            ) : (
-              <span className="inline-flex items-center gap-0.5 text-slate-500">
-                <WifiOff size={10} /> 离线
-              </span>
-            )}
-          </div>
+              <span className="shrink-0 rounded bg-cyan-400/12 px-1 py-px font-sans text-[9px] text-cyan-200/90">局域网</span>
+            </div>
+          )}
           {hasMembers && memberIps.length > 0 && (
             <div
-              className="mt-0.5 flex items-center gap-1 truncate font-mono text-[10px] text-sky-200/85"
+              className="mt-1 flex items-center gap-1 truncate font-mono text-[10px] text-sky-200/85"
               title={`合并组成员 IP：${memberIps.join(' · ')}`}
               data-testid="node-merged-members-ips"
             >
@@ -328,25 +389,6 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
               {device.tailnet_dns_name}
             </div>
           ) : null}
-          {merged && (
-            <div
-              className="mt-0.5 flex items-center gap-1.5 truncate text-[10.5px]"
-              title={`Tailscale${mergedOs ? ` · ${mergedOs}` : ''}${merged.tailnet_dns_name ? ` · ${merged.tailnet_dns_name}` : ''}${linkInfo ? ` · ${linkInfo}` : ''}`}
-              data-testid="node-merged-tailnet-line"
-            >
-              <Link2 size={10} className="shrink-0 text-teal-300/80" />
-              <span className="truncate font-mono text-teal-200/85">{merged.ip || '—'}</span>
-              {mergedOs && <span className="shrink-0 text-slate-500">{mergedOs}</span>}
-              <span
-                className={[
-                  'shrink-0 rounded px-1 py-px text-[9px]',
-                  mergedOnline ? 'bg-emerald-400/12 text-emerald-300' : 'bg-slate-500/15 text-slate-400',
-                ].join(' ')}
-              >
-                {mergedOnline ? '在线' : '离线'}
-              </span>
-            </div>
-          )}
           <div className="truncate text-[10.5px] text-slate-500">
             {tailnet
               ? [osName, device.exit_node ? 'Exit Node' : '', device.tags?.join(' ')]

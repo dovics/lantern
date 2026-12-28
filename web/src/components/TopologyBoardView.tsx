@@ -24,6 +24,8 @@ import {
   fillBoardPositions,
   layoutDevices,
   LAYOUT_LABELS,
+  NODE_H,
+  NODE_W,
   pickHandles,
   radialCurve,
   type LayoutMode,
@@ -288,14 +290,14 @@ export function BoardCanvas({
   const heightOf = useCallback(
     (d: Device): number => {
       const g = groupOf(d)
-      return g ? lanGroupNodeHeight(g) : 152
+      return g ? lanGroupNodeHeight(g, true) : NODE_H
     },
     [groupOf],
   )
 
   // Effective positions: saved map when present, auto placement otherwise, live drag override.
   const resolved = useMemo(() => {
-    const maxH = Math.max(152, ...visibleDevices.map(heightOf))
+    const maxH = Math.max(NODE_H, ...visibleDevices.map(heightOf))
     const fill = fillBoardPositions(visibleDevices, savedMap, { nodeH: maxH })
     const positions: Record<number, { x: number; y: number }> = {}
     for (const d of visibleDevices) {
@@ -310,7 +312,7 @@ export function BoardCanvas({
     const out: Record<number, { x: number; y: number }> = {}
     for (const d of visibleDevices) {
       const p = resolved[d.id] ?? ZERO
-      out[d.id] = { x: p.x + 224 / 2, y: p.y + heightOf(d) / 2 }
+      out[d.id] = { x: p.x + NODE_W / 2, y: p.y + heightOf(d) / 2 }
     }
     return out
   }, [visibleDevices, resolved, heightOf])
@@ -349,9 +351,9 @@ export function BoardCanvas({
           .map((o) => centres[o.id])
           .filter((p): p is { x: number; y: number } => Boolean(p))
         const curve = radialCurve(from, to, {
-          fromSize: { w: 224, h: heightOf(d) },
-          toSize: { w: 224, h: heightOf(d) },
-          otherSize: { w: 224, h: Math.max(152, ...visibleDevices.map(heightOf)) },
+          fromSize: { w: NODE_W, h: heightOf(gateway) },
+          toSize: { w: NODE_W, h: heightOf(d) },
+          otherSize: { w: NODE_W, h: Math.max(NODE_H, ...visibleDevices.map(heightOf)) },
           others,
         })
         const related = hoveredId === gateway.id || hoveredId === d.id

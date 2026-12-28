@@ -1,21 +1,34 @@
 import type { Position } from '@xyflow/react'
 import type { Device } from '../api/types'
 
-/** Approximate rendered node size (used for layout centring / spacing). */
+/**
+ * Approximate rendered node size (used for layout centring / spacing).
+ * Cards are height-estimated per node by `cardMetrics.ts` and passed via
+ * `heights`; these constants are the conservative fallbacks used when a
+ * caller does not supply per-node heights.
+ */
 export const NODE_W = 224
-export const NODE_H = 152
+export const NODE_H = 160
 
 /** Tailnet hub card size (flow coordinates), used to centre the hub in grid cells. */
 export const TAILNET_HUB_W = 224
 export const TAILNET_HUB_H = 112
-/** Measured height of a rendered tailnet device card (extra DNS / OS line). */
-export const TAILNET_DEVICE_H = 172
-/** Measured height of a LAN node merged with a linked tailnet device (extra Tailscale line). */
-export const COMBINED_MERGED_H = 178
-/** LAN node representing a merge group (extra random-MAC / multi-IP line). */
-export const MERGED_GROUP_H = 170
-/** LAN node with both merged random-MAC members and a linked tailnet record. */
-export const COMBINED_MERGED_GROUP_H = 194
+/** Fallback height of a rendered tailnet device card (badge + DNS/OS lines). */
+export const TAILNET_DEVICE_H = 200
+/** Fallback height of a LAN node merged with a linked tailnet device (second IP line). */
+export const COMBINED_MERGED_H = 218
+/** Fallback height of a LAN node representing a merge group (extra member-IP row). */
+export const MERGED_GROUP_H = 216
+/** Fallback height of a LAN node with both merged random-MAC members and a linked tailnet record. */
+export const COMBINED_MERGED_GROUP_H = 238
+
+/**
+ * Extra half-diagonal clearance for cards up to `maxH` tall (224 wide): keeps
+ * ring / fan spacing and bezier clearance in step with taller cards.
+ */
+export function cardClearance(maxH: number, base = 28): number {
+  return Math.ceil(Math.hypot(NODE_W / 2, Math.max(NODE_H, maxH) / 2) + base)
+}
 
 export type LayoutMode = 'radial' | 'ring' | 'grid'
 
@@ -299,7 +312,7 @@ export function layoutDevices(
 
   const spacing = mode === 'radial' ? 300 : 290
   const minRadius = mode === 'radial' ? 400 : 340
-  const points = ringPoints(satellites.length, spacing, minRadius)
+  const points = ringPoints(satellites.length, spacing, minRadius, -Math.PI / 2, Math.max(RING_CARD_CLEARANCE, cardClearance(maxH)))
   satellites.forEach((d, i) => {
     centres[d.id] = points[i] ?? { x: 0, y: 0 }
   })
@@ -445,7 +458,9 @@ export function layoutCombinedDevices(
     const rows = hasLinked && gateway && baseRows < 3 ? 3 : baseRows
     const gapX = NODE_W + 56
     const maxH = Math.max(NODE_H, ...Object.values(heights))
-    const gapY = Math.max(NODE_H + 86, maxH + 64)
+    // Vertical pitch: fit the tallest card plus room for the hover action bar
+    // below it (the bar floats out-of-node and must not hide the next row).
+    const gapY = Math.max(NODE_H + 86, maxH + 86)
     const centreRow = Math.floor((rows - 1) / 2)
     const gwCol = Math.floor((cols - 1) / 2)
     let gatewayCell: { col: number; row: number } | null = null
@@ -624,7 +639,7 @@ export function layoutCombinedDevices(
       const step = m > 1 ? (2 * spread) / (m - 1) : 0
       const maxNodeH = Math.max(NODE_H, ...nodes.map((d) => heights[d.id] ?? NODE_H))
       wingMaxH = Math.max(wingMaxH, maxNodeH)
-      const sep = wingSep + Math.max(0, maxNodeH - NODE_H)
+      const sep = Math.max(wingSep, maxNodeH + 120)
       const radius = m > 1 ? Math.max(380, sep / (2 * Math.sin(step / 2))) : 380
       const base = side < 0 ? Math.PI : 0
       nodes.forEach((d, i) => {
@@ -640,7 +655,7 @@ export function layoutCombinedDevices(
 
   // Keep the gateway / hub cards clear of the wing cards (half card height +
   // margin) so the vertical span is large enough for the dual-network groups.
-  const wingPad = useWings ? wingHalfSpan + Math.round(wingMaxH / 2) + 150 : Math.round(gap / 2)
+  const wingPad = useWings ? wingHalfSpan + Math.round(wingMaxH / 2) + 160 : Math.round(gap / 2)
   const halfGap = Math.max(Math.round(gap / 2), wingPad)
   const gatewayCentre = gateway ? { x: 0, y: -halfGap } : null
   const hub = gateway ? { x: 0, y: halfGap } : { x: 0, y: 0 }
@@ -648,12 +663,14 @@ export function layoutCombinedDevices(
   for (const [id, p] of wingPos) centres[id] = p
 
   const lanBase = gatewayCentre ?? { x: 0, y: -halfGap }
-  const lanPoints = fanPoints(fanLan.length, -1, spacing, minRadius, 210)
+  const lanFanMaxH = Math.max(NODE_H, ...fanLan.map((d) => heights[d.id] ?? NODE_H), gateway ? heights[gateway.id] ?? NODE_H : NODE_H)
+  const lanPoints = fanPoints(fanLan.length, -1, spacing, minRadius, Math.max(210, cardClearance(lanFanMaxH)))
   fanLan.forEach((d, i) => {
     const p = lanPoints[i] ?? { x: 0, y: 0 }
     centres[d.id] = { x: lanBase.x + p.x, y: lanBase.y + p.y }
   })
-  const tailPoints = fanPoints(tailnetDevices.length, 1, spacing, minRadius, 215)
+  const tailFanMaxH = Math.max(TAILNET_DEVICE_H, ...tailnetDevices.map((d) => heights[d.id] ?? TAILNET_DEVICE_H))
+  const tailPoints = fanPoints(tailnetDevices.length, 1, spacing, minRadius, Math.max(215, cardClearance(tailFanMaxH)))
   tailnetDevices.forEach((d, i) => {
     const p = tailPoints[i] ?? { x: 0, y: 0 }
     centres[d.id] = { x: hub.x + p.x, y: hub.y + p.y }
@@ -667,14 +684,20 @@ export function layoutCombinedDevices(
  * host's self IP) with peer nodes around it (radial / ring) or after it in a
  * grid centred on the hub. Callers pass tailnet devices only.
  */
-export function layoutTailnetDevices(devices: Device[], mode: LayoutMode): TailnetLayoutResult {
+export function layoutTailnetDevices(
+  devices: Device[],
+  mode: LayoutMode,
+  opts: { heights?: Record<number, number> } = {},
+): TailnetLayoutResult {
+  const heights = opts.heights ?? {}
+  const maxH = Math.max(TAILNET_DEVICE_H, ...Object.values(heights))
   const centres: Record<number, { x: number; y: number }> = {}
   const hub = { x: 0, y: 0 }
-  if (devices.length === 0) return { ...toResult(centres, undefined, TAILNET_DEVICE_H), hub }
+  if (devices.length === 0) return { ...toResult(centres, undefined, TAILNET_DEVICE_H, heights), hub }
 
   if (mode === 'grid') {
     const hubKey = -1
-    const spec = buildGrid(devices, hubKey)
+    const spec = buildGrid(devices, hubKey, maxH)
     const hc = gridCellCentre(spec.centre.col, spec.centre.row, spec)
     Object.assign(hub, hc)
     devices.forEach((d) => {
@@ -686,18 +709,18 @@ export function layoutTailnetDevices(devices: Device[], mode: LayoutMode): Tailn
       const r = gridRoute(hubKey, d.id, spec, TAILNET_HUB_W / 2)
       if (r.length >= 2) routes[d.id] = r
     }
-    return { ...toResult(centres, routes, TAILNET_DEVICE_H), hub }
+    return { ...toResult(centres, routes, TAILNET_DEVICE_H, heights), hub }
   }
 
   const spacing = mode === 'radial' ? 300 : 290
   const minRadius = mode === 'radial' ? 400 : 340
-  // Tailnet device cards are taller (DNS / OS lines), so keep extra room so
-  // the bezier from the hub never grazes a neighbouring card's corner.
-  const points = ringPoints(devices.length, spacing, minRadius, -Math.PI / 2, 205)
+  // Tailnet device cards are taller (badge / DNS / OS lines), so keep extra
+  // room so the bezier from the hub never grazes a neighbouring card's corner.
+  const points = ringPoints(devices.length, spacing, minRadius, -Math.PI / 2, Math.max(205, cardClearance(maxH)))
   devices.forEach((d, i) => {
     centres[d.id] = points[i] ?? { x: 0, y: 0 }
   })
-  return { ...toResult(centres, undefined, TAILNET_DEVICE_H), hub }
+  return { ...toResult(centres, undefined, TAILNET_DEVICE_H, heights), hub }
 }
 
 /**

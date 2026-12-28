@@ -2,10 +2,9 @@ import type { Edge, Node } from '@xyflow/react'
 import type { Device, TailscaleSystemStatus } from '../api/types'
 import { deviceTitle, isTailnet } from '../lib/deviceMeta'
 import { groupTitle, memberTitle, type DeviceGroup } from '../lib/deviceGroups'
+import { deviceCardHeight, estimateCardHeight } from '../lib/cardMetrics'
 import {
-  COMBINED_MERGED_GROUP_H,
   COMBINED_MERGED_H,
-  MERGED_GROUP_H,
   layoutCombinedDevices,
   layoutDevices,
   layoutTailnetDevices,
@@ -36,14 +35,18 @@ export function edgeHoverId(source: string): number | null {
   return Number.isFinite(n) ? n : null
 }
 
-/** Card height for a LAN merge group node (members and/or linked tailnet line). */
-export function lanGroupNodeHeight(g: DeviceGroup): number {
-  const hasMembers = g.members.length > 0
-  const hasTailnet = g.tailnet != null
-  if (hasMembers && hasTailnet) return COMBINED_MERGED_GROUP_H
-  if (hasTailnet) return COMBINED_MERGED_H
-  if (hasMembers) return MERGED_GROUP_H
-  return NODE_H
+/**
+ * Estimated rendered card height for a LAN merge group node: title (1–2
+ * lines), badge row, LAN IP row, second Tailscale IP row on dual-network
+ * cards (`includeTailnet`), merged-member IP row, MAC / vendor / type-basis
+ * rows and the bottom stats block. Mirrors `DeviceNode` via cardMetrics.ts.
+ */
+export function lanGroupNodeHeight(g: DeviceGroup, includeTailnet = true): number {
+  return estimateCardHeight({
+    device: g.device,
+    mergedTailnet: includeTailnet ? g.tailnet : null,
+    mergedMembers: g.members.map((m) => ({ ip: m.ip, isRandomMac: m.isRandomMac })),
+  })
 }
 
 /** Node data payload for a LAN merge group (members / aggregated online). */
@@ -148,13 +151,14 @@ function buildCombinedGraph(
   const heights: Record<number, number> = {}
   let maxH = NODE_H
   for (const g of lanGroups) {
-    const h = lanGroupNodeHeight(g)
+    const h = lanGroupNodeHeight(g, true)
     heights[g.device.id] = h
     maxH = Math.max(maxH, h)
   }
-  for (const d of tailnetOnly) {
-    heights[d.id] = TAILNET_DEVICE_H
-    maxH = Math.max(maxH, TAILNET_DEVICE_H)
+  for (const g of tailnetOnlyGroups) {
+    const h = deviceCardHeight(g.device)
+    heights[g.device.id] = h
+    maxH = Math.max(maxH, h)
   }
 
   const gateway = lanDevices.find((d) => d.is_gateway) ?? null
@@ -240,7 +244,7 @@ function buildCombinedGraph(
         const curve = route
           ? undefined
           : radialCurve(from, to, {
-              fromSize: { w: NODE_W, h: NODE_H },
+              fromSize: { w: NODE_W, h: heights[gateway.id] ?? NODE_H },
               toSize: { w: NODE_W, h: heights[d.id] ?? NODE_H },
               otherSize,
               others,
@@ -276,10 +280,11 @@ function buildCombinedGraph(
       const to = centres[d.id]
       if (!to) continue
       const route = routes?.[d.id]
+      const toH = heights[d.id] ?? TAILNET_DEVICE_H
       const h =
         route && route.length >= 2
           ? pickRouteHandles(route)
-          : pickHandles(hub, to, { w: TAILNET_HUB_W, h: TAILNET_HUB_H }, { w: NODE_W, h: TAILNET_DEVICE_H })
+          : pickHandles(hub, to, { w: TAILNET_HUB_W, h: TAILNET_HUB_H }, { w: NODE_W, h: toH })
       if (!h) continue
       const others = [...lanDevices, ...tailnetOnly]
         .filter((o) => o.id !== d.id)
@@ -289,7 +294,7 @@ function buildCombinedGraph(
         ? undefined
         : radialCurve(hub, to, {
             fromSize: { w: TAILNET_HUB_W, h: TAILNET_HUB_H },
-            toSize: { w: NODE_W, h: TAILNET_DEVICE_H },
+            toSize: { w: NODE_W, h: toH },
             otherSize,
             others,
           })
@@ -396,7 +401,20 @@ export function buildGraph(
       for (const t of g.tailnets) groupByTailnet.set(t.id, g)
     }
     if (tailnetDevices.length === 0) return { nodes, edges }
-    const { positions, centres, hub, routes } = layoutTailnetDevices(tailnetDevices, layoutMode)
+    const linkedNames = new Map<number, string>()
+    for (const d of tailnetDevices) {
+      const linkedGroup = groupByTailnet.get(d.id)
+      if (linkedGroup && linkedGroup.isMergedGroup) linkedNames.set(d.id, groupTitle(linkedGroup))
+    }
+    const heights: Record<number, number> = {}
+    let maxH = TAILNET_DEVICE_H
+    for (const d of tailnetDevices) {
+      const h = deviceCardHeight(d, { linkedGroupName: linkedNames.get(d.id) })
+      heights[d.id] = h
+      maxH = Math.max(maxH, h)
+    }
+    const otherSize = { w: NODE_W, h: maxH }
+    const { positions, centres, hub, routes } = layoutTailnetDevices(tailnetDevices, layoutMode, { heights })
     const allRelated = hoveredId != null
 
     nodes.push(hubNodeAt(hub, tailscale, tailnetDevices))
@@ -422,10 +440,11 @@ export function buildGraph(
       const to = centres[d.id]
       if (!to) continue
       const route = routes?.[d.id]
+      const toH = heights[d.id] ?? TAILNET_DEVICE_H
       const h =
         route && route.length >= 2
           ? pickRouteHandles(route)
-          : pickHandles(hub, to, { w: TAILNET_HUB_W, h: TAILNET_HUB_H }, { w: NODE_W, h: NODE_H })
+          : pickHandles(hub, to, { w: TAILNET_HUB_W, h: TAILNET_HUB_H }, { w: NODE_W, h: toH })
       if (!h) continue
       const others = tailnetDevices
         .filter((o) => o.id !== d.id)
@@ -435,8 +454,8 @@ export function buildGraph(
         ? undefined
         : radialCurve(hub, to, {
             fromSize: { w: TAILNET_HUB_W, h: TAILNET_HUB_H },
-            toSize: { w: NODE_W, h: TAILNET_DEVICE_H },
-            otherSize: { w: NODE_W, h: TAILNET_DEVICE_H },
+            toSize: { w: NODE_W, h: toH },
+            otherSize,
             others,
           })
       const related = hoveredId === d.id
@@ -471,7 +490,7 @@ export function buildGraph(
   const groupOf = new Map<number, DeviceGroup>()
   for (const g of lanGroups) groupOf.set(g.device.id, g)
   const heights: Record<number, number> = {}
-  for (const g of lanGroups) heights[g.device.id] = lanGroupNodeHeight(g)
+  for (const g of lanGroups) heights[g.device.id] = lanGroupNodeHeight(g, false)
   const maxH = Math.max(NODE_H, ...Object.values(heights))
   const { positions, centres, routes } = layoutDevices(lanDevices, layoutMode, { heights })
   const gateway = lanDevices.find((d) => d.is_gateway)
@@ -511,7 +530,7 @@ export function buildGraph(
       const curve = route
         ? undefined
         : radialCurve(from, to, {
-            fromSize: { w: NODE_W, h: NODE_H },
+            fromSize: { w: NODE_W, h: heights[gateway.id] ?? NODE_H },
             toSize: { w: NODE_W, h: heights[d.id] ?? NODE_H },
             otherSize: { w: NODE_W, h: maxH },
             others,
