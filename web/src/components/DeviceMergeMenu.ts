@@ -5,7 +5,6 @@ import {
   groupIsSelf,
   groupTitle,
   memberTitle,
-  mergeAutoLabel,
   mergeConfidenceLabel,
   type DeviceGroup,
 } from '../lib/deviceGroups'
@@ -59,23 +58,15 @@ export function buildMergeMenuItems(
   const items: MenuItem[] = []
 
   if (hasMembers) {
+    // Keep this row short: the merge evidence (来源/置信度/原因) lives on the
+    // device card member popover and the detail drawer, not in the right-click
+    // menu (which became very tall for merged Apple devices).
     items.push({
       id: 'merge-info',
-      label: `已合并 ${group.members.length} 个随机 MAC 记录`,
+      label: `已合并 ${group.members.length} 条随机 MAC 记录`,
       icon: GitMerge,
-      hint: group.ips.slice(1).join(' · ') || undefined,
       disabled: true,
     })
-    const reasonText = [group.mergeSource, group.mergeConfidence, group.mergeReason]
-    if (group.mergeReason || group.mergeSource) {
-      items.push({
-        id: 'merge-reason',
-        label: `合并依据：${mergeAutoLabel(group.mergeSource)}${group.mergeReason ? ` · ${group.mergeReason}` : ''}`,
-        hint: mergeConfidenceLabel(group.mergeConfidence) ? `${mergeConfidenceLabel(group.mergeConfidence)}置信度` : undefined,
-        disabled: true,
-      })
-    }
-    void reasonText
     items.push({
       id: 'merge-split',
       label: '拆分成员…',

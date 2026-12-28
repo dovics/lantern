@@ -14,7 +14,7 @@ import {
   type NodeTypes,
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
-import { Check, Eye, EyeOff, LoaderCircle, Lock, RotateCcw, Save, Unlock, X } from 'lucide-react'
+import { Check, Eye, EyeOff, LoaderCircle, Lock, RotateCcw, Save, Search, Trash2, Unlock, X } from 'lucide-react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Device, TopologyBoard } from '../api/types'
 import { updateBoard, errorMessage } from '../api/client'
@@ -115,8 +115,14 @@ export function BoardCanvas({
   const [hidden, setHidden] = useState<string[]>(() => (board.hidden ?? []).slice())
   const [hiddenOpen, setHiddenOpen] = useState(false)
   const [hiddenSaving, setHiddenSaving] = useState(false)
+  const [hiddenQuery, setHiddenQuery] = useState('')
   const hiddenSupported = board.hidden_supported !== false
-  const hiddenPendingRef = useRef(false)
+  // Serialized hidden save queue: optimistic local state; at most one PUT in
+  // flight and only the latest target is sent next (rapid toggles coalesce).
+  // On failure the local state rolls back to the last server-confirmed list.
+  const confirmedHiddenRef = useRef<string[]>((board.hidden ?? []).slice())
+  const hiddenInFlightRef = useRef(false)
+  const queuedHiddenRef = useRef<string[] | null>(null)
   const timerRef = useRef<number | undefined>(undefined)
   const pendingRef = useRef<Record<string, { x: number; y: number }> | null>(null)
   const boardIdRef = useRef(board.id)
@@ -132,8 +138,12 @@ export function BoardCanvas({
       setDragPos({})
       setSaveState('idle')
       setResetOpen(false)
-      setHidden((board.hidden ?? []).slice())
+      const initialHidden = (board.hidden ?? []).slice()
+      confirmedHiddenRef.current = initialHidden
+      queuedHiddenRef.current = null
+      setHidden(initialHidden)
       setHiddenOpen(false)
+      setHiddenQuery('')
     }
   }, [board.id, board.positions, board.hidden])
 
@@ -143,8 +153,10 @@ export function BoardCanvas({
   useEffect(() => {
     if (prevHiddenKey.current === hiddenKey) return
     prevHiddenKey.current = hiddenKey
-    if (hiddenPendingRef.current) return
-    setHidden((board.hidden ?? []).slice())
+    if (hiddenInFlightRef.current || queuedHiddenRef.current) return
+    const serverHidden = (board.hidden ?? []).slice()
+    confirmedHiddenRef.current = serverHidden
+    setHidden(serverHidden)
   }, [hiddenKey, board.hidden])
 
   // Merge server-side positions when someone else updated the board and we're idle.
@@ -217,49 +229,77 @@ export function BoardCanvas({
   const hiddenSet = useMemo(() => new Set(hidden), [hidden])
   const visibleDevices = useMemo(() => devices.filter((d) => !hiddenSet.has(String(d.id))), [devices, hiddenSet])
 
+  // Sends the latest queued hidden list to the backend. Serialized: while a
+  // PUT is in flight, further toggles only update `queuedHiddenRef`; when the
+  // PUT settles the newest target is sent (or a failure rolls back to the
+  // last server-confirmed list and drops the queue).
+  const pumpRef = useRef<() => void>(() => {})
+  const pumpHidden = useCallback(() => {
+    if (hiddenInFlightRef.current) return
+    const next = queuedHiddenRef.current
+    if (!next) {
+      setHiddenSaving(false)
+      return
+    }
+    queuedHiddenRef.current = null
+    hiddenInFlightRef.current = true
+    setHiddenSaving(true)
+    updateBoard(board.id, { hidden: next })
+      .then((updated) => {
+        hiddenInFlightRef.current = false
+        const serverHidden = (updated.hidden ?? next).slice()
+        confirmedHiddenRef.current = serverHidden
+        prevHiddenKey.current = serverHidden.join(',')
+        queryClient.setQueryData(
+          queryKeys.boards,
+          (old: { boards: TopologyBoard[]; count: number } | undefined) => {
+            if (!old) return old
+            return {
+              ...old,
+              boards: old.boards.map((b) =>
+                b.id === updated.id
+                  ? { ...b, ...updated, hidden: serverHidden, hidden_supported: b.hidden_supported !== false }
+                  : b,
+              ),
+            }
+          },
+        )
+        // A newer toggle arrived while saving: keep the optimistic newest
+        // list (unless the server normalized it away) and send it next.
+        if (queuedHiddenRef.current) {
+          pumpRef.current()
+          return
+        }
+        setHiddenSaving(false)
+        if (serverHidden.join(',') !== next.join(',')) setHidden(serverHidden)
+      })
+      .catch((err) => {
+        hiddenInFlightRef.current = false
+        queuedHiddenRef.current = null
+        const rollback = confirmedHiddenRef.current.slice()
+        prevHiddenKey.current = rollback.join(',')
+        setHiddenSaving(false)
+        setHidden(rollback)
+        const body = (err as { body?: unknown })?.body
+        const status = (err as { status?: number })?.status
+        const msg =
+          status === 404
+            ? '后端不支持隐藏设备（请更新后端）'
+            : errorMessage(body, err instanceof Error ? err.message : '保存失败')
+        toast.push(`保存隐藏状态失败：${msg}`, 'warn')
+      })
+  }, [board.id, queryClient, toast])
+  pumpRef.current = pumpHidden
+
   const persistHidden = useCallback(
     (next: string[]) => {
       const sorted = [...new Set(next.filter((v) => /^\d+$/.test(v)))].sort((a, b) => Number(a) - Number(b))
-      const prev = hidden
-      hiddenPendingRef.current = true
-      setHiddenSaving(true)
       setHidden(sorted)
-      updateBoard(board.id, { hidden: sorted })
-        .then((updated) => {
-          hiddenPendingRef.current = false
-          setHiddenSaving(false)
-          const serverHidden = (updated.hidden ?? sorted).slice()
-          prevHiddenKey.current = serverHidden.join(',')
-          setHidden(serverHidden)
-          queryClient.setQueryData(
-            queryKeys.boards,
-            (old: { boards: TopologyBoard[]; count: number } | undefined) => {
-              if (!old) return old
-              return {
-                ...old,
-                boards: old.boards.map((b) =>
-                  b.id === updated.id
-                    ? { ...b, ...updated, hidden: serverHidden, hidden_supported: b.hidden_supported !== false }
-                    : b,
-                ),
-              }
-            },
-          )
-        })
-        .catch((err) => {
-          hiddenPendingRef.current = false
-          setHiddenSaving(false)
-          setHidden(prev)
-          const body = (err as { body?: unknown })?.body
-          const status = (err as { status?: number })?.status
-          const msg =
-            status === 404
-              ? '后端不支持隐藏设备（请更新后端）'
-              : errorMessage(body, err instanceof Error ? err.message : '保存失败')
-          toast.push(`保存隐藏状态失败：${msg}`, 'warn')
-        })
+      setHiddenSaving(true)
+      queuedHiddenRef.current = sorted
+      pumpHidden()
     },
-    [board.id, hidden, queryClient, toast],
+    [pumpHidden],
   )
 
   const hideDevice = useCallback(
@@ -278,10 +318,36 @@ export function BoardCanvas({
     [hidden, persistHidden],
   )
 
+  const toggleDeviceVisibility = useCallback(
+    (deviceId: number) => {
+      const key = String(deviceId)
+      if (hiddenSet.has(key)) showDevice(key)
+      else hideDevice(deviceId)
+    },
+    [hiddenSet, hideDevice, showDevice],
+  )
+
   const showAllDevices = useCallback(() => {
     if (hidden.length === 0) return
     persistHidden([])
   }, [hidden, persistHidden])
+
+  // Quick "hide all": hide every LAN device currently shown on this board
+  // (gateway included — the board then shows its all-hidden empty state with
+  // a one-click 全部显示 recovery). Keeps ids of unknown/removed devices so
+  // they stay listed in the manager until explicitly cleaned up.
+  const hideAllDevices = useCallback(() => {
+    const all = devices.map((d) => String(d.id))
+    if (all.every((id) => hiddenSet.has(id))) return
+    persistHidden([...hidden, ...all])
+  }, [devices, hidden, hiddenSet, persistHidden])
+
+  // Drop ids that no longer match any current device (stale/removed/merged
+  // member ids) from the saved hidden list.
+  const pruneHidden = useCallback(() => {
+    const valid = new Set(devices.map((d) => String(d.id)))
+    persistHidden(hidden.filter((id) => valid.has(id)))
+  }, [devices, hidden, persistHidden])
 
   const groupOf = useCallback(
     (d: Device): DeviceGroup | null => groupForDeviceId(groups, d.id) ?? null,
@@ -548,13 +614,14 @@ export function BoardCanvas({
               active={hiddenOpen || hidden.length > 0}
               onClick={() => setHiddenOpen((v) => !v)}
               icon={hidden.length > 0 ? <EyeOff size={12} /> : <Eye size={12} />}
-              label={`已隐藏${hidden.length > 0 ? ` (${hidden.length})` : ''}`}
+              label={`节点显示 (${Math.max(0, devices.length - visibleDevices.length)}/${devices.length})`}
               title={
                 hidden.length > 0
-                  ? `当前面板隐藏了 ${hidden.length} 台设备（点击管理 / 恢复显示）`
-                  : '管理当前面板隐藏的设备'
+                  ? `快速设置各节点是否显示：当前面板隐藏了 ${hidden.length} 项，显示 ${visibleDevices.length}/${devices.length} 台局域网设备`
+                  : `快速设置各节点是否显示：当前面板显示全部 ${devices.length} 台局域网设备`
               }
               testId="board-hidden-toggle"
+              extraTestId="board-visibility-toggle"
             />
           )}
           <BoardToolButton
@@ -897,6 +964,7 @@ function BoardToolButton({
   label,
   title,
   testId,
+  extraTestId,
   badge,
 }: {
   active?: boolean
@@ -905,6 +973,8 @@ function BoardToolButton({
   label: string
   title: string
   testId: string
+  /** Optional secondary test id for backwards/forwards compatibility. */
+  extraTestId?: string
   badge?: number
 }) {
   return (
@@ -913,6 +983,7 @@ function BoardToolButton({
       onClick={onClick}
       title={title}
       data-testid={testId}
+      data-extra-testid={extraTestId}
       aria-pressed={active}
       className={[
         'flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[11px] transition-colors',

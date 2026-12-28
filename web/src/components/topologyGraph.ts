@@ -127,21 +127,26 @@ function buildCombinedGraph(
   focusedId: number | null,
   pulseKeys: Record<number, number>,
   tailscale: TailscaleSystemStatus | undefined,
+  hideOffline: boolean,
 ): { nodes: TopoNode[]; edges: Edge<LanternEdgeData>[] } {
   const nodes: TopoNode[] = []
   const edges: Edge<LanternEdgeData>[] = []
-  const lanGroups = groups.filter((g) => !g.isTailnetOnly)
-  const tailOnlyGroups = groups.filter((g) => g.isTailnetOnly)
-  const lanDevices = lanGroups.map((g) => g.device)
+  const allLanGroups = groups.filter((g) => !g.isTailnetOnly)
+  const allTailOnlyGroups = groups.filter((g) => g.isTailnetOnly)
   const tailnetAll: Device[] = [
-    ...lanGroups.flatMap((g) => g.tailnets),
-    ...tailOnlyGroups.map((g) => g.device),
+    ...allLanGroups.flatMap((g) => g.tailnets),
+    ...allTailOnlyGroups.map((g) => g.device),
   ]
   const tailnetAvailable = tailscale ? tailscale.available !== false : true
+  // "隐藏已下线设备": drop offline LAN groups (aggregated online = g.online)
+  // and offline tailnet-only peers BEFORE layout so the remaining nodes are
+  // re-laid out with no overlap. Hub statistics still use the full list.
+  const lanGroups = hideOffline ? allLanGroups.filter((g) => g.online) : allLanGroups
   // When Tailscale is unavailable the combined view still shows LAN devices
   // (incl. their merged tailnet info from stored links) but hides the hub and
   // the stale tailnet-only peers.
-  const tailnetOnlyGroups = tailnetAvailable ? tailOnlyGroups : []
+  const visibleTailOnlyGroups = tailnetAvailable ? allTailOnlyGroups : []
+  const tailnetOnlyGroups = hideOffline ? visibleTailOnlyGroups.filter((g) => g.online) : visibleTailOnlyGroups
   const tailnetOnly = tailnetOnlyGroups.map((g) => g.device)
   if (lanGroups.length === 0 && tailnetOnlyGroups.length === 0) return { nodes, edges }
 
@@ -161,6 +166,7 @@ function buildCombinedGraph(
     maxH = Math.max(maxH, h)
   }
 
+  const lanDevices = lanGroups.map((g) => g.device)
   const gateway = lanDevices.find((d) => d.is_gateway) ?? null
   const { positions, centres, routes, hubRoutes, hub } = layoutCombinedDevices(lanDevices, tailnetOnly, layoutMode, {
     includeHub,
@@ -377,6 +383,16 @@ function buildCombinedGraph(
   return { nodes, edges }
 }
 
+export interface BuildGraphOptions {
+  /**
+   * "隐藏已下线设备": filter offline groups/devices out BEFORE layout (so the
+   * remaining nodes re-lay out with no overlap) and drop their edges. Applies
+   * to the built-in lan / tailnet / combined tabs; custom boards do not use
+   * buildGraph.
+   */
+  hideOffline?: boolean
+}
+
 export function buildGraph(
   network: 'lan' | 'tailnet' | 'combined',
   groups: DeviceGroup[],
@@ -385,22 +401,26 @@ export function buildGraph(
   focusedId: number | null,
   pulseKeys: Record<number, number>,
   tailscale: TailscaleSystemStatus | undefined,
+  options: BuildGraphOptions = {},
 ): { nodes: TopoNode[]; edges: Edge<LanternEdgeData>[] } {
   const nodes: TopoNode[] = []
   const edges: Edge<LanternEdgeData>[] = []
+  const hideOffline = options.hideOffline === true
 
   if (network === 'combined') {
-    return buildCombinedGraph(groups, layoutMode, hoveredId, focusedId, pulseKeys, tailscale)
+    return buildCombinedGraph(groups, layoutMode, hoveredId, focusedId, pulseKeys, tailscale, hideOffline)
   }
 
   if (network === 'tailnet') {
-    const tailnetDevices: Device[] = groups.flatMap((g) => (g.isTailnetOnly ? [g.device] : g.tailnets))
+    const tailnetDevicesAll: Device[] = groups.flatMap((g) => (g.isTailnetOnly ? [g.device] : g.tailnets))
     const groupByTailnet = new Map<number, DeviceGroup>()
     for (const g of groups) {
       if (g.isTailnetOnly) continue
       for (const t of g.tailnets) groupByTailnet.set(t.id, g)
     }
-    if (tailnetDevices.length === 0) return { nodes, edges }
+    if (tailnetDevicesAll.length === 0) return { nodes, edges }
+    // Filter offline tailnet records before layout; the hub card stays.
+    const tailnetDevices = hideOffline ? tailnetDevicesAll.filter((d) => d.online) : tailnetDevicesAll
     const linkedNames = new Map<number, string>()
     for (const d of tailnetDevices) {
       const linkedGroup = groupByTailnet.get(d.id)
@@ -417,7 +437,8 @@ export function buildGraph(
     const { positions, centres, hub, routes } = layoutTailnetDevices(tailnetDevices, layoutMode, { heights })
     const allRelated = hoveredId != null
 
-    nodes.push(hubNodeAt(hub, tailscale, tailnetDevices))
+    // Hub count/online stats reflect ALL tailnet records, not just the visible ones.
+    nodes.push(hubNodeAt(hub, tailscale, tailnetDevicesAll))
 
     const tailnetHovered = hoveredId != null && tailnetDevices.some((d) => d.id === hoveredId)
     for (const d of tailnetDevices) {
@@ -485,7 +506,11 @@ export function buildGraph(
   }
 
   // --- LAN topology (one node per merge group) ---
-  const lanGroups = groups.filter((g) => !g.isTailnetOnly)
+  const allLanGroups = groups.filter((g) => !g.isTailnetOnly)
+  // "隐藏已下线设备": drop offline LAN groups (aggregated online = g.online)
+  // BEFORE layout so the remaining nodes are re-laid out with no overlap, and
+  // no gateway edge is created for a hidden group.
+  const lanGroups = hideOffline ? allLanGroups.filter((g) => g.online) : allLanGroups
   const lanDevices = lanGroups.map((g) => g.device)
   const groupOf = new Map<number, DeviceGroup>()
   for (const g of lanGroups) groupOf.set(g.device.id, g)
