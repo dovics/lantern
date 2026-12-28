@@ -472,40 +472,78 @@ func (sp *SpeedService) Running() bool {
 }
 
 // SpeedLatest is the latest sample in the speed response.
+//
+// Upload fields describe the upload measurement of the same sample:
+//   - UpOK == nil (JSON null): upload not measured (pre-0014 sample, disabled
+//     upload URL, or mode "down");
+//   - *UpOK == false with UpError set: upload attempted and failed;
+//   - *UpOK == true: upload succeeded, UpMbps is its throughput.
 type SpeedLatest struct {
-	TS         int64   `json:"ts"`
-	Mbps       float64 `json:"mbps"`
-	TTFBMS     float64 `json:"ttfb_ms"`
-	DurationMS float64 `json:"duration_ms"`
-	Bytes      int64   `json:"bytes"`
-	OK         bool    `json:"ok"`
-	Error      string  `json:"error"`
+	TS           int64   `json:"ts"`
+	Mbps         float64 `json:"mbps"`
+	TTFBMS       float64 `json:"ttfb_ms"`
+	DurationMS   float64 `json:"duration_ms"`
+	Bytes        int64   `json:"bytes"`
+	OK           bool    `json:"ok"`
+	Error        string  `json:"error"`
+	UpMbps       float64 `json:"up_mbps"`
+	UpBytes      int64   `json:"up_bytes"`
+	UpDurationMS float64 `json:"up_duration_ms"`
+	UpTTFBMS     float64 `json:"up_ttfb_ms"`
+	UpOK         *bool   `json:"up_ok"`
+	UpError      string  `json:"up_error"`
 }
 
 // SpeedPoint is one point of the speed series (same shape as latest).
 type SpeedPoint = SpeedLatest
 
-// SpeedSummary aggregates successful samples in range.
+func speedLatestFromSample(s store.SpeedSample) *SpeedLatest {
+	pt := &SpeedLatest{
+		TS: s.TS, Mbps: s.Mbps, TTFBMS: s.TTFBMS, DurationMS: s.DurationMS,
+		Bytes: s.Bytes, OK: s.OK, Error: s.Error,
+	}
+	if s.UploadTested() {
+		upOK := s.UpOK
+		pt.UpOK = &upOK
+		pt.UpMbps = s.UpMbps
+		pt.UpBytes = s.UpBytes
+		pt.UpDurationMS = s.UpDurationMS
+		pt.UpTTFBMS = s.UpTTFBMS
+		pt.UpError = s.UpError
+	}
+	return pt
+}
+
+// SpeedSummary aggregates successful samples in range. The Up* fields
+// aggregate only samples whose upload measurement succeeded (up_ok=true);
+// all zero when there is no successful upload sample.
 type SpeedSummary struct {
-	AvgMbps float64 `json:"avg_mbps"`
-	MaxMbps float64 `json:"max_mbps"`
-	MinMbps float64 `json:"min_mbps"`
-	Samples int     `json:"samples"`
+	AvgMbps   float64 `json:"avg_mbps"`
+	MaxMbps   float64 `json:"max_mbps"`
+	MinMbps   float64 `json:"min_mbps"`
+	Samples   int     `json:"samples"`
+	UpAvgMbps float64 `json:"up_avg_mbps"`
+	UpMaxMbps float64 `json:"up_max_mbps"`
+	UpMinMbps float64 `json:"up_min_mbps"`
+	UpSamples int     `json:"up_samples"`
 }
 
 // SpeedResponse is the response of GET /api/metrics/speed.
 type SpeedResponse struct {
-	Range       string       `json:"range"`
-	From        int64        `json:"from"`
-	To          int64        `json:"to"`
-	URL         string       `json:"url"`
-	IntervalSec int64        `json:"interval_sec"`
-	Running     bool         `json:"running"`
-	LastRunAt   int64        `json:"last_run_at"`
-	LastError   string       `json:"last_error"`
-	Latest      *SpeedLatest `json:"latest"`
-	Series      []SpeedPoint `json:"series"`
-	Summary     SpeedSummary `json:"summary"`
+	Range           string       `json:"range"`
+	From            int64        `json:"from"`
+	To              int64        `json:"to"`
+	URL             string       `json:"url"`
+	UploadURL       string       `json:"upload_url"`
+	UploadBytes     int64        `json:"upload_bytes"`
+	UploadTimeoutMS int64        `json:"upload_timeout_ms"`
+	IntervalSec     int64        `json:"interval_sec"`
+	Running         bool         `json:"running"`
+	LastRunAt       int64        `json:"last_run_at"`
+	LastError       string       `json:"last_error"`
+	Latest          *SpeedLatest `json:"latest"`
+	Series          []SpeedPoint `json:"series"`
+	Summary         SpeedSummary `json:"summary"`
 }
 
 // Series returns the speed series and summary for rangeName.
@@ -522,14 +560,19 @@ func (sp *SpeedService) Series(ctx context.Context, rangeName string) (SpeedResp
 	sp.mu.Unlock()
 	resp := SpeedResponse{
 		Range: rangeName, From: from, To: to, URL: sp.opts.SpeedURL,
-		IntervalSec: int64(sp.opts.SpeedInterval / time.Second),
-		Running:     running, LastRunAt: lastRunAt, LastError: lastError,
+		UploadURL:       sp.opts.SpeedUploadURL,
+		UploadBytes:     sp.opts.SpeedUploadBytes,
+		UploadTimeoutMS: sp.opts.SpeedUploadTimeout.Milliseconds(),
+		IntervalSec:     int64(sp.opts.SpeedInterval / time.Second),
+		Running:         running, LastRunAt: lastRunAt, LastError: lastError,
 		Series: make([]SpeedPoint, 0, len(samples)),
 	}
 	var okCount int
 	var sumMbps float64
+	var upCount int
+	var sumUpMbps float64
 	for _, s := range samples {
-		pt := SpeedPoint{TS: s.TS, Mbps: s.Mbps, TTFBMS: s.TTFBMS, DurationMS: s.DurationMS, Bytes: s.Bytes, OK: s.OK, Error: s.Error}
+		pt := *speedLatestFromSample(s)
 		resp.Series = append(resp.Series, pt)
 		if s.OK {
 			okCount++
