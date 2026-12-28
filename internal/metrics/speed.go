@@ -15,14 +15,18 @@ import (
 
 // Default speed test parameters.
 const (
-	DefaultSpeedInterval = 1800 * time.Second
-	DefaultSpeedURL      = "http://mirrors.aliyun.com/ubuntu/ls-lR.gz"
-	DefaultSpeedBytes    = int64(5000000)
-	DefaultSpeedTimeout  = 20 * time.Second
-	DefaultSpeedRetain   = 90 * 24 * time.Hour
+	DefaultSpeedInterval      = 1800 * time.Second
+	DefaultSpeedURL           = "http://mirrors.aliyun.com/ubuntu/ls-lR.gz"
+	DefaultSpeedBytes         = int64(5000000)
+	DefaultSpeedTimeout       = 20 * time.Second
+	DefaultSpeedRetain        = 90 * 24 * time.Hour
+	DefaultSpeedUploadURL     = "https://speed.cloudflare.com/__up"
+	DefaultSpeedUploadBytes   = int64(5000000)
+	DefaultSpeedUploadTimeout = 20 * time.Second
 )
 
-// SpeedResult is the outcome of one speed test run.
+// SpeedResult is the outcome of one speed test run (download and, optionally,
+// upload).
 type SpeedResult struct {
 	TS         int64   `json:"ts"`
 	Bytes      int64   `json:"bytes"`
@@ -31,11 +35,138 @@ type SpeedResult struct {
 	Mbps       float64 `json:"mbps"`
 	OK         bool    `json:"ok"`
 	Error      string  `json:"error"`
+	// Upload measurement (filled by UploadRunner / runOnce for mode=both).
+	UpBytes      int64   `json:"up_bytes"`
+	UpDurationMS float64 `json:"up_duration_ms"`
+	UpTTFBMS     float64 `json:"up_ttfb_ms"`
+	UpMbps       float64 `json:"up_mbps"`
+	UpOK         bool    `json:"up_ok"`
+	UpError      string  `json:"up_error"`
 }
 
 // SpeedRunner performs the actual download measurement.
 type SpeedRunner interface {
 	Run(ctx context.Context, url string, maxBytes int64, timeout time.Duration) SpeedResult
+}
+
+// UploadRunner performs the upload measurement. Implementations return
+// SpeedResult with Bytes/DurationMS/TTFBMS/Mbps/OK/Error set and the Up*
+// fields copied from them by the caller (or left zero).
+type UploadRunner interface {
+	RunUpload(ctx context.Context, url string, bytes int64, timeout time.Duration) SpeedResult
+}
+
+// zeroReader is an infinite stream of zero bytes; combined with io.LimitReader
+// it yields an upload body of any size without allocating it in memory.
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+// httpUploadRunner POSTs a zero-byte body and measures upload throughput.
+type httpUploadRunner struct{}
+
+func (httpUploadRunner) RunUpload(ctx context.Context, url string, bytes int64, timeout time.Duration) SpeedResult {
+	res := SpeedResult{}
+	if bytes <= 0 {
+		bytes = DefaultSpeedUploadBytes
+	}
+	if timeout <= 0 {
+		timeout = DefaultSpeedUploadTimeout
+	}
+	rctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	// io.LimitReader around a GetBody-capable stream: Content-Length is set
+	// explicitly so the server sees the exact body size without chunking.
+	body := io.NopCloser(io.LimitReader(zeroReader{}, bytes))
+	req, err := http.NewRequestWithContext(rctx, http.MethodPost, url, body)
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	req.ContentLength = bytes
+	req.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(io.LimitReader(zeroReader{}, bytes)), nil
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("User-Agent", "LANtern/1.0 (speedtest)")
+	// Same constraints as the download runner: direct path (no proxy), no
+	// keep-alive reuse, at most 2 same-host redirects.
+	client := &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return errors.New("too many redirects")
+			}
+			if req.URL.Host != via[0].URL.Host {
+				return fmt.Errorf("redirect to another host: %s", req.URL.Host)
+			}
+			return nil
+		},
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			Proxy:             nil,
+			// Default transport settings; the request context bounds the time.
+		},
+	}
+	start := time.Now()
+	// client.Do writes the full request body before returning response headers.
+	resp, err := client.Do(req)
+	ttfb := time.Since(start)
+	if err != nil {
+		// net/http does not expose how many body bytes left the client before
+		// the error, so a failed upload reports 0 bytes (unknown).
+		res.Bytes = 0
+		res.DurationMS = round2(float64(time.Since(start).Microseconds()) / 1000.0)
+		res.Error = trimSpeedError(err)
+		return res
+	}
+	defer resp.Body.Close()
+	res.TTFBMS = round2(float64(ttfb.Microseconds()) / 1000.0)
+	// Drain a bounded amount of the response body to confirm completion.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+	elapsed := time.Since(start)
+	res.Bytes = bytes
+	res.DurationMS = round2(float64(elapsed.Microseconds()) / 1000.0)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		res.Bytes = 0
+		res.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		return res
+	}
+	// Throughput over the full request duration (includes TTFB), same formula
+	// as the download runner.
+	secs := elapsed.Seconds()
+	if secs <= 0 {
+		secs = 0.000001
+	}
+	res.Mbps = round2(float64(bytes) * 8 / secs / 1e6)
+	res.OK = true
+	return res
+}
+
+// uploadedBytes is kept out of the runner: net/http does not expose the write
+// offset, so mid-transfer failures report 0 bytes.
+
+// speedMode selects which direction(s) a run measures.
+type speedMode string
+
+const (
+	speedModeBoth speedMode = "both"
+	speedModeDown speedMode = "down"
+)
+
+// ParseSpeedMode validates the optional mode of POST /api/metrics/speed/test.
+// Empty means "both"; only "both" and "down" are supported.
+func ParseSpeedMode(raw string) (string, bool) {
+	switch raw {
+	case "", "both":
+		return string(speedModeBoth), true
+	case "down":
+		return string(speedModeDown), true
+	default:
+		return "", false
+	}
 }
 
 // httpSpeedRunner downloads url with a Range request and measures throughput.
@@ -142,6 +273,7 @@ type SpeedService struct {
 	now   func() time.Time
 	opts  Options
 	run   SpeedRunner
+	up    UploadRunner
 
 	mu        sync.Mutex
 	running   bool
@@ -161,6 +293,11 @@ func newSpeedService(s *Service) *SpeedService {
 		sp.run = s.opts.SpeedRunner
 	} else {
 		sp.run = httpSpeedRunner{}
+	}
+	if s.opts.SpeedUploadRunner != nil {
+		sp.up = s.opts.SpeedUploadRunner
+	} else {
+		sp.up = httpUploadRunner{}
 	}
 	// Restore last run metadata from the database.
 	if latest, ok, err := s.store.LatestSpeedSample(context.Background()); err == nil && ok {
@@ -198,11 +335,22 @@ func (sp *SpeedService) loop(ctx context.Context) {
 	}
 }
 
-// TriggerAsync starts an asynchronous speed test. It returns ErrBusy when a
-// test is already running. The download runs on the service lifetime context
-// (never the HTTP request context, which is canceled when the handler
-// returns) so the test completes even though POST /test returns 202 at once.
-func (sp *SpeedService) TriggerAsync(_ context.Context) error {
+// TriggerAsync starts an asynchronous speed test (download + upload). It
+// returns ErrBusy when a test is already running. The test runs on the
+// service lifetime context (never the HTTP request context, which is canceled
+// when the handler returns) so it completes even though POST /test returns
+// 202 at once.
+func (sp *SpeedService) TriggerAsync(ctx context.Context) error {
+	return sp.TriggerModeAsync(ctx, string(speedModeBoth))
+}
+
+// TriggerModeAsync starts an asynchronous speed test in mode "both" (default)
+// or "down" (legacy: download only). The caller validates mode via
+// ParseSpeedMode.
+func (sp *SpeedService) TriggerModeAsync(_ context.Context, mode string) error {
+	if mode == "" {
+		mode = string(speedModeBoth)
+	}
 	sp.mu.Lock()
 	if sp.running {
 		sp.mu.Unlock()
@@ -213,7 +361,7 @@ func (sp *SpeedService) TriggerAsync(_ context.Context) error {
 	sp.svc.wg.Add(1)
 	go func() {
 		defer sp.svc.wg.Done()
-		sp.runOnce(sp.svc.runCtx())
+		sp.runOnce(sp.svc.runCtx(), mode)
 	}()
 	return nil
 }
@@ -231,12 +379,18 @@ func (sp *SpeedService) runSync(ctx context.Context) {
 	}
 	sp.running = true
 	sp.mu.Unlock()
-	sp.runOnce(ctx)
+	sp.runOnce(ctx, string(speedModeBoth))
 }
 
 // runOnce performs the test, persists the result and broadcasts. The caller
-// must hold the running flag.
-func (sp *SpeedService) runOnce(ctx context.Context) {
+// must hold the running flag. In "both" mode the download runs first and the
+// upload second so the two measurements never compete for bandwidth. The two
+// directions are recorded independently: ok/error describe the download only
+// (backward compatible), up_ok/up_error describe the upload. An upload is only
+// attempted when the upload URL is configured; otherwise (and in "down" mode)
+// the sample is stored with the upload fields at their zero defaults, which
+// the API reports as "up_ok": null (not measured).
+func (sp *SpeedService) runOnce(ctx context.Context, mode string) {
 	ts := sp.now().Unix()
 	res := sp.run.Run(ctx, sp.opts.SpeedURL, sp.opts.SpeedBytes, sp.opts.SpeedTimeout)
 	if ctx.Err() != nil {
@@ -247,13 +401,45 @@ func (sp *SpeedService) runOnce(ctx context.Context) {
 		sp.mu.Unlock()
 		return
 	}
+	uploadTested := false
+	if mode == string(speedModeBoth) && sp.opts.SpeedUploadURL != "" {
+		up := sp.up.RunUpload(ctx, sp.opts.SpeedUploadURL, sp.opts.SpeedUploadBytes, sp.opts.SpeedUploadTimeout)
+		if ctx.Err() != nil {
+			sp.mu.Lock()
+			sp.running = false
+			sp.mu.Unlock()
+			return
+		}
+		uploadTested = true
+		res.UpBytes = up.Bytes
+		res.UpDurationMS = up.DurationMS
+		res.UpTTFBMS = up.TTFBMS
+		res.UpMbps = up.Mbps
+		res.UpOK = up.OK
+		res.UpError = up.Error
+		if !res.UpOK {
+			res.UpMbps = 0
+			if res.UpError == "" {
+				res.UpError = "上传测速失败"
+			}
+		}
+	}
 	if res.TS == 0 {
 		res.TS = ts
 	}
-	if err := sp.store.InsertSpeedSample(ctx, store.SpeedSample{
+	sample := store.SpeedSample{
 		TS: res.TS, URL: sp.opts.SpeedURL, Bytes: res.Bytes, DurationMS: res.DurationMS,
 		TTFBMS: res.TTFBMS, Mbps: res.Mbps, OK: res.OK, Error: res.Error,
-	}); err != nil {
+	}
+	if uploadTested {
+		sample.UpBytes = res.UpBytes
+		sample.UpDurationMS = res.UpDurationMS
+		sample.UpTTFBMS = res.UpTTFBMS
+		sample.UpMbps = res.UpMbps
+		sample.UpOK = res.UpOK
+		sample.UpError = res.UpError
+	}
+	if err := sp.store.InsertSpeedSample(ctx, sample); err != nil {
 		sp.log.Warn("metrics: insert speed sample", "err", err)
 	}
 	if cutoff := sp.now().Add(-sp.opts.SpeedRetention).Unix(); cutoff > 0 {
@@ -355,15 +541,28 @@ func (sp *SpeedService) Series(ctx context.Context, rangeName string) (SpeedResp
 				resp.Summary.MinMbps = s.Mbps
 			}
 		}
+		if s.UploadTested() && s.UpOK {
+			upCount++
+			sumUpMbps += s.UpMbps
+			if resp.Summary.UpMaxMbps == 0 || s.UpMbps > resp.Summary.UpMaxMbps {
+				resp.Summary.UpMaxMbps = s.UpMbps
+			}
+			if resp.Summary.UpMinMbps == 0 || s.UpMbps < resp.Summary.UpMinMbps {
+				resp.Summary.UpMinMbps = s.UpMbps
+			}
+		}
 	}
 	resp.Summary.Samples = okCount
 	if okCount > 0 {
 		resp.Summary.AvgMbps = round2(sumMbps / float64(okCount))
 	}
+	resp.Summary.UpSamples = upCount
+	if upCount > 0 {
+		resp.Summary.UpAvgMbps = round2(sumUpMbps / float64(upCount))
+	}
 	// latest: newest sample overall (even outside the range if none inside).
 	if latest, ok, lerr := sp.store.LatestSpeedSample(ctx); lerr == nil && ok {
-		resp.Latest = &SpeedLatest{TS: latest.TS, Mbps: latest.Mbps, TTFBMS: latest.TTFBMS,
-			DurationMS: latest.DurationMS, Bytes: latest.Bytes, OK: latest.OK, Error: latest.Error}
+		resp.Latest = speedLatestFromSample(latest)
 		if resp.LastRunAt == 0 {
 			resp.LastRunAt = latest.TS
 			resp.LastError = latest.Error
