@@ -10,7 +10,16 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
-import { AlertTriangle, ArrowDownToLine, Gauge, LoaderCircle, Play, RefreshCw, Timer } from 'lucide-react'
+import {
+  AlertTriangle,
+  ArrowDownToLine,
+  ArrowUpToLine,
+  Gauge,
+  LoaderCircle,
+  Play,
+  RefreshCw,
+  Timer,
+} from 'lucide-react'
 import { ApiError, startSpeedTest } from '../api/client'
 import type { SpeedMetricsResponse, SpeedPoint } from '../api/types'
 import { useSpeedMetricsQuery } from '../hooks/queries'
@@ -49,6 +58,19 @@ interface SpeedDatum {
   up_duration_ms: number | null
   up_bytes: number | null
   up_ttfb_ms: number | null
+}
+
+/** True when a sample carries any upload-related field (new backend). */
+function hasUpFields(p: SpeedPoint | null | undefined): boolean {
+  if (!p) return false
+  return (
+    p.up_ok !== undefined ||
+    p.up_mbps !== undefined ||
+    p.up_bytes !== undefined ||
+    p.up_duration_ms !== undefined ||
+    p.up_ttfb_ms !== undefined ||
+    p.up_error !== undefined
+  )
 }
 
 /** Classify a sample's upload result according to the backend contract. */
@@ -191,6 +213,11 @@ export function SpeedSection({ demo }: { demo: boolean }) {
   const latest = data?.latest ?? null
   const latestLive = latest ? { ...latest, ts: normalizeTs(latest.ts) ?? latest.ts } : null
   const summary = data?.summary
+  // New backend (upload-aware) exposes up_* fields on samples and/or upload_url.
+  // Old backends omit them entirely — hide every upload UI piece in that case.
+  const showUpload = hasUpFields(latest) || series.some(hasUpFields) || data?.upload_url !== undefined
+  const upState = upStateOf(latest)
+  const uploadUnconfigured = showUpload && data?.upload_url === ''
 
   const tooltip = makeTooltip((raw) => {
     const d = raw as unknown as SpeedDatum
@@ -315,7 +342,13 @@ export function SpeedSection({ demo }: { demo: boolean }) {
       ) : (
         <div className="flex flex-col gap-3">
           {/* Headline tiles */}
-          <div className="grid grid-cols-2 gap-2 lg:grid-cols-4" data-testid="speed-tiles">
+          <div
+            className={[
+              'grid grid-cols-2 gap-2',
+              showUpload ? 'sm:grid-cols-3 lg:grid-cols-5' : 'lg:grid-cols-4',
+            ].join(' ')}
+            data-testid="speed-tiles"
+          >
             <SpeedTile
               icon={<ArrowDownToLine size={13} />}
               label="最近下载"
@@ -325,6 +358,35 @@ export function SpeedSection({ demo }: { demo: boolean }) {
               hero
               bad={latest ? !latest.ok : false}
             />
+            {showUpload && (
+              <SpeedTile
+                icon={<ArrowUpToLine size={13} />}
+                label="最近上传"
+                testId="speed-latest-upload"
+                value={upState === 'ok' ? fmtMbps(latest?.up_mbps) : upState === 'fail' ? '失败' : '未测'}
+                unit={upState === 'ok' ? 'Mbps' : undefined}
+                sub={
+                  upState === 'ok'
+                    ? [
+                        latestLive?.ts ? mmddhhmm(latestLive.ts) : '',
+                        latest?.up_duration_ms != null ? fmtMs(latest.up_duration_ms, 0) : '',
+                        latest?.up_bytes != null ? fmtBytes(latest.up_bytes) : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')
+                    : upState === 'fail'
+                      ? latest?.up_error || '上传测速失败'
+                      : uploadUnconfigured
+                        ? '上传测速未配置'
+                        : '旧样本或未测上传'
+                }
+                hint={upState === 'fail' ? latest?.up_error : undefined}
+                hero
+                tone="upload"
+                bad={upState === 'fail'}
+                warn={upState === 'none'}
+              />
+            )}
             <SpeedTile
               icon={<Timer size={13} />}
               label="TTFB"
@@ -427,6 +489,10 @@ function SpeedTile({
   sub,
   hero,
   bad,
+  warn,
+  tone,
+  testId,
+  hint,
 }: {
   icon: React.ReactNode
   label: string
@@ -435,15 +501,31 @@ function SpeedTile({
   sub?: string
   hero?: boolean
   bad?: boolean
+  warn?: boolean
+  tone?: 'down' | 'upload'
+  testId?: string
+  hint?: string
 }) {
+  const upload = tone === 'upload'
   return (
     <div
       className={[
-        'rounded-xl border px-3 py-2.5',
-        hero ? 'border-violet-300/25 bg-violet-400/[0.07]' : 'border-white/8 bg-white/[0.025]',
+        'min-w-0 rounded-xl border px-3 py-2.5',
+        hero
+          ? upload
+            ? 'border-teal-300/25 bg-teal-400/[0.07]'
+            : 'border-violet-300/25 bg-violet-400/[0.07]'
+          : 'border-white/8 bg-white/[0.025]',
       ].join(' ')}
+      data-testid={testId}
+      title={hint}
     >
-      <div className="flex items-center gap-1.5 text-[10px] text-slate-500">
+      <div
+        className={[
+          'flex items-center gap-1.5 text-[10px]',
+          upload ? 'text-teal-300/70' : 'text-slate-500',
+        ].join(' ')}
+      >
         {icon}
         {label}
       </div>
@@ -452,15 +534,23 @@ function SpeedTile({
           className={[
             'font-mono font-semibold tabular-nums',
             hero ? 'text-[26px] leading-none' : 'text-[17px]',
-            bad ? 'text-rose-300' : hero ? 'text-violet-100' : 'text-slate-100',
+            bad
+              ? 'text-rose-300'
+              : warn
+                ? 'text-slate-500'
+                : upload
+                  ? 'text-teal-100'
+                  : hero
+                    ? 'text-violet-100'
+                    : 'text-slate-100',
           ].join(' ')}
-          data-testid={hero ? 'speed-latest' : undefined}
+          data-testid={testId ? `${testId}-value` : hero ? 'speed-latest' : undefined}
         >
           {value}
         </span>
         {unit && <span className="text-[11px] text-slate-500">{unit}</span>}
       </div>
-      {sub && <div className="mt-0.5 truncate text-[10px] text-slate-600">{sub}</div>}
+      {sub && <div className="mt-0.5 truncate text-[10px] text-slate-600" title={sub}>{sub}</div>}
     </div>
   )
 }
