@@ -885,6 +885,8 @@ export interface SpeedTestStartResponse {
   code?: string
 }
 
+export type SpeedTestMode = 'both' | 'down'
+
 export interface Ipv6Address {
   iface: string
   addr: string

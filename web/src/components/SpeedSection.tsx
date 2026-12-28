@@ -77,8 +77,9 @@ function hasUpFields(p: SpeedPoint | null | undefined): boolean {
 export function upStateOf(p: SpeedPoint | null | undefined): 'ok' | 'fail' | 'none' {
   if (!p) return 'none'
   if (p.up_ok === true && typeof p.up_mbps === 'number' && Number.isFinite(p.up_mbps)) return 'ok'
-  // Failed = up_ok === false with a non-empty up_error; everything else is "not measured".
-  if (p.up_ok === false && typeof p.up_error === 'string' && p.up_error.trim() !== '') return 'fail'
+  // Failed = up_ok === false (up_error is the reason, possibly empty);
+  // everything else (null / absent) is "not measured".
+  if (p.up_ok === false) return 'fail'
   return 'none'
 }
 
@@ -247,8 +248,6 @@ export function SpeedSection({ demo }: { demo: boolean }) {
         if (d.up_bytes != null) rows.push({ label: '上传数据量', value: fmtBytes(d.up_bytes) })
       } else if (d.upState === 'fail') {
         rows.push({ label: '上传', value: '失败', color: CHART_COLORS.speedUpFail })
-      } else {
-        rows.push({ label: '上传', value: '未测' })
       }
     }
     if (d.ok) {
@@ -273,7 +272,7 @@ export function SpeedSection({ demo }: { demo: boolean }) {
         <div className="min-w-0">
           <div className="text-[13px] font-semibold text-slate-100">公网测速</div>
           <div className="truncate text-[10.5px] text-slate-500">
-            定时下载/上传测速（每 30 分钟自动，或手动触发）
+            定时下载+上传测速（每 30 分钟自动，或手动触发）
             {data?.url ? ` · ${data.url}` : ''}
             {uploadUnconfigured ? ' · 上传测速未配置' : ''}
           </div>
