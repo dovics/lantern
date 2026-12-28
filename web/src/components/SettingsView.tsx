@@ -27,6 +27,7 @@ import {
   parseServerTime,
   relativeFromDate,
 } from '../lib/deviceMeta'
+import { useToast } from './Toast'
 
 interface SettingsViewProps {
   health: HealthResponse | undefined
@@ -66,6 +67,54 @@ const NOTIFY_PREFS: PrefDef[] = [
     description: '设备上线 / 离线状态翻转时弹出 toast',
   },
 ]
+
+/** Summary of the backend's built-in fingerprint port set shown in prose. */
+const DEFAULT_FINGERPRINT_PORTS_NOTE = '22、80、443、445、554、3389、5900、8080、9000、11434 等约 60 个常用端口'
+
+/**
+ * Validate a fingerprint_ports spec: comma/space/semicolon separated ports
+ * (1-65535) and inclusive ranges ("9000-9010"). Mirrors the backend parser
+ * (scanner.ParsePortSpec) so saves fail fast with a friendly Chinese message.
+ */
+export function validatePortSpec(raw: string): { ports: number[]; error?: string } {
+  const tokens = raw
+    .split(/[,\s;]+/)
+    .map((t) => t.trim())
+    .filter(Boolean)
+  const seen = new Set<number>()
+  const bad: string[] = []
+  for (const tok of tokens) {
+    const range = tok.split(/[-~]/)
+    if (range.length === 2) {
+      const a = Number(range[0])
+      const b = Number(range[1])
+      if (!Number.isInteger(a) || !Number.isInteger(b) || a < 1 || b > 65535 || a > b) {
+        bad.push(tok)
+        continue
+      }
+      if (b - a + 1 > 1024) {
+        return { ports: [], error: `区间 ${tok} 过大（最多 1024 个端口，全端口请用设备上的「全端口扫描」）` }
+      }
+      for (let p = a; p <= b; p++) seen.add(p)
+      continue
+    }
+    const n = Number(tok)
+    if (!Number.isInteger(n) || n < 1 || n > 65535) {
+      bad.push(tok)
+      continue
+    }
+    seen.add(n)
+  }
+  if (bad.length > 0) {
+    const shown = bad.slice(0, 3).join('、')
+    return { ports: [], error: `无效端口：${shown}${bad.length > 3 ? ` 等 ${bad.length} 项` : ''}（范围 1-65535，区间写法如 9000-9010）` }
+  }
+  const ports = [...seen].sort((a, b) => a - b)
+  if (ports.length > 1024) {
+    return { ports: [], error: `端口数量 ${ports.length} 超过上限 1024，请减少后保存` }
+  }
+  return { ports }
+}
 
 function readBool(settings: Record<string, string>, key: string, fallback: boolean): boolean {
   const v = settings[key]
@@ -130,6 +179,52 @@ export function SettingsView({ health, system, scan, healthError, systemError, d
   const toggle = (def: PrefDef, current: boolean) => {
     if (unreachable) return
     mutation.mutate({ key: def.key, value: current ? 'false' : 'true' })
+  }
+
+  // --- 服务指纹端口 (fingerprint_ports): extra quick-scan ports, e.g.
+  // "3000,8080,9000-9010". Read from GET /api/settings, saved via PUT.
+  const toast = useToast()
+  const savedPortsValue = settings['fingerprint_ports'] ?? ''
+  const [portsInput, setPortsInput] = useState(savedPortsValue)
+  const [portsDirty, setPortsDirty] = useState(false)
+  const [portsLoaded, setPortsLoaded] = useState(false)
+  useEffect(() => {
+    // Adopt server value once it arrives, until the user starts editing.
+    if (portsDirty) return
+    if (savedPortsValue !== '' || portsLoaded) {
+      setPortsInput(savedPortsValue)
+      if (savedPortsValue !== '') setPortsLoaded(true)
+    }
+  }, [savedPortsValue, portsDirty, portsLoaded])
+  const portsValidation = validatePortSpec(portsInput)
+  const [portsSaving, setPortsSaving] = useState(false)
+  const saveFingerprintPorts = async () => {
+    if (unreachable || portsValidation.error) return
+    setPortsSaving(true)
+    try {
+      const normalized = portsInput.trim()
+      await saveSetting('fingerprint_ports', normalized)
+      queryClient.setQueryData<Record<string, string>>(queryKeys.settings, (prev) => ({
+        ...(prev ?? {}),
+        fingerprint_ports: normalized,
+      }))
+      setPortsInput(normalized)
+      setPortsDirty(false)
+      setPortsLoaded(true)
+      setSavedKey('fingerprint_ports')
+      window.setTimeout(() => setSavedKey((k) => (k === 'fingerprint_ports' ? null : k)), 1800)
+      void queryClient.invalidateQueries({ queryKey: queryKeys.settings })
+      toast.push(
+        normalized
+          ? `已保存服务指纹端口（追加 ${portsValidation.ports.length} 个端口），下次重扫生效`
+          : '已清空服务指纹端口（仅使用默认端口），下次重扫生效',
+        'success',
+      )
+    } catch (err) {
+      toast.push(`保存服务指纹端口失败：${err instanceof Error ? err.message : '未知错误'}`, 'warn')
+    } finally {
+      setPortsSaving(false)
+    }
   }
 
   return (
@@ -222,6 +317,87 @@ export function SettingsView({ health, system, scan, healthError, systemError, d
           {scanInfo?.last_error && (
             <div className="mt-3 rounded-xl border border-rose-400/25 bg-rose-500/10 px-3 py-2 text-[11.5px] text-rose-200">
               上次扫描错误：{scanInfo.last_error}
+            </div>
+          )}
+        </div>
+
+        {/* 服务指纹端口 (fingerprint_ports): extra quick-scan ports */}
+        <div className="glass rounded-2xl p-5" data-testid="settings-fingerprint-ports">
+          <div className="mb-1 flex items-center gap-2 text-[14px] font-semibold text-slate-100">
+            <Network size={16} className="text-cyan-300" />
+            服务指纹端口
+            <span className="rounded-full bg-cyan-400/12 px-2 py-0.5 text-[10.5px] font-normal text-cyan-200">
+              追加端口
+            </span>
+          </div>
+          <p className="mb-3 text-[11.5px] leading-relaxed text-slate-500">
+            在默认指纹端口（{DEFAULT_FINGERPRINT_PORTS_NOTE}）之外，为服务目录的快速重扫与设备指纹
+            <span className="text-slate-400">追加</span>要探测的 TCP 端口。支持逗号 / 空格分隔的端口或区间，例如{' '}
+            <span className="font-mono text-slate-400">3000,8080,9000-9010</span>（最多 1024 个）。留空则只使用默认端口。
+            保存后对下次「重新扫描服务」或全端口扫描生效，无需重启；环境变量{' '}
+            <span className="font-mono text-slate-400">LANTERN_FINGERPRINT_PORTS</span> 也会被合并。
+          </p>
+          <label className="block text-[11px] font-medium text-slate-400" htmlFor="settings-fingerprint-ports-input">
+            追加端口（逗号分隔端口或范围）
+          </label>
+          <textarea
+            id="settings-fingerprint-ports-input"
+            value={portsInput}
+            rows={2}
+            spellCheck={false}
+            disabled={unreachable || portsSaving}
+            onChange={(e) => {
+              setPortsInput(e.target.value)
+              setPortsDirty(true)
+            }}
+            placeholder="例如：3000,8080,9000-9010"
+            data-testid="settings-fingerprint-ports-input"
+            className="mt-1.5 w-full resize-y rounded-xl border border-white/12 bg-white/[0.04] px-3 py-2 font-mono text-[12.5px] text-slate-100 placeholder:text-slate-600 focus:border-cyan-300/45 focus:outline-none disabled:opacity-55"
+          />
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px]">
+            {portsValidation.error ? (
+              <span className="text-rose-300" data-testid="settings-fingerprint-ports-error">
+                {portsValidation.error}
+              </span>
+            ) : (
+              <span className="text-slate-500" data-testid="settings-fingerprint-ports-hint">
+                {portsValidation.ports.length > 0
+                  ? `解析到 ${portsValidation.ports.length} 个端口（与默认端口合并、去重后排序）`
+                  : '未追加额外端口'}
+              </span>
+            )}
+            {savedKey === 'fingerprint_ports' && (
+              <span className="flex items-center gap-0.5 text-emerald-300">
+                <CheckCircle2 size={11} /> 已保存
+              </span>
+            )}
+          </div>
+          <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setPortsInput(savedPortsValue)
+                setPortsDirty(false)
+              }}
+              disabled={unreachable || portsSaving || !portsDirty}
+              data-testid="settings-fingerprint-ports-reset"
+              className="rounded-xl px-3 py-1.5 text-[11.5px] text-slate-400 transition-colors hover:bg-white/[0.06] hover:text-slate-200 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              还原
+            </button>
+            <button
+              type="button"
+              onClick={() => void saveFingerprintPorts()}
+              disabled={unreachable || portsSaving || Boolean(portsValidation.error) || (!portsDirty && portsInput === savedPortsValue)}
+              data-testid="settings-fingerprint-ports-save"
+              className="flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-cyan-400 to-blue-500 px-3.5 py-1.5 text-[12px] font-semibold text-slate-950 transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <Save size={12} /> {portsSaving ? '保存中…' : '保存端口设置'}
+            </button>
+          </div>
+          {unreachable && (
+            <div className="mt-3 rounded-xl border border-amber-300/25 bg-amber-400/10 px-3 py-2 text-[11.5px] text-amber-200">
+              {demo ? '演示模式：后端不可达，服务指纹端口无法读写。' : '后端不可达，服务指纹端口暂不可修改。'}
             </div>
           )}
         </div>

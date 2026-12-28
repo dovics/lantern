@@ -262,6 +262,8 @@ import type {
   HealthSummaryResponse,
   HealthTargetsResponse,
   Ipv6MetricsResponse,
+  ServiceRescanInput,
+  ServiceRescanResponse,
   ServicesResponse,
   SpeedMetricsResponse,
   SpeedTestStartResponse,
@@ -293,6 +295,29 @@ export async function fetchServices(params?: { network?: string; kind?: string }
     devices_scanned: data?.devices_scanned,
     updated_at: data?.updated_at,
   }
+}
+
+/**
+ * Trigger a manual service port scan (POST /api/services/rescan).
+ * `quick` scans the configured fingerprint ports on LAN devices (or a single
+ * device), `full` scans all 1-65535 ports on one LAN device.
+ * Throws ApiError on 400/404/409 (409 = a service scan is already running).
+ * Older backends answer 404/405 (or the SPA HTML fallback) — callers degrade.
+ */
+export async function rescanServices(input: ServiceRescanInput = {}): Promise<ServiceRescanResponse> {
+  const body: Record<string, number | string> = {}
+  if (input.device_id != null) body.device_id = input.device_id
+  if (input.scope) body.scope = input.scope
+  if (input.mode) body.mode = input.mode
+  if (input.ports) body.ports = input.ports
+  const data = await request<ServiceRescanResponse>('/api/services/rescan', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+  if (data == null || typeof data !== 'object') {
+    throw new ApiError(404, '服务扫描接口尚未就绪', undefined)
+  }
+  return data
 }
 
 export async function fetchHealthTargets(): Promise<HealthTargetsResponse> {

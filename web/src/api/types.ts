@@ -90,6 +90,24 @@ export interface Device {
    * link / duplicate-merge overrides.
    */
   is_self?: boolean
+  // --- 服务目录检测增强 (optional; older backends omit) ---
+  /** Unix seconds of the last service port scan (quick or full). */
+  ports_scanned_at?: number
+  /** mDNS SRV service instances observed on this device. */
+  mdns_services?: MdnsServiceInstance[]
+  /** HTTP header-probe fingerprint captured during scans (used by the catalog). */
+  http_title?: string
+  http_server?: string
+  http_port?: number
+}
+
+/** One mDNS SRV service instance advertised by a device. */
+export interface MdnsServiceInstance {
+  /** Service type, e.g. "_http._tcp" or "_companion-link._tcp". */
+  service: string
+  port?: number
+  /** Instance / display name (e.g. "Living Room TV"). */
+  name?: string
 }
 
 /** Compact summary of a merged LAN member embedded in `primary.merged_devices`. */
@@ -516,7 +534,17 @@ export interface WolResult {
 }
 
 export interface LanternEvent {
-  type: 'notification' | 'device' | 'device_link' | 'scan' | 'public_ip' | 'upnp' | 'heartbeat' | 'hello' | string
+  type:
+    | 'notification'
+    | 'device'
+    | 'device_link'
+    | 'scan'
+    | 'service_scan'
+    | 'public_ip'
+    | 'upnp'
+    | 'heartbeat'
+    | 'hello'
+    | string
   payload?: unknown
   at: number
 }
@@ -580,16 +608,21 @@ export type NotificationEventPayload =
 export type ServiceKind =
   | 'web'
   | 'nas'
+  | 'smb'
   | 'printer'
   | 'ssh'
   | 'rdp'
+  | 'vnc'
   | 'router'
   | 'media'
+  | 'camera'
   | 'iot'
+  | 'apple'
   | 'airplay'
   | 'other'
   | 'plex'
   | 'jellyfin'
+  | 'ollama'
   | 'home-assistant'
 
 export interface ServiceEntry {
@@ -608,10 +641,12 @@ export interface ServiceEntry {
   url?: string | null
   ports?: number[]
   protocol?: string
-  /** port | service | device | mdns | ssdp */
+  /** port | service | device | mdns | mdns-srv | ssdp | http | type ... */
   source?: string
   confidence?: number
   reason?: string
+  /** Unix seconds when the device's port scan producing this entry finished. */
+  scanned_at?: number
 }
 
 export interface ServicesResponse {
@@ -620,6 +655,58 @@ export interface ServicesResponse {
   by_kind?: Record<string, number>
   devices_scanned?: number
   updated_at?: number
+}
+
+export type ServiceScanMode = 'quick' | 'full'
+export type ServiceScanScope = 'lan' | 'tailnet' | 'all'
+
+/** POST /api/services/rescan request body (all fields optional). */
+export interface ServiceRescanInput {
+  /** Target one device; required for mode "full" (LAN devices only). */
+  device_id?: number
+  scope?: ServiceScanScope | string
+  mode?: ServiceScanMode
+  /** Extra comma-separated ports/ranges, e.g. "3000,8080,9000-9010". */
+  ports?: string
+}
+
+/** POST /api/services/rescan 202 response. */
+export interface ServiceRescanResponse {
+  scan_id?: number
+  running?: boolean
+  device_ids?: number[]
+  mode?: ServiceScanMode | string
+  total_ports?: number
+  scope?: ServiceScanScope | string
+  error?: string
+}
+
+/**
+ * SSE `service_scan` event payload. Sent during a rescan to report progress
+ * and once at the end with `running:false, phase:"done"`.
+ */
+export interface ServiceScanEvent {
+  scan_id?: number
+  running?: boolean
+  device_id?: number
+  phase?: 'port_scan' | 'enrich' | 'done' | string
+  done_ports?: number
+  total_ports?: number
+  open_ports?: number[]
+  error?: string
+  started_at?: number
+  finished_at?: number
+  /** Present in the final done event: per-device scan results. */
+  results?: ServiceScanResult[]
+}
+
+/** One device's outcome in the final `service_scan` done event. */
+export interface ServiceScanResult {
+  device_id?: number
+  ip?: string
+  open_ports?: number[]
+  ports_scanned_at?: number
+  error?: string
 }
 
 export interface HealthTargetInfo {
