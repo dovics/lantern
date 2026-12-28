@@ -121,6 +121,11 @@ function toSpeedData(series: SpeedPoint[]): SpeedDatum[] {
   })
 }
 
+/** Upload summary values of 0/missing mean "no successful upload sample" -> "—". */
+function fmtUpSummary(v: number | null | undefined): string {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? fmtMbps(v) : '—'
+}
+
 export function SpeedSection({ demo }: { demo: boolean }) {
   const toast = useToast()
   const queryClient = useQueryClient()
@@ -216,6 +221,14 @@ export function SpeedSection({ demo }: { demo: boolean }) {
   // New backend (upload-aware) exposes up_* fields on samples and/or upload_url.
   // Old backends omit them entirely — hide every upload UI piece in that case.
   const showUpload = hasUpFields(latest) || series.some(hasUpFields) || data?.upload_url !== undefined
+  const showUpSummary =
+    showUpload &&
+    !!summary &&
+    (summary.up_avg_mbps !== undefined ||
+      summary.up_max_mbps !== undefined ||
+      summary.up_min_mbps !== undefined ||
+      summary.up_samples !== undefined)
+  const upOkPoints = chartData.filter((d) => d.upState === 'ok')
   const upState = upStateOf(latest)
   const uploadUnconfigured = showUpload && data?.upload_url === ''
 
@@ -422,6 +435,28 @@ export function SpeedSection({ demo }: { demo: boolean }) {
               <span>
                 样本 <span className="font-mono text-slate-300">{summary.samples ?? points.length}</span>
               </span>
+              {showUpSummary && (
+                <span
+                  className="flex flex-wrap items-center gap-x-4 gap-y-1 border-l border-white/10 pl-4"
+                  data-testid="speed-summary-upload"
+                >
+                  <span>
+                    上行平均 <span className="font-mono text-teal-200/90">{fmtUpSummary(summary.up_avg_mbps)} Mbps</span>
+                  </span>
+                  <span>
+                    上行最高 <span className="font-mono text-teal-200/90">{fmtUpSummary(summary.up_max_mbps)} Mbps</span>
+                  </span>
+                  <span>
+                    上行最低 <span className="font-mono text-teal-200/90">{fmtUpSummary(summary.up_min_mbps)} Mbps</span>
+                  </span>
+                  <span>
+                    上行样本{' '}
+                    <span className="font-mono text-teal-200/90">
+                      {summary.up_samples ?? upOkPoints.length}
+                    </span>
+                  </span>
+                </span>
+              )}
               <span className="text-slate-600">{RANGE_LABELS[range] ?? range}</span>
             </div>
           )}
