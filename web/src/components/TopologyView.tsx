@@ -41,8 +41,10 @@ import { BoardDialog } from './BoardDialog'
 import { isP3NotReady } from '../lib/p3Error'
 import {
   DEVICE_TYPE_OPTIONS,
+  canWake,
   deviceMeta,
   deviceTitle,
+  isSelf,
   isTailnet,
   scanPhaseLabel,
   TAILNET_COLOR,
@@ -51,6 +53,7 @@ import { linksFeatureAvailable } from '../lib/deviceLinks'
 import {
   buildDeviceGroups,
   groupForDeviceId,
+  groupIsSelf,
   mergesFeatureAvailable,
   type DeviceGroup,
 } from '../lib/deviceGroups'
@@ -507,6 +510,9 @@ function TopologyInner({
         onSelect: () => onSetType(device, t),
       }))
       const menuGroup = group ?? groupForAnchor(device.id)
+      // 本机 (LANtern host): no manual Tailscale link/unlink overrides and no
+      // random-MAC merge/split entries — the backend rejects them with 400.
+      const selfDevice = isSelf(device) || groupIsSelf(menuGroup)
       // A group's tailnet link may sit on a merged member record; build the
       // link menu against the LAN record that actually carries the link.
       const linkDevice = menuGroup?.link && menuGroup.linkLan ? menuGroup.linkLan : device
@@ -516,7 +522,7 @@ function TopologyInner({
         onLinkTailnet: (tailnet, lan) => void linkActions.link(lan, tailnet),
         onRestoreAuto: (tailnet) => void linkActions.restoreAuto(tailnet),
       }).map((it, i) => (i === 0 ? { ...it, separatorBefore: true } : it))
-      const mergeItems = menuGroup && !isTailnet(device)
+      const mergeItems = menuGroup && !isTailnet(device) && !groupIsSelf(menuGroup)
         ? buildMergeMenuItems(menuGroup, groups, mergesAvailable, {
             onViewDevice: (dev) => onViewHistory(dev),
             onUnlinkMerge: (primary, memberId, memberLabel) => {
@@ -528,6 +534,7 @@ function TopologyInner({
             onRestoreAutoPair: (primaryId, mergedId) => void mergeActions.restoreAutoPair(primaryId, mergedId),
           }).map((it, i) => (i === 0 ? { ...it, separatorBefore: true } : it))
         : []
+      const wolAllowed = canWake(device) && !selfDevice
       return [
         {
           id: 'rename',
@@ -543,9 +550,13 @@ function TopologyInner({
         },
         {
           id: 'wol',
-          label: isTailnet(device) ? 'Wake-on-LAN（仅支持局域网设备）' : 'Wake-on-LAN',
+          label: selfDevice
+            ? 'Wake-on-LAN（本机设备不支持）'
+            : isTailnet(device)
+              ? 'Wake-on-LAN（仅支持局域网设备）'
+              : 'Wake-on-LAN',
           icon: Power,
-          disabled: isTailnet(device),
+          disabled: !wolAllowed,
           onSelect: () => onWake(device),
         },
         {

@@ -3,11 +3,13 @@ import { Check, Copy, EyeOff, History, Layers, Link2, Power, Waypoints, WifiOff 
 import { useEffect, useState } from 'react'
 import type { Device } from '../api/types'
 import {
+  canWake,
   deviceExtras,
   deviceMeta,
   deviceTitle,
   formatDuration,
   formatTime,
+  isSelf,
   isTailnet,
   osIcon,
   osLabel,
@@ -16,6 +18,7 @@ import {
   typeHintText,
 } from '../lib/deviceMeta'
 import { linkAutoLabel } from '../lib/deviceLinks'
+import { SelfBadge } from './SelfBadge'
 
 const BAR_BTN =
   'nodrag nopan flex h-7 w-7 items-center justify-center rounded-full text-slate-300 transition-colors hover:bg-cyan-400/15 hover:text-cyan-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300/70'
@@ -90,12 +93,22 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
   const accent = online ? meta.color : '#64748b'
   const title = deviceTitle(device)
   const tailnet = isTailnet(device)
+  // 本机 (LANtern host): either row carries is_self; the dual-network group's
+  // link uses source "self".
+  const self = isSelf(device) || isSelf(merged) || device.link?.source === 'self'
+  const wolAllowed = canWake(device) && !self
+  const wolTitle = self
+    ? '本机设备不支持 Wake-on-LAN'
+    : tailnet
+      ? 'Wake-on-LAN 仅支持局域网设备（Tailscale 节点不支持）'
+      : 'Wake-on-LAN'
   const osName = osLabel(device.os)
   const OsIcon = osIcon(device.os)
   const typeHint = typeHintText(device)
   const extras = deviceExtras(device)
   const mergedOs = merged ? osLabel(merged.os) : ''
   const mergedOnline = merged ? merged.online : false
+  const selfLink = device.link?.source === 'self' || merged?.link?.source === 'self'
   const linkInfo = merged && device.link ? linkAutoLabel(device.link.source) : ''
   const memberIps = members.map((m) => m.ip).filter(Boolean)
   // Dual-network cards (LAN device linked to a Tailscale record, or a tailnet
@@ -107,13 +120,20 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
   const tailnetIp = merged ? merged.ip || '' : tailnet ? device.ip || '' : ''
   const isDual = Boolean(lanIp && tailnetIp)
   const primaryIsLan = !tailnet || Boolean(merged)
-  const hasBadges = Boolean(device.is_gateway || tailnet || merged || hasMembers || (linkedGroupName && !hasMembers))
+  const hasBadges = Boolean(
+    device.is_gateway || self || tailnet || merged || hasMembers || (linkedGroupName && !hasMembers),
+  )
   const longTitle = title.length > 26
   const veryLongTitle = title.length > 36
   const tooltip = [
     title,
+    self ? 'LANtern 本机（同一主机）' : '',
     tailnet ? `Tailscale${osName ? ` · ${osName}` : ''}` : '',
-    merged ? `已关联 Tailscale${merged.ip ? ` ${merged.ip}` : ''}${mergedOs ? ` · ${mergedOs}` : ''}（${linkInfo || '关联'}）` : '',
+    merged
+      ? selfLink
+        ? `本机 Tailscale${merged.ip ? ` ${merged.ip}` : ''}${mergedOs ? ` · ${mergedOs}` : ''}（同一主机）`
+        : `已关联 Tailscale${merged.ip ? ` ${merged.ip}` : ''}${mergedOs ? ` · ${mergedOs}` : ''}（${linkInfo || '关联'}）`
+      : '',
     linkedGroupName ? `对应局域网合并组：${linkedGroupName}` : '',
     hasMembers
       ? `已合并 ${members.length} 个随机 MAC 记录：${members
@@ -160,6 +180,7 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
       data-network={tailnet ? 'tailnet' : 'lan'}
       data-merged-tailnet-id={merged ? merged.id : undefined}
       data-merged-count={hasMembers ? members.length : undefined}
+      data-is-self={self ? 'true' : undefined}
     >
     <div
       className={[
@@ -269,6 +290,7 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
                   网关
                 </span>
               )}
+              {self && <SelfBadge />}
               {tailnet && (
                 <span
                   className="shrink-0 rounded bg-teal-400/15 px-1.5 py-px text-[9.5px] font-semibold text-teal-200"
@@ -281,7 +303,11 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
               {merged && (
                 <span
                   className="inline-flex shrink-0 items-center gap-0.5 rounded bg-teal-400/15 px-1.5 py-px text-[9.5px] font-semibold text-teal-200"
-                  title={`已关联 Tailscale 节点${mergedOs ? ` · ${mergedOs}` : ''}${merged.tailnet_dns_name ? ` · ${merged.tailnet_dns_name}` : ''}${linkInfo ? ` · ${linkInfo}` : ''}`}
+                  title={
+                    selfLink
+                      ? `本机 Tailscale${mergedOs ? ` · ${mergedOs}` : ''}${merged.tailnet_dns_name ? ` · ${merged.tailnet_dns_name}` : ''}（同一主机）`
+                      : `已关联 Tailscale 节点${mergedOs ? ` · ${mergedOs}` : ''}${merged.tailnet_dns_name ? ` · ${merged.tailnet_dns_name}` : ''}${linkInfo ? ` · ${linkInfo}` : ''}`
+                  }
                   style={{ boxShadow: `inset 0 0 0 1px ${TAILNET_COLOR}40` }}
                   data-testid="node-merged-tailscale-tag"
                 >
@@ -349,7 +375,11 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
           {primaryIsLan && tailnetIp && (
             <div
               className="mt-1 flex items-center gap-1.5 whitespace-nowrap font-mono text-[11px] text-slate-400"
-              title={`Tailscale${mergedOs ? ` · ${mergedOs}` : ''}${merged?.tailnet_dns_name ? ` · ${merged.tailnet_dns_name}` : ''}${linkInfo ? ` · ${linkInfo}` : ''}`}
+              title={
+                selfLink
+                  ? `本机 Tailscale${mergedOs ? ` · ${mergedOs}` : ''}${merged?.tailnet_dns_name ? ` · ${merged.tailnet_dns_name}` : ''}（同一主机）`
+                  : `Tailscale${mergedOs ? ` · ${mergedOs}` : ''}${merged?.tailnet_dns_name ? ` · ${merged.tailnet_dns_name}` : ''}${linkInfo ? ` · ${linkInfo}` : ''}`
+              }
               data-testid="node-merged-tailnet-line"
             >
               <Waypoints size={10} className="shrink-0 text-teal-300/80" />
@@ -487,10 +517,10 @@ export function DeviceNode({ data }: NodeProps<DeviceNodeType>) {
           <button
             type="button"
             className={`${BAR_BTN} disabled:cursor-not-allowed disabled:opacity-35 hover:disabled:bg-transparent hover:disabled:text-slate-300`}
-            title={tailnet ? 'Wake-on-LAN 仅支持局域网设备（Tailscale 节点不支持）' : 'Wake-on-LAN'}
+            title={wolTitle}
             aria-label="Wake-on-LAN"
-            aria-disabled={tailnet}
-            disabled={tailnet}
+            aria-disabled={!wolAllowed}
+            disabled={!wolAllowed}
             onClick={dispatch('lantern:wol')}
           >
             <Power size={13} />

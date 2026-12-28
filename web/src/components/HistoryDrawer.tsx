@@ -20,11 +20,13 @@ import {
   formatDateTime,
   formatDuration,
   formatTime,
+  isSelf,
   isTailnet,
   osLabel,
   relativeTime,
   typeHintText,
 } from '../lib/deviceMeta'
+import { SelfBadge } from './SelfBadge'
 
 interface HistoryDrawerProps {
   device: Device | null
@@ -127,6 +129,7 @@ export function HistoryDrawer({ device, demo, onClose }: HistoryDrawerProps) {
               在线历史
             </div>
             <div className="mt-0.5 truncate font-mono text-[11px] text-slate-500">
+              {isSelf(device) && <SelfBadge className="mr-1.5 align-middle" />}
               {device.name || device.hostname || device.ip}
               {device.mac ? ` · ${device.mac}` : ''}
               {isTailnet(device) ? ` · Tailscale${osLabel(device.os) ? ` · ${osLabel(device.os)}` : ''}` : ''}

@@ -1,5 +1,5 @@
 import type { Device } from '../api/types'
-import { deviceExtras, deviceTitle, isTailnet, typeHintText } from './deviceMeta'
+import { deviceExtras, deviceTitle, isSelf, isTailnet, typeHintText } from './deviceMeta'
 
 /**
  * Pure card-size estimator for topology layout.
@@ -110,6 +110,8 @@ export function estimateCardHeight(input: CardMetricsInput): number {
 
   const chips: { text: string; icon?: boolean }[] = []
   if (device.is_gateway) chips.push({ text: '网关' })
+  // 本机 badge (LAN host row, tailnet row or the self-linked dual-network card).
+  if (isSelf(device) || isSelf(merged) || device.link?.source === 'self') chips.push({ text: '本机' })
   if (tailnet) chips.push({ text: 'Tailscale' })
   if (merged) chips.push({ text: 'Tailscale', icon: true })
   if (hasMembers) chips.push({ text: `×${members.length + 1}${hasRandomMember ? ' · 随机 MAC' : ''}`, icon: true })

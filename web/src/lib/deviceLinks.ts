@@ -12,6 +12,8 @@ export function linkSourceLabel(source: string | undefined | null): string {
       return '相似特征'
     case 'manual':
       return '手动关联'
+    case 'self':
+      return '同一主机（本机）'
     default:
       return source || '未知'
   }
@@ -20,6 +22,8 @@ export function linkSourceLabel(source: string | undefined | null): string {
 /** Full Chinese label for a link source including its kind, e.g. "自动 · 直连 IP（192.168.1.49:41641）". */
 export function linkAutoLabel(source: string | undefined | null): string {
   if (source === 'manual') return '手动关联'
+  // The self LAN↔tailnet pair is not an auto-detected link — it is the same host.
+  if (source === 'self') return '同一主机（本机）'
   return `自动 · ${linkSourceLabel(source)}`
 }
 
@@ -91,10 +95,10 @@ export function mergedTailnetIds(all: Device[]): Set<number> {
   return out
 }
 
-/** LAN devices eligible as manual link targets for a tailnet device (excludes the gateway and merged secondaries). */
+/** LAN devices eligible as manual link targets for a tailnet device (excludes the gateway, self and merged secondaries). */
 export function linkableLanDevices(all: Device[]): Device[] {
   return all
-    .filter((d) => !isTailnet(d) && !d.is_gateway && d.merged_into == null)
+    .filter((d) => !isTailnet(d) && !d.is_gateway && !d.is_self && d.merged_into == null)
     .sort((a, b) => a.ip.localeCompare(b.ip, undefined, { numeric: true }))
 }
 
