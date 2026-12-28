@@ -146,3 +146,15 @@
 ## 2026-12-28 增量：服务目录检测增强（item 40）
 
 实现说明与前端契约见 `docs/service-catalog-notes.md`（分支 `svc-catalog-backend`，迁移 `0013_service_scan`）：默认指纹端口 33→60 个 + HTTP 头探测端口扩充；新增 kinds `vnc`/`smb`/`camera`/`ollama`/`apple`（Apple 服务不再归入 iot）；设置项 `fingerprint_ports` + `LANTERN_FINGERPRINT_PORTS`；`POST /api/services/rescan`（quick 全部/单台 LAN、`scope` tailnet/all 小清单仅手动；`mode:"full"` 全端口 1–65535 仅手动单台 LAN；并发 409；SSE `service_scan`）；mDNS SRV 服务实例 `mdns_services`；`Device.ports_scanned_at`。前端 `svc-catalog-frontend`：ServicesView 新类型图标/筛选/动作、重新扫描服务（范围选择）、按设备重扫、全端口扫描确认与进度、上次扫描时间与 mDNS 服务展示；设置页指纹端口输入。
+
+---
+
+## 2026-12-28 增量：测速增加上行带宽（item 42，后端）
+
+实现说明与前端契约见 `docs/speed-upload-notes.md`（分支 `lantern-dev/speed-upload-backend`，只改 Go 后端/迁移/docs/测试，不改 `web/`）：
+
+- 上传 runner `UploadRunner.RunUpload` + `httpUploadRunner`：`POST` 零字节流（`Content-Length` 显式、单流顺序、无代理/不复用连接/只允许同主机重定向），完整请求耗时（含 TTFB）计吞吐；2xx 成功，其它记 `HTTP xxx`。默认端点 `LANTERN_SPEED_UPLOAD_URL=https://speed.cloudflare.com/__up`（显式设为空串禁用上传），`LANTERN_SPEED_UPLOAD_BYTES=5000000`，`LANTERN_SPEED_UPLOAD_TIMEOUT` 跟随 `LANTERN_SPEED_TIMEOUT`（20s，钳制 1s–5m）；`LANTERN_SPEED_URL` 默认值不变。
+- 迁移 `0014_speed_upload`：`speed_samples` 新增 `up_bytes/up_duration_ms/up_ttfb_ms/up_mbps/up_ok/up_error`；旧样本三态为 `up_ok: null`（未测），失败为 `false`+`up_error`，成功为 `true`。
+- `runOnce` 先下载后上传，两者独立（`ok` 仅表示下载成功，`up_ok` 表示上传）；`GET /api/metrics/speed` 新增 `upload_url/upload_bytes/upload_timeout_ms` 顶层字段、`SpeedLatest/SpeedPoint` 的 `up_*` 字段与 `summary.up_avg_mbps/up_max_mbps/up_min_mbps/up_samples`（仅统计 `up_ok=true`）；`POST /api/metrics/speed/test` 兼容空 body/`{}`=`both`，可选 `{"mode":"both"|"down"}`，其它 400（不做 up-only）。
+- x99 临时实例（18082/18083，不动 18080，v13 快照升级 v14 保留 116 条旧样本）实测：阿里云下载 ~3.9 Mbps + Cloudflare 上传 ~19.2–19.3 Mbps（5MB / ~2.08s）；`mode:"down"` 上行 `up_ok: null`；上传不可达时 `up_ok:false`+`up_error` 且下载 `ok:true`；`LANTERN_SPEED_UPLOAD_URL=""` 禁用上传（`upload_url: ""`、`up_ok: null`）；SSE `metrics` kind `speed` 不变。
+- 流量提醒：默认每 30 分钟约 5MB 上行（≈240MB/天），可用 `LANTERN_SPEED_UPLOAD_BYTES` / `LANTERN_SPEED_UPLOAD_URL=""` / `LANTERN_SPEED_INTERVAL=0` 调整；18080 升级后若未设 `LANTERN_SPEED_UPLOAD_URL` 将默认开启上行测试。
