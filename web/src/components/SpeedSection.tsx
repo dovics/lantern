@@ -181,11 +181,11 @@ export function SpeedSection({ demo }: { demo: boolean }) {
       waitStart.current = Date.now()
       invalidate()
       if (waitTimer.current) window.clearTimeout(waitTimer.current)
-      // Give up waiting after ~30s (the server may still finish later; SSE/refetch will update).
+      // Give up waiting after ~60s (upload adds time; the server may still finish later; SSE/refetch will update).
       waitTimer.current = window.setTimeout(() => {
         setWaiting(false)
         invalidate()
-      }, 30_000)
+      }, 60_000)
     },
     onError: (err) => {
       if (err instanceof ApiError && err.status === 409) {
@@ -273,8 +273,9 @@ export function SpeedSection({ demo }: { demo: boolean }) {
         <div className="min-w-0">
           <div className="text-[13px] font-semibold text-slate-100">公网测速</div>
           <div className="truncate text-[10.5px] text-slate-500">
-            定时下载测速（每 30 分钟自动，或手动触发）
+            定时下载/上传测速（每 30 分钟自动，或手动触发）
             {data?.url ? ` · ${data.url}` : ''}
+            {uploadUnconfigured ? ' · 上传测速未配置' : ''}
           </div>
         </div>
         <div className="ml-auto flex flex-wrap items-center gap-2">
@@ -336,6 +337,16 @@ export function SpeedSection({ demo }: { demo: boolean }) {
           <span className="min-w-0 flex-1 truncate" title={localError ?? data?.last_error}>
             {localError ?? `最近错误：${data?.last_error}`}
           </span>
+        </div>
+      )}
+
+      {uploadUnconfigured && series.length > 0 && (
+        <div
+          className="mb-2 flex items-center gap-2 rounded-xl border border-white/8 bg-white/[0.03] px-3 py-1.5 text-[11px] text-slate-400"
+          data-testid="speed-upload-unconfigured"
+        >
+          <AlertTriangle size={13} className="shrink-0 text-amber-300/80" />
+          <span className="min-w-0 flex-1 truncate">上传测速未配置（仅测下载）</span>
         </div>
       )}
 
