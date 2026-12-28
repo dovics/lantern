@@ -39,6 +39,25 @@ interface SpeedDatum {
   duration_ms: number | null
   bytes: number | null
   error?: string
+  /** Upload speed (Mbps) for successful upload samples, else null. */
+  up: number | null
+  /** Upload failure marker bar (same top-of-scale convention as `fail`). */
+  upFail: number | null
+  /** Three-state upload result: ok / fail (with up_error) / none (not measured). */
+  upState: 'ok' | 'fail' | 'none'
+  upError?: string
+  up_duration_ms: number | null
+  up_bytes: number | null
+  up_ttfb_ms: number | null
+}
+
+/** Classify a sample's upload result according to the backend contract. */
+export function upStateOf(p: SpeedPoint | null | undefined): 'ok' | 'fail' | 'none' {
+  if (!p) return 'none'
+  if (p.up_ok === true && typeof p.up_mbps === 'number' && Number.isFinite(p.up_mbps)) return 'ok'
+  // Failed = up_ok === false with a non-empty up_error; everything else is "not measured".
+  if (p.up_ok === false && typeof p.up_error === 'string' && p.up_error.trim() !== '') return 'fail'
+  return 'none'
 }
 
 function toSpeedData(series: SpeedPoint[]): SpeedDatum[] {
@@ -46,12 +65,19 @@ function toSpeedData(series: SpeedPoint[]): SpeedDatum[] {
     .map((p) => ({ ...p, tsSec: normalizeTs(p.ts) ?? 0 }))
     .filter((p) => p.tsSec > 0)
     .sort((a, b) => a.tsSec - b.tsSec)
+  const upVal = (p: SpeedPoint) =>
+    upStateOf(p) === 'ok' && typeof p.up_mbps === 'number' && Number.isFinite(p.up_mbps) ? p.up_mbps : 0
   const maxOk = Math.max(
     1,
-    ...sorted.map((p) => (p.ok && typeof p.mbps === 'number' && Number.isFinite(p.mbps) ? p.mbps : 0)),
+    ...sorted.map((p) => {
+      const down = p.ok && typeof p.mbps === 'number' && Number.isFinite(p.mbps) ? p.mbps : 0
+      return Math.max(down, upVal(p))
+    }),
   )
   return sorted.map((p) => {
     const mbps = p.ok && typeof p.mbps === 'number' && Number.isFinite(p.mbps) ? p.mbps : null
+    const upState = upStateOf(p)
+    const up = upState === 'ok' && typeof p.up_mbps === 'number' ? p.up_mbps : null
     return {
       ts: p.tsSec,
       t: hhmm(p.tsSec),
@@ -62,6 +88,13 @@ function toSpeedData(series: SpeedPoint[]): SpeedDatum[] {
       duration_ms: p.duration_ms ?? null,
       bytes: p.bytes ?? null,
       error: p.error,
+      up,
+      upFail: upState === 'fail' ? maxOk : null,
+      upState,
+      upError: typeof p.up_error === 'string' && p.up_error ? p.up_error : undefined,
+      up_duration_ms: p.up_duration_ms ?? null,
+      up_bytes: p.up_bytes ?? null,
+      up_ttfb_ms: p.up_ttfb_ms ?? null,
     }
   })
 }
