@@ -431,12 +431,15 @@ function TopologyInner({
     }
   }, [selection])
 
-  // Toggling "隐藏已下线设备" changes which nodes exist: clear focus/hover/menu
-  // so nothing points at a node that just disappeared.
+  // Toggling "隐藏已下线设备" changes which nodes exist: drop hover/menu so
+  // nothing points at a node that just disappeared. When the toggle is turned
+  // ON also clear focus (the focused node may just have been filtered out);
+  // when it is turned OFF keep focus so a focus request on a hidden offline
+  // device (which flips this toggle off in the same render) can focus it.
   useEffect(() => {
     setHoveredId(null)
-    setFocusedId(null)
     setCtx(null)
+    if (hideOffline) setFocusedId(null)
   }, [hideOffline])
 
   // Refit whenever the tab, layout mode or active device count changes.
