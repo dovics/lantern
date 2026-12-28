@@ -1,20 +1,33 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
   ArrowUpRight,
+  CheckCircle2,
+  Clock,
   Copy,
   ExternalLink,
   Info,
   Network,
+  Radar,
   RefreshCw,
   Search,
+  TriangleAlert,
   Waypoints,
   X,
 } from 'lucide-react'
-import { ApiError } from '../api/client'
-import type { Device, ServiceEntry } from '../api/types'
-import { useServicesQuery } from '../hooks/queries'
-import { deviceTitle } from '../lib/deviceMeta'
+import { ApiError, errorMessage, rescanServices } from '../api/client'
+import type { Device, ServiceEntry, ServiceRescanInput } from '../api/types'
+import { queryKeys, useServicesQuery } from '../hooks/queries'
+import {
+  beginServiceScan,
+  finishServiceScanLocally,
+  isRescanUnsupportedError,
+  markRescanUnsupported,
+  probeRescanSupport,
+  useServiceScanState,
+} from '../hooks/serviceScan'
+import { deviceTitle, formatDateTime, relativeTime } from '../lib/deviceMeta'
 import { SERVICE_KIND_META, SERVICE_KIND_ORDER, serviceAction, serviceKindMeta } from '../lib/phase2'
 import { useNav } from './NavContext'
 import { useToast } from './Toast'
@@ -45,9 +58,117 @@ type CatalogFilter = 'all' | (typeof SERVICE_KIND_ORDER)[number]
 export function ServicesView({ devices, demo }: ServicesViewProps) {
   const toast = useToast()
   const nav = useNav()
+  const queryClient = useQueryClient()
   const [filter, setFilter] = useState<CatalogFilter>('all')
   const [net, setNet] = useState<NetFilter>('all')
   const [search, setSearch] = useState('')
+  const scan = useServiceScanState()
+  const [scope, setScope] = useState<'lan' | 'all' | 'tailnet'>(scan.lastScope ?? 'lan')
+  const [submitting, setSubmitting] = useState(false)
+  const [fullTarget, setFullTarget] = useState<Device | null>(null)
+  const [deviceGroupOpen, setDeviceGroupOpen] = useState(true)
+  const lastFinishSeq = useRef(scan.finishSeq)
+
+  // Ask the backend (once) whether manual rescans are supported; an older
+  // backend answers 405/404 and the scan UI is hidden.
+  useEffect(() => {
+    if (!demo) probeRescanSupport()
+  }, [demo])
+
+  // Reset the "scanning" flag when the scan finishes (done, error or timeout).
+  useEffect(() => {
+    if (scan.finishSeq === lastFinishSeq.current) return
+    lastFinishSeq.current = scan.finishSeq
+    setSubmitting(false)
+    if (scan.finishKind === 'done') {
+      const found = scan.finishFoundPorts
+      const modeLabel = scan.finishMode === 'full' ? '全端口扫描' : '服务重扫'
+      toast.push(
+        `${modeLabel}完成${found != null ? `：共发现 ${found} 个开放端口` : ''}`,
+        'success',
+      )
+    } else if (scan.finishKind === 'error') {
+      toast.push(`服务扫描失败：${scan.finishError || '未知错误'}`, 'warn')
+    } else if (scan.finishKind === 'timeout') {
+      toast.push('服务扫描超时：进度已停止刷新，正在重新读取结果', 'warn')
+    }
+    void queryClient.invalidateQueries({ queryKey: queryKeys.services })
+    void queryClient.invalidateQueries({ queryKey: queryKeys.devices })
+  }, [scan.finishSeq, scan.finishKind, scan.finishFoundPorts, scan.finishMode, scan.finishError, queryClient, toast])
+
+  // Local timeout: if no SSE progress arrives for a long time, stop waiting.
+  useEffect(() => {
+    if (!scan.active) return
+    const startedAtLocal = scan.startedAtLocal ?? Date.now()
+    const updatedAt = scan.updatedAt ?? startedAtLocal
+    const t = window.setInterval(() => {
+      const now = Date.now()
+      const full = scan.mode === 'full'
+      const idleLimit = full ? 45_000 : 15_000
+      const totalLimit = full ? 11 * 60_000 : 4 * 60_000
+      if (now - updatedAt > idleLimit || now - startedAtLocal > totalLimit) {
+        finishServiceScanLocally('timeout')
+      }
+    }, 2_000)
+    return () => window.clearInterval(t)
+  }, [scan.active, scan.mode, scan.startedAtLocal, scan.updatedAt])
+
+  const startRescan = async (input: ServiceRescanInput, opts: { resetSubmitting?: boolean } = {}) => {
+    if (demo) {
+      toast.push('演示模式：无法触发真实服务扫描', 'warn')
+      return
+    }
+    setSubmitting(true)
+    try {
+      const res = await rescanServices(input)
+      beginServiceScan(input, res)
+      if (res.running === false) {
+        // Backend answered with an already-finished scan; refresh right away.
+        setSubmitting(false)
+        void queryClient.invalidateQueries({ queryKey: queryKeys.services })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.devices })
+        toast.push('服务重扫已完成', 'success')
+        return
+      }
+      const n = res.device_ids?.length ?? 1
+      toast.push(
+        `${input.mode === 'full' ? '全端口扫描' : '服务重扫'}已开始（${n} 台设备${res.total_ports ? `，${res.total_ports} 个端口` : ''}）`,
+        'info',
+      )
+    } catch (err) {
+      setSubmitting(false)
+      if (isRescanUnsupportedError(err)) {
+        markRescanUnsupported()
+        toast.push('当前后端版本不支持手动服务扫描', 'warn')
+      } else if (err instanceof ApiError && err.status === 409) {
+        toast.push(errorMessage(err.body, err.message || '服务扫描正在进行中'), 'warn')
+      } else {
+        toast.push(`无法开始服务扫描：${err instanceof Error ? err.message : '未知错误'}`, 'warn')
+      }
+      if (opts.resetSubmitting !== false) setSubmitting(false)
+    }
+  }
+
+  const scanningActive = scan.active || submitting
+  const rescanSupported = scan.support === 'supported' && !demo
+
+  const startQuick = (scopeArg: 'lan' | 'all' | 'tailnet') => {
+    if (scanningActive) return
+    setScope(scopeArg)
+    void startRescan({ scope: scopeArg, mode: 'quick' })
+  }
+
+  const startDeviceQuick = (deviceId: number) => {
+    if (scanningActive) return
+    void startRescan({ device_id: deviceId, mode: 'quick' })
+  }
+
+  const confirmFullScan = () => {
+    const d = fullTarget
+    setFullTarget(null)
+    if (!d || scanningActive) return
+    void startRescan({ device_id: d.id, mode: 'full' })
+  }
 
   const query = useServicesQuery()
   const services = useMemo(() => query.data?.services ?? [], [query.data])
