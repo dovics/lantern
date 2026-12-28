@@ -114,3 +114,12 @@
 - API：`GET/POST /api/device-merges`（`link`/`unlink`/`auto`）；`Device` 新增 `merged_into`/`merged_devices`（摘要含 `merge_source`/`merge_confidence`/`merge_reason`/`has_tailnet_link`/`linked_tailnet_device`）/`merge_blocked`/`group_online`；SSE 复用 `device` 事件 `reason:"merge_change"`；CSV 导出追加 `merged_into,merged_device_ids,merge_sources,group_online,merge_blocked`。
 - x99 实测：真实快照 v10→v11 平滑升级，自动结果恰好 2 组（iPad Pro 3←21 `auto_model_hostname`、MacBook Air 22←9 `auto_hostname_services`），其余随机 MAC、网关、tailnet 均不参与；手动 link/unlink/auto、blocked 持久化、SSE、CSV/JSON 导出均验证；Go 测试 318 项通过。
 - 前端（合入 main `de32473`）：合并组视图模型 `web/src/lib/deviceGroups.ts`，设备列表合并为一行（成员展开/popover、DeviceMergeMenu 拆分/合并到其他设备/恢复自动合并），LAN/组合/自定义面板/移动端拓扑节点合并并聚合在线，组合拓扑与 tailnet 关联协同，SSE `merge_change` 刷新，旧后端优雅降级；Playwright 实测 iPad Pro(3+21)、MacBook Air(22+9) 各一行/一节点、三种布局 0 边-节点重叠、360px 移动端无溢出。已在 x99 重建 18080 镜像验证线上自动合并 2 组。
+
+---
+
+## 2026-12-28 增量：组合拓扑连线语义修正（双网设备双连 + 移除网关↔hub 桥接）
+
+只改前端（`web/src/components/topologyGraph.ts`、`web/src/lib/layout.ts`），不改 Go 后端：
+
+- 组合拓扑删除 `combined-hub-gateway-*` 网关↔Tailscale hub 桥接边；新增 `combined-hub-group-<id>` 边：既是局域网设备又关联了 Tailscale 的合并组（`g.tailnet != null`，排除网关）同时连接网关与 hub（tone tailnet、animated、悬浮高亮与 hub 边一致）。LAN / Tailscale 两个内置 tab 行为不变。
+- 布局（radial/ring/grid）：双网组放到网关（上/中）与 hub（下）之间的两侧/中间走廊，LAN-only 仍在网关扇、tailnet-only 仍在 hub 扇；grid 为双网组新增 `hubRoutes`（目标 id 为 key，`routes` 仍为网关路由）；radial/ring 用左右翼弧（无角扇区分隔）。`countEdgeNodeOverlaps` 增加可选 `heights` 逐节点高度。纯函数自检 3 布局 × 多种规模（含 0/1/2/3/5/8 双网组与 25+ 节点）边-节点与节点-节点重叠均为 0；已用 Playwright 验证三布局渲染路径不压节点、悬停高亮、360px 无溢出。
