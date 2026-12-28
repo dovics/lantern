@@ -67,7 +67,7 @@ export function ServicesView({ devices, demo }: ServicesViewProps) {
   const [scope, setScope] = useState<'lan' | 'all' | 'tailnet'>(scan.lastScope ?? 'lan')
   const [submitting, setSubmitting] = useState(false)
   const [fullTarget, setFullTarget] = useState<Device | null>(null)
-  const [deviceGroupOpen, setDeviceGroupOpen] = useState(true)
+  const [deviceGroupOpen, setDeviceGroupOpen] = useState(() => typeof window === 'undefined' || window.innerWidth >= 768)
   const lastFinishSeq = useRef(scan.finishSeq)
 
   // Ask the backend (once) whether manual rescans are supported; an older

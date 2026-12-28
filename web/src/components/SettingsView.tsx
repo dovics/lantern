@@ -187,10 +187,15 @@ export function SettingsView({ health, system, scan, healthError, systemError, d
   const savedPortsValue = settings['fingerprint_ports'] ?? ''
   const [portsInput, setPortsInput] = useState(savedPortsValue)
   const [portsDirty, setPortsDirty] = useState(false)
+  const [portsLoaded, setPortsLoaded] = useState(false)
   useEffect(() => {
-    // Adopt server value until the user starts editing.
-    if (!portsDirty) setPortsInput(savedPortsValue)
-  }, [savedPortsValue, portsDirty])
+    // Adopt server value once it arrives, until the user starts editing.
+    if (portsDirty) return
+    if (savedPortsValue !== '' || portsLoaded) {
+      setPortsInput(savedPortsValue)
+      if (savedPortsValue !== '') setPortsLoaded(true)
+    }
+  }, [savedPortsValue, portsDirty, portsLoaded])
   const portsValidation = validatePortSpec(portsInput)
   const [portsSaving, setPortsSaving] = useState(false)
   const saveFingerprintPorts = async () => {
@@ -205,6 +210,7 @@ export function SettingsView({ health, system, scan, healthError, systemError, d
       }))
       setPortsInput(normalized)
       setPortsDirty(false)
+      setPortsLoaded(true)
       setSavedKey('fingerprint_ports')
       window.setTimeout(() => setSavedKey((k) => (k === 'fingerprint_ports' ? null : k)), 1800)
       void queryClient.invalidateQueries({ queryKey: queryKeys.settings })
