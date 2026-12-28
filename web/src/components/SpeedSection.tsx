@@ -234,20 +234,34 @@ export function SpeedSection({ demo }: { demo: boolean }) {
 
   const tooltip = makeTooltip((raw) => {
     const d = raw as unknown as SpeedDatum
+    const rows: TooltipRow[] = []
     if (!d.ok) {
-      const rows: TooltipRow[] = [{ label: '结果', value: '测速失败', color: CHART_COLORS.loss }]
-      return { title: mmddhhmm(d.ts), rows, footer: d.error || undefined }
+      rows.push({ label: '下载', value: '测速失败', color: CHART_COLORS.loss })
+    } else {
+      rows.push({ label: '下载速度', value: `${fmtMbps(d.mbps)} Mbps`, color: CHART_COLORS.speed })
     }
-    const rows: TooltipRow[] = [
-      { label: '下载速度', value: `${fmtMbps(d.mbps)} Mbps`, color: CHART_COLORS.speed },
-    ]
-    if (d.ttfb_ms != null) rows.push({ label: 'TTFB', value: fmtMs(d.ttfb_ms, 0) })
-    if (d.duration_ms != null) rows.push({ label: '耗时', value: fmtMs(d.duration_ms, 0) })
-    if (d.bytes != null) rows.push({ label: '数据量', value: fmtBytes(d.bytes) })
-    return { title: mmddhhmm(d.ts), rows }
+    if (showUpload) {
+      if (d.upState === 'ok') {
+        rows.push({ label: '上传速度', value: `${fmtMbps(d.up)} Mbps`, color: CHART_COLORS.speedUp })
+        if (d.up_duration_ms != null) rows.push({ label: '上传耗时', value: fmtMs(d.up_duration_ms, 0) })
+        if (d.up_bytes != null) rows.push({ label: '上传数据量', value: fmtBytes(d.up_bytes) })
+      } else if (d.upState === 'fail') {
+        rows.push({ label: '上传', value: '失败', color: CHART_COLORS.speedUpFail })
+      } else {
+        rows.push({ label: '上传', value: '未测' })
+      }
+    }
+    if (d.ok) {
+      if (d.ttfb_ms != null) rows.push({ label: 'TTFB', value: fmtMs(d.ttfb_ms, 0) })
+      if (d.duration_ms != null) rows.push({ label: '耗时', value: fmtMs(d.duration_ms, 0) })
+      if (d.bytes != null) rows.push({ label: '数据量', value: fmtBytes(d.bytes) })
+    }
+    const footer =
+      (!d.ok && d.error) || (d.upState === 'fail' && d.upError) || undefined
+    return { title: mmddhhmm(d.ts), rows, footer }
   })
 
-  const yMax = Math.max(1, ...chartData.map((d) => d.mbps ?? d.fail ?? 0))
+  const yMax = Math.max(1, ...chartData.map((d) => Math.max(d.mbps ?? 0, d.fail ?? 0, d.up ?? 0, d.upFail ?? 0)))
   const single = chartData.length === 1
 
   return (
@@ -462,14 +476,24 @@ export function SpeedSection({ demo }: { demo: boolean }) {
           )}
 
           {/* Bars over time; failed runs in red at the top of the scale */}
-          <div className="flex items-center justify-between px-0.5 text-[10px] text-slate-400">
-            <span className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-0.5 text-[10px] text-slate-400">
+            <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
               <span className="flex items-center gap-1.5">
                 <span className="inline-block h-2 w-2 rounded-sm" style={{ background: CHART_COLORS.speed }} /> 下载速度 (Mbps)
               </span>
+              {showUpload && (
+                <span className="flex items-center gap-1.5">
+                  <span className="inline-block h-2 w-2 rounded-sm" style={{ background: CHART_COLORS.speedUp }} /> 上传速度 (Mbps)
+                </span>
+              )}
               {chartData.some((d) => !d.ok) && (
                 <span className="flex items-center gap-1.5">
-                  <span className="inline-block h-2 w-2 rounded-sm" style={{ background: CHART_COLORS.loss }} /> 失败
+                  <span className="inline-block h-2 w-2 rounded-sm" style={{ background: CHART_COLORS.loss }} /> 下载失败
+                </span>
+              )}
+              {showUpload && chartData.some((d) => d.upState === 'fail') && (
+                <span className="flex items-center gap-1.5">
+                  <span className="inline-block h-2 w-2 rounded-sm" style={{ background: CHART_COLORS.speedUpFail }} /> 上传失败
                 </span>
               )}
               {single && <span className="text-amber-300/80">仅 1 个样本</span>}
@@ -502,11 +526,25 @@ export function SpeedSection({ demo }: { demo: boolean }) {
                     <Cell key={d.ts} fill={CHART_COLORS.speed} fillOpacity={0.85} />
                   ))}
                 </Bar>
+                {showUpload && (
+                  <Bar dataKey="up" name="上传速度" maxBarSize={22} radius={[4, 4, 0, 0]} isAnimationActive={false}>
+                    {chartData.map((d) => (
+                      <Cell key={d.ts} fill={CHART_COLORS.speedUp} fillOpacity={0.85} />
+                    ))}
+                  </Bar>
+                )}
                 <Bar dataKey="fail" name="失败" maxBarSize={22} radius={[4, 4, 0, 0]} isAnimationActive={false}>
                   {chartData.map((d) => (
                     <Cell key={d.ts} fill={CHART_COLORS.loss} fillOpacity={0.8} />
                   ))}
                 </Bar>
+                {showUpload && (
+                  <Bar dataKey="upFail" name="上传失败" maxBarSize={22} radius={[4, 4, 0, 0]} isAnimationActive={false}>
+                    {chartData.map((d) => (
+                      <Cell key={d.ts} fill={CHART_COLORS.speedUpFail} fillOpacity={0.8} />
+                    ))}
+                  </Bar>
+                )}
               </BarChart>
             </ResponsiveContainer>
           </div>
