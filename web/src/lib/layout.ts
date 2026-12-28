@@ -363,21 +363,36 @@ export interface CombinedLayoutOptions {
   includeHub?: boolean
   /** per-device card height (merged cards are taller); defaults to NODE_H */
   heights?: Record<number, number>
+  /**
+   * LAN device ids of dual-network groups (LAN devices linked to a Tailscale
+   * record). They connect to BOTH the gateway and the hub, so they are placed
+   * in the middle zone between the two cores.
+   */
+  linkedGroupIds?: number[]
 }
 
 export interface CombinedLayoutResult extends TailnetLayoutResult {
   /** centre of the LAN gateway card (null when the LAN has no gateway) */
   gatewayCentre: Point | null
+  /**
+   * Grid layout only: hub → dual-network group routes keyed by the group's
+   * (LAN primary) device id. `routes[id]` keeps its meaning as the route from
+   * the LAN gateway (for LAN groups) or from the hub (for tailnet-only peers).
+   */
+  hubRoutes?: Record<number, Point[]>
 }
 
 /**
  * Combined LAN + Tailscale topology layout.
  *
- * With tailnet devices present the graph has two cores arranged vertically:
- * the LAN gateway on top with LAN devices (incl. merged LAN+tailnet cards)
- * fanned above it, and the Tailscale hub below with tailnet-only devices
- * fanned below it. The gateway↔hub edge runs down the empty corridor between
- * the two fans. Without any tailnet devices it is exactly `layoutDevices`.
+ * With tailnet devices / linked groups present the graph has two cores
+ * arranged vertically: the LAN gateway on top with LAN-only groups fanned
+ * above it, and the Tailscale hub below with tailnet-only devices fanned
+ * below it. Dual-network groups (LAN devices linked to a Tailscale record,
+ * `opts.linkedGroupIds`) sit on the left/right sides of the corridor between
+ * the two cores so they link to BOTH the gateway and the hub without any
+ * gateway↔hub bridge edge. There is deliberately no gateway↔hub edge.
+ * Without any tailnet relation at all it is exactly `layoutDevices`.
  *
  * `lanDevices` must include the gateway; `tailnetDevices` are the tailnet
  * records that are NOT merged into a LAN device (those are represented by
@@ -391,7 +406,8 @@ export function layoutCombinedDevices(
 ): CombinedLayoutResult {
   const includeHub = opts.includeHub ?? true
   const heights = opts.heights ?? {}
-  if (includeHub && tailnetDevices.length === 0) {
+  const linkedSet = new Set(opts.linkedGroupIds ?? [])
+  if (includeHub && tailnetDevices.length === 0 && linkedSet.size === 0) {
     // LAN-only combined view (Tailscale unavailable): still use the plain LAN
     // layout, honouring taller merge-group cards and padding the card height.
     const base = layoutDevices(lanDevices, mode, { heights })
@@ -418,16 +434,36 @@ export function layoutCombinedDevices(
   }
 
   if (mode === 'grid') {
+    const linkedLan = lanSatellites.filter((d) => linkedSet.has(d.id))
+    const lanOnly = lanSatellites.filter((d) => !linkedSet.has(d.id))
+    const hasLinked = linkedLan.length > 0
     const total = lanDevices.length + tailnetDevices.length + 1
     const cols = Math.max(1, Math.ceil(Math.sqrt(Math.max(1, total) * 1.55)))
-    const rows = Math.max(1, Math.ceil(total / cols))
+    const baseRows = Math.max(1, Math.ceil(total / cols))
+    // A middle band row is needed between gateway and hub for dual-network
+    // groups when the topology is small (otherwise the regular grid applies).
+    const rows = hasLinked && gateway && baseRows < 3 ? 3 : baseRows
     const gapX = NODE_W + 56
     const maxH = Math.max(NODE_H, ...Object.values(heights))
     const gapY = Math.max(NODE_H + 86, maxH + 64)
     const centreRow = Math.floor((rows - 1) / 2)
     const gwCol = Math.floor((cols - 1) / 2)
-    const gatewayCell = gateway ? { col: gwCol, row: centreRow } : null
-    const hubCell = gatewayCell ? { col: gwCol + 1, row: centreRow } : { col: Math.floor((cols - 1) / 2), row: centreRow }
+    let gatewayCell: { col: number; row: number } | null = null
+    let hubCell: { col: number; row: number }
+    if (gateway) {
+      if (hasLinked) {
+        // Gateway above, hub below, one row in between for dual-network groups.
+        const gwRow = Math.max(0, centreRow - 1)
+        gatewayCell = { col: gwCol, row: gwRow }
+        hubCell = { col: gwCol, row: Math.min(rows - 1, gwRow + 2) }
+      } else {
+        // No dual-network groups: hub sits next to the gateway (legacy layout).
+        gatewayCell = { col: gwCol, row: centreRow }
+        hubCell = { col: Math.min(cols - 1, gwCol + 1), row: centreRow }
+      }
+    } else {
+      hubCell = { col: gwCol, row: centreRow }
+    }
 
     const cellKey = (c: { col: number; row: number }) => `${c.col},${c.row}`
     const used = new Set<string>([cellKey(hubCell)])
@@ -442,44 +478,90 @@ export function layoutCombinedDevices(
       (a.col - b.col) * (a.col - b.col) + (a.row - b.row) * (a.row - b.row)
     const centreCol = Math.floor((cols - 1) / 2)
 
-    let gwCells: { col: number; row: number }[]
-    const hubCells: { col: number; row: number }[] = []
-    if (gatewayCell) {
-      gwCells = free.filter((c) => dist2(c, gatewayCell) <= dist2(c, hubCell))
-      for (const c of free) if (dist2(c, gatewayCell) > dist2(c, hubCell)) hubCells.push(c)
-    } else {
-      gwCells = []
-      hubCells.push(...free)
-    }
-    const dcGw = (c: { col: number; row: number }) =>
-      gatewayCell ? dist2(c, gatewayCell) : c.row * 1000 + Math.abs(c.col - centreCol)
-    const dcHub = (c: { col: number; row: number }) => dist2(c, hubCell)
-    gwCells.sort((a, b) => dcGw(a) - dcGw(b) || a.row - b.row || a.col - b.col)
-    hubCells.sort((a, b) => dcHub(a) - dcHub(b) || a.row - b.row || a.col - b.col)
-
     const cellOf = new Map<number, { col: number; row: number }>()
     if (gatewayCell) cellOf.set(gateway?.id as number, gatewayCell)
     cellOf.set(COMBINED_HUB_KEY, hubCell)
-    // LAN satellites take cells nearest the gateway; overflow borrows the
-    // hub region's cells nearest the gateway so LAN cards stay clustered.
-    const gwPool = gwCells.slice()
-    const hubPool = hubCells.slice()
-    for (const d of lanSatellites) {
-      let cell = gwPool.shift()
-      if (!cell && hubPool.length > 0) {
-        hubPool.sort((a, b) => dcGw(a) - dcGw(b) || a.row - b.row || a.col - b.col)
-        cell = hubPool.shift()
+
+    if (hasLinked) {
+      // Assign cells nearest the corridor midpoint first so dual-network
+      // groups sit between the gateway and the hub / on their sides, then
+      // LAN-only groups near the gateway and tailnet-only peers near the hub.
+      const pick = (pool: { col: number; row: number }[], score: (c: { col: number; row: number }) => number) => {
+        if (pool.length === 0) return undefined
+        let bi = 0
+        let bs = score(pool[0])
+        for (let i = 1; i < pool.length; i++) {
+          const s = score(pool[i])
+          if (
+            s < bs - 1e-9 ||
+            (Math.abs(s - bs) <= 1e-9 &&
+              (pool[i].row < pool[bi].row || (pool[i].row === pool[bi].row && pool[i].col < pool[bi].col)))
+          ) {
+            bi = i
+            bs = s
+          }
+        }
+        return pool.splice(bi, 1)[0]
       }
-      if (cell) cellOf.set(d.id, cell)
-    }
-    // Tailnet-only nodes take the hub-side cells; if those ran out (dense LAN
-    // neighbourhood), borrow whatever cells remain on the LAN side.
-    const tailPool = [...hubPool, ...gwPool].sort(
-      (a, b) => dcHub(a) - dcHub(b) || a.row - b.row || a.col - b.col,
-    )
-    for (const d of tailnetDevices) {
-      const cell = tailPool.shift()
-      if (cell) cellOf.set(d.id, cell)
+      const rem = free.slice()
+      const lowRow = gatewayCell ? Math.min(gatewayCell.row, hubCell.row) : -1
+      const highRow = gatewayCell ? Math.max(gatewayCell.row, hubCell.row) : -1
+      const scoreLinked = (c: { col: number; row: number }) => {
+        if (!gatewayCell) return dist2(c, hubCell)
+        const between = c.row > lowRow && c.row < highRow
+        return (between ? -1e6 : 0) + dist2(c, gatewayCell) + dist2(c, hubCell)
+      }
+      const scoreGw = gatewayCell
+        ? (c: { col: number; row: number }) => dist2(c, gatewayCell as { col: number; row: number })
+        : (c: { col: number; row: number }) => c.row * 1000 + Math.abs(c.col - centreCol)
+      for (const d of linkedLan) {
+        const cell = pick(rem, scoreLinked)
+        if (cell) cellOf.set(d.id, cell)
+      }
+      for (const d of lanOnly) {
+        const cell = pick(rem, scoreGw)
+        if (cell) cellOf.set(d.id, cell)
+      }
+      for (const d of tailnetDevices) {
+        const cell = pick(rem, (c) => dist2(c, hubCell))
+        if (cell) cellOf.set(d.id, cell)
+      }
+    } else {
+      let gwCells: { col: number; row: number }[]
+      const hubCells: { col: number; row: number }[] = []
+      if (gatewayCell) {
+        gwCells = free.filter((c) => dist2(c, gatewayCell) <= dist2(c, hubCell))
+        for (const c of free) if (dist2(c, gatewayCell) > dist2(c, hubCell)) hubCells.push(c)
+      } else {
+        gwCells = []
+        hubCells.push(...free)
+      }
+      const dcGw = (c: { col: number; row: number }) =>
+        gatewayCell ? dist2(c, gatewayCell) : c.row * 1000 + Math.abs(c.col - centreCol)
+      const dcHub = (c: { col: number; row: number }) => dist2(c, hubCell)
+      gwCells.sort((a, b) => dcGw(a) - dcGw(b) || a.row - b.row || a.col - b.col)
+      hubCells.sort((a, b) => dcHub(a) - dcHub(b) || a.row - b.row || a.col - b.col)
+      // LAN satellites take cells nearest the gateway; overflow borrows the
+      // hub region's cells nearest the gateway so LAN cards stay clustered.
+      const gwPool = gwCells.slice()
+      const hubPool = hubCells.slice()
+      for (const d of lanOnly) {
+        let cell = gwPool.shift()
+        if (!cell && hubPool.length > 0) {
+          hubPool.sort((a, b) => dcGw(a) - dcGw(b) || a.row - b.row || a.col - b.col)
+          cell = hubPool.shift()
+        }
+        if (cell) cellOf.set(d.id, cell)
+      }
+      // Tailnet-only nodes take the hub-side cells; if those ran out (dense LAN
+      // neighbourhood), borrow whatever cells remain on the LAN side.
+      const tailPool = [...hubPool, ...gwPool].sort(
+        (a, b) => dcHub(a) - dcHub(b) || a.row - b.row || a.col - b.col,
+      )
+      for (const d of tailnetDevices) {
+        const cell = tailPool.shift()
+        if (cell) cellOf.set(d.id, cell)
+      }
     }
 
     const spec: GridSpec = { cols, rows, gapX, gapY, centre: hubCell, cellOf }
@@ -491,33 +573,83 @@ export function layoutCombinedDevices(
       if (cell) centres[d.id] = gridCellCentre(cell.col, cell.row, spec)
     }
     const routes: Record<number, Point[]> = {}
+    const hubRoutes: Record<number, Point[]> = {}
     if (gateway && gatewayCentre) {
       for (const d of lanSatellites) {
         const r = gridRoute(gateway.id, d.id, spec)
         if (r.length >= 2) routes[d.id] = r
       }
-      // Hub → gateway down the gutter corridor.
-      const rg = gridRoute(COMBINED_HUB_KEY, gateway.id, spec, TAILNET_HUB_W / 2)
-      if (rg.length >= 2) routes[gateway.id] = rg
     }
     for (const d of tailnetDevices) {
       const r = gridRoute(COMBINED_HUB_KEY, d.id, spec, TAILNET_HUB_W / 2)
       if (r.length >= 2) routes[d.id] = r
     }
-    return { positions: makePositions(), centres, routes, hub: hubC, gatewayCentre }
+    // Hub → dual-network groups (second star edge; no hub↔gateway bridge).
+    for (const d of linkedLan) {
+      const r = gridRoute(COMBINED_HUB_KEY, d.id, spec, TAILNET_HUB_W / 2)
+      if (r.length >= 2) hubRoutes[d.id] = r
+    }
+    return {
+      positions: makePositions(),
+      centres,
+      routes,
+      hub: hubC,
+      gatewayCentre,
+      ...(hasLinked ? { hubRoutes } : {}),
+    }
   }
 
-  // Radial / ring: two vertically stacked fans.
+  // Radial / ring: gateway top centre, hub bottom centre. LAN-only groups fan
+  // above the gateway and tailnet-only peers fan below the hub. Dual-network
+  // groups sit on left/right wing arcs around the corridor midpoint so each
+  // one has a clear ray to both the gateway (above) and the hub (below).
   const spacing = mode === 'radial' ? 300 : 290
   const minRadius = mode === 'radial' ? 400 : 340
   const gap = mode === 'radial' ? 360 : 330
-  const gatewayCentre = gateway ? { x: 0, y: -Math.round(gap / 2) } : null
-  const hub = gateway ? { x: 0, y: Math.round(gap / 2) } : { x: 0, y: 0 }
-  if (gateway && gatewayCentre) centres[gateway.id] = gatewayCentre
+  const linkedLan = lanSatellites.filter((d) => linkedSet.has(d.id))
+  const useWings = linkedLan.length > 0 && gateway != null
+  const fanLan = useWings ? lanSatellites.filter((d) => !linkedSet.has(d.id)) : lanSatellites
 
-  const lanBase = gatewayCentre ?? { x: 0, y: -Math.round(gap / 2) }
-  const lanPoints = fanPoints(lanSatellites.length, -1, spacing, minRadius, 210)
-  lanSatellites.forEach((d, i) => {
+  const wingPos = new Map<number, Point>()
+  let wingHalfSpan = 0
+  let wingMaxH = NODE_H
+  if (useWings) {
+    const spread = Math.PI / 3
+    const wingSep = 340
+    const left = linkedLan.filter((_, i) => i % 2 === 0)
+    const right = linkedLan.filter((_, i) => i % 2 === 1)
+    const placeWing = (nodes: Device[], side: -1 | 1) => {
+      const m = nodes.length
+      if (m === 0) return
+      const step = m > 1 ? (2 * spread) / (m - 1) : 0
+      const maxNodeH = Math.max(NODE_H, ...nodes.map((d) => heights[d.id] ?? NODE_H))
+      wingMaxH = Math.max(wingMaxH, maxNodeH)
+      const sep = wingSep + Math.max(0, maxNodeH - NODE_H)
+      const radius = m > 1 ? Math.max(380, sep / (2 * Math.sin(step / 2))) : 380
+      const base = side < 0 ? Math.PI : 0
+      nodes.forEach((d, i) => {
+        const angle = m > 1 ? base - spread + i * step : base
+        const p = { x: Math.round(Math.cos(angle) * radius), y: Math.round(Math.sin(angle) * radius) }
+        wingPos.set(d.id, p)
+        wingHalfSpan = Math.max(wingHalfSpan, Math.abs(p.y))
+      })
+    }
+    placeWing(left, -1)
+    placeWing(right, 1)
+  }
+
+  // Keep the gateway / hub cards clear of the wing cards (half card height +
+  // margin) so the vertical span is large enough for the dual-network groups.
+  const wingPad = useWings ? wingHalfSpan + Math.round(wingMaxH / 2) + 150 : Math.round(gap / 2)
+  const halfGap = Math.max(Math.round(gap / 2), wingPad)
+  const gatewayCentre = gateway ? { x: 0, y: -halfGap } : null
+  const hub = gateway ? { x: 0, y: halfGap } : { x: 0, y: 0 }
+  if (gateway && gatewayCentre) centres[gateway.id] = gatewayCentre
+  for (const [id, p] of wingPos) centres[id] = p
+
+  const lanBase = gatewayCentre ?? { x: 0, y: -halfGap }
+  const lanPoints = fanPoints(fanLan.length, -1, spacing, minRadius, 210)
+  fanLan.forEach((d, i) => {
     const p = lanPoints[i] ?? { x: 0, y: 0 }
     centres[d.id] = { x: lanBase.x + p.x, y: lanBase.y + p.y }
   })
@@ -687,6 +819,11 @@ export interface OverlapEdge {
 export interface OverlapOptions {
   nodeW?: number
   nodeH?: number
+  /**
+   * optional per-node card heights keyed by device id (merged / tailnet cards
+   * are taller than NODE_H). Falls back to `nodeH` per node.
+   */
+  heights?: Record<number, number>
   /** extra clearance around each card (px) */
   padding?: number
   /** points per curve segment when `paths` is used */
@@ -743,7 +880,8 @@ export function countEdgeNodeOverlaps(
   for (const key of Object.keys(positions)) {
     const p = positions[Number(key)]
     if (!p) continue
-    rects.set(key, { x: p.x - pad, y: p.y - pad, w: w + 2 * pad, h: h + 2 * pad })
+    const nh = opts.heights?.[Number(key)] ?? h
+    rects.set(key, { x: p.x - pad, y: p.y - pad, w: w + 2 * pad, h: nh + 2 * pad })
   }
   let count = 0
   for (const edge of edges) {

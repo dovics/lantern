@@ -88,7 +88,6 @@ function lanHubNode(tailscale: TailscaleSystemStatus | undefined, tailnetAll: De
     focusable: false,
     connectable: false,
     zIndex: 2,
-    style: { pointerEvents: 'none' },
   } as Node<TailnetHubData>
 }
 
@@ -107,10 +106,14 @@ function hubNodeAt(
 
 /**
  * Combined LAN + Tailscale topology graph:
- * - gateway ↔ LAN merge-group nodes (a group folds the primary LAN device, its
- *   merged random-MAC members and any linked tailnet record into ONE card);
+ * - gateway ↔ every LAN merge-group node (a group folds the primary LAN
+ *   device, its merged random-MAC members and any linked tailnet record into
+ *   ONE card);
  * - Tailscale hub ↔ tailnet-only nodes (unlinked tailnet records);
- * - Tailscale hub ↔ LAN gateway (bridge between the two cores).
+ * - Tailscale hub ↔ dual-network groups (LAN groups linked to a Tailscale
+ *   record, `g.tailnet != null`): such a device is both a LAN device and a
+ *   Tailscale device, so it connects to the gateway AND the hub.
+ * There is deliberately NO gateway ↔ hub edge.
  * Hover/focus/long-press use the anchor id: primary LAN id for a group, the
  * tailnet id for a tailnet-only node.
  */
@@ -154,11 +157,13 @@ function buildCombinedGraph(
     maxH = Math.max(maxH, TAILNET_DEVICE_H)
   }
 
-  const { positions, centres, routes, hub, gatewayCentre } = layoutCombinedDevices(lanDevices, tailnetOnly, layoutMode, {
+  const gateway = lanDevices.find((d) => d.is_gateway) ?? null
+  const { positions, centres, routes, hubRoutes, hub } = layoutCombinedDevices(lanDevices, tailnetOnly, layoutMode, {
     includeHub,
     heights,
+    linkedGroupIds: lanGroups.filter((g) => g.tailnet != null && g.device.id !== gateway?.id).map((g) => g.device.id),
   })
-  const gateway = lanDevices.find((d) => d.is_gateway) ?? null
+  const linkedGroups = lanGroups.filter((g) => g.tailnet != null && g.device.id !== gateway?.id)
   const otherSize = { w: NODE_W, h: maxH }
   const allCentres = [...lanDevices, ...tailnetOnly]
     .map((d) => centres[d.id])
@@ -312,46 +317,56 @@ function buildCombinedGraph(
       })
     }
 
-    // Hub ↔ LAN gateway bridge edge (down the corridor between the two fans).
-    if (gateway && gatewayCentre) {
-      const route = routes?.[gateway.id]
+    // Hub ↔ dual-network groups (LAN group linked to a Tailscale record):
+    // the device is both a LAN device and a Tailscale device, so it gets a
+    // tailnet edge to the hub in addition to its gateway edge.
+    for (const g of linkedGroups) {
+      const d = g.device
+      const to = centres[d.id]
+      if (!to) continue
+      const route = layoutMode === 'grid' ? hubRoutes?.[d.id] : undefined
+      const toH = heights[d.id] ?? COMBINED_MERGED_H
       const h =
         route && route.length >= 2
           ? pickRouteHandles(route)
-          : pickHandles(hub, gatewayCentre, { w: TAILNET_HUB_W, h: TAILNET_HUB_H }, { w: NODE_W, h: NODE_H })
-      if (h) {
-        const others = allCentres.filter((_, i) => [...lanDevices, ...tailnetOnly][i]?.id !== gateway.id)
-        const curve = route
-          ? undefined
-          : radialCurve(hub, gatewayCentre, {
-              fromSize: { w: TAILNET_HUB_W, h: TAILNET_HUB_H },
-              toSize: { w: NODE_W, h: NODE_H },
-              otherSize,
-              others,
-            })
-        const related = hoveredId === gateway.id || hoveredHub
-        edges.push({
-          id: `combined-hub-gateway-${gateway.id}`,
-          source: HUB_NODE_ID,
-          target: String(gateway.id),
-          sourceHandle: h.sourceHandle,
-          targetHandle: h.targetHandle,
-          type: 'lantern',
-          selectable: false,
-          focusable: false,
-          zIndex: 0,
-          data: {
-            online: tailnetAvailable,
-            highlighted: related,
-            dimmed: allRelated && !related,
-            tone: 'tailnet',
-            animated: true,
-            label: 'Tailscale',
-            ...(route ? { route } : {}),
-            ...(curve ? { curve } : {}),
-          },
-        })
-      }
+          : pickHandles(hub, to, { w: TAILNET_HUB_W, h: TAILNET_HUB_H }, { w: NODE_W, h: toH })
+      if (!h) continue
+      const others = [...lanDevices, ...tailnetOnly]
+        .filter((o) => o.id !== d.id)
+        .map((o) => centres[o.id])
+        .filter((p): p is { x: number; y: number } => Boolean(p))
+      const curve = route
+        ? undefined
+        : radialCurve(hub, to, {
+            fromSize: { w: TAILNET_HUB_W, h: TAILNET_HUB_H },
+            toSize: { w: NODE_W, h: toH },
+            otherSize,
+            others,
+          })
+      const related = hoveredId === d.id || hoveredHub
+      edges.push({
+        id: `combined-hub-group-${d.id}`,
+        source: HUB_NODE_ID,
+        target: String(d.id),
+        sourceHandle: h.sourceHandle,
+        targetHandle: h.targetHandle,
+        type: 'lantern',
+        selectable: false,
+        focusable: false,
+        zIndex: 0,
+        data: {
+          online: g.online || g.tailnet?.online === true,
+          highlighted: related,
+          dimmed: allRelated && !related,
+          tone: 'tailnet',
+          animated: true,
+          label: g.tailnet && g.tailnets.length <= 1
+            ? `Tailscale · ${deviceTitle(d)}`
+            : `Tailscale ×${Math.max(1, g.tailnets.length)} · ${deviceTitle(d)}`,
+          ...(route ? { route } : {}),
+          ...(curve ? { curve } : {}),
+        },
+      })
     }
   }
   return { nodes, edges }
