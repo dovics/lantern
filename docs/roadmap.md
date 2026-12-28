@@ -123,3 +123,14 @@
 
 - 组合拓扑删除 `combined-hub-gateway-*` 网关↔Tailscale hub 桥接边；新增 `combined-hub-group-<id>` 边：既是局域网设备又关联了 Tailscale 的合并组（`g.tailnet != null`，排除网关）同时连接网关与 hub（tone tailnet、animated、悬浮高亮与 hub 边一致）。LAN / Tailscale 两个内置 tab 行为不变。
 - 布局（radial/ring/grid）：双网组放到网关（上/中）与 hub（下）之间的两侧/中间走廊，LAN-only 仍在网关扇、tailnet-only 仍在 hub 扇；grid 为双网组新增 `hubRoutes`（目标 id 为 key，`routes` 仍为网关路由）；radial/ring 用左右翼弧（无角扇区分隔）。`countEdgeNodeOverlaps` 增加可选 `heights` 逐节点高度。纯函数自检 3 布局 × 多种规模（含 0/1/2/3/5/8 双网组与 25+ 节点）边-节点与节点-节点重叠均为 0；已用 Playwright 验证三布局渲染路径不压节点、悬停高亮、360px 无溢出。
+
+---
+
+## 2026-12-28 增量：拓扑节点卡片展示优化（双 IP / 完整标题 / 移除手动指定）
+
+只改前端（`web/src/components/DeviceNode.tsx`、新增 `web/src/lib/cardMetrics.ts`，`topologyGraph.ts`/`layout.ts`/`TopologyBoardView.tsx` 同步高度估算），不改 Go 后端：
+
+- 双网设备卡片（LAN 组合并组关联 tailnet 的 `mergedTailnet`，以及 Tailscale tab 中 `device.link.linked_device` 对应的 LAN 摘要）同时清晰展示局域网 IP 与 tailscale IP 两行（等宽同字号、teal 标识、`data-testid="node-lan-ip"` / `node-tailnet-ip` / 保留 `node-merged-tailnet-line`）。
+- 节点名单独占满整行（移除徽标对标题的挤压）：短名 13px 单行，>26 字符 12px 最多 2 行，>36 字符 10.5px 最多 4 行，支持中英文/空格/连字符任意断行（`overflow-wrap:anywhere`），徽标移到标题下方一行换行；title tooltip 保留全名。
+- 移除卡片上的「手动指定」徽标与 tooltip 中的「类型：手动指定」（列表/其他页面不变）。
+- 新增 `cardMetrics.ts` 纯函数估算卡片高度，`lanGroupNodeHeight` / 三 tab / 自定义面板 / hub/tailnet 布局统一使用逐节点高度，布局常量回退值同步上调（`NODE_H 160`、`TAILNET_DEVICE_H 200`、`COMBINED_MERGED_H 218`、`MERGED_GROUP_H 216`、`COMBINED_MERGED_GROUP_H 238`），ring/fan/grid 间距随最大卡高自适应；自检 3 布局 × 多种双网组数量边-节点/节点-节点重叠均为 0，Playwright 三布局渲染路径不压节点、360px 无溢出。
