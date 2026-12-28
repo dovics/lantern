@@ -22,6 +22,7 @@ import { queryKeys, useServicesQuery } from '../hooks/queries'
 import {
   beginServiceScan,
   finishServiceScanLocally,
+  getServiceScanState,
   isRescanUnsupportedError,
   markRescanUnsupported,
   probeRescanSupport,
@@ -122,7 +123,7 @@ export function ServicesView({ devices, demo }: ServicesViewProps) {
     try {
       const res = await rescanServices(input)
       beginServiceScan(input, res)
-      if (res.running === false) {
+      if (res.running === false || !getServiceScanState().active) {
         // Backend answered with an already-finished scan; refresh right away.
         setSubmitting(false)
         void queryClient.invalidateQueries({ queryKey: queryKeys.services })
