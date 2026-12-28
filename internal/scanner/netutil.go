@@ -263,6 +263,7 @@ func interfaceInfo(name, subnetOverride string) (InterfaceInfo, error) {
 		return InterfaceInfo{}, fmt.Errorf("scanner: interface %q addresses: %w", name, err)
 	}
 	var prefix netip.Prefix
+	var ifaceIP netip.Addr
 	for _, a := range addrs {
 		ipnet, ok := a.(*net.IPNet)
 		if !ok {
@@ -278,6 +279,7 @@ func interfaceInfo(name, subnetOverride string) (InterfaceInfo, error) {
 		}
 		ones, _ := ipnet.Mask.Size()
 		prefix = netip.PrefixFrom(ip, ones)
+		ifaceIP = ip
 		break
 	}
 	if subnetOverride != "" {
@@ -298,11 +300,17 @@ func interfaceInfo(name, subnetOverride string) (InterfaceInfo, error) {
 	if subnetOverride == "" && prefix.Bits() < 24 {
 		prefix = netip.PrefixFrom(prefix.Addr(), 24)
 	}
+	// The interface IP is the host's actual address; a LANTERN_SUBNET
+	// override only changes the scanned range, not the host address.
+	hostIP := ifaceIP
+	if !hostIP.IsValid() {
+		hostIP = prefix.Addr()
+	}
 	info := InterfaceInfo{
 		Name:         ifi.Name,
 		Index:        ifi.Index,
 		MAC:          strings.ToLower(ifi.HardwareAddr.String()),
-		IP:           prefix.Addr().String(),
+		IP:           hostIP.String(),
 		PrefixLen:    prefix.Bits(),
 		Subnet:       prefix.Masked().String(),
 		Broadcast:    BroadcastIP(prefix).String(),
