@@ -134,3 +134,9 @@
 - 节点名单独占满整行（移除徽标对标题的挤压）：短名 13px 单行，>26 字符 12px 最多 2 行，>36 字符 10.5px 最多 4 行，支持中英文/空格/连字符任意断行（`overflow-wrap:anywhere`），徽标移到标题下方一行换行；title tooltip 保留全名。
 - 移除卡片上的「手动指定」徽标与 tooltip 中的「类型：手动指定」（列表/其他页面不变）。
 - 新增 `cardMetrics.ts` 纯函数估算卡片高度，`lanGroupNodeHeight` / 三 tab / 自定义面板 / hub/tailnet 布局统一使用逐节点高度，布局常量回退值同步上调（`NODE_H 160`、`TAILNET_DEVICE_H 200`、`COMBINED_MERGED_H 218`、`MERGED_GROUP_H 216`、`COMBINED_MERGED_GROUP_H 238`），ring/fan/grid 间距随最大卡高自适应；自检 3 布局 × 多种双网组数量边-节点/节点-节点重叠均为 0，Playwright 三布局渲染路径不压节点、360px 无溢出。
+
+---
+
+## 2026-12-28 增量：「本机」节点（x99 自身）加入设备列表与拓扑
+
+实现说明见 `docs/self-device-notes.md`。后端 `is_self` 迁移 0012 + monitor 同步 LAN 本机行（192.168.1.59）与 Tailscale Self 行（100.64.0.101）+ 强制 self 关联（`link.source="self"`，理由「LANtern 本机（同一主机）」）+ 删除/WOL/手动关联/合并返回 400；前端「本机」徽标、双网一张卡片、操作禁用、列表置顶；已重建 18080 镜像验证：24 台设备含本机 2 行（LAN 192.168.1.59 + tailnet 100.64.0.101，hostname lantern-host）并互相 link。
