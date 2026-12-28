@@ -696,6 +696,17 @@ export interface ServiceScanEvent {
   error?: string
   started_at?: number
   finished_at?: number
+  /** Present in the final done event: per-device scan results. */
+  results?: ServiceScanResult[]
+}
+
+/** One device's outcome in the final `service_scan` done event. */
+export interface ServiceScanResult {
+  device_id?: number
+  ip?: string
+  open_ports?: number[]
+  ports_scanned_at?: number
+  error?: string
 }
 
 export interface HealthTargetInfo {
