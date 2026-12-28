@@ -2,6 +2,7 @@ import type { Device } from '../api/types'
 import type { MenuItem } from './ContextMenu'
 import { deviceTitle, isTailnet } from '../lib/deviceMeta'
 import {
+  groupIsSelf,
   groupTitle,
   memberTitle,
   mergeAutoLabel,
@@ -35,9 +36,16 @@ export function buildMergeMenuItems(
   cb: MergeMenuCallbacks,
 ): MenuItem[] {
   if (!mergesAvailable || isTailnet(group.device) || group.isTailnetOnly) return []
-  // Only LAN groups: candidate targets are other non-gateway LAN groups.
+  // 本机（LANtern 主机）不参与随机 MAC 自动合并，也不允许手动合并 / 拆分。
+  if (groupIsSelf(group)) return []
+  // Only LAN groups: candidate targets are other non-gateway, non-self LAN groups.
   const candidates = groups.filter(
-    (g) => !g.isTailnetOnly && !isTailnet(g.device) && g.key !== group.key && !g.device.is_gateway,
+    (g) =>
+      !g.isTailnetOnly &&
+      !isTailnet(g.device) &&
+      g.key !== group.key &&
+      !g.device.is_gateway &&
+      !groupIsSelf(g),
   )
   const candidatesSorted = [...candidates].sort((a, b) =>
     a.displayIp.localeCompare(b.displayIp, undefined, { numeric: true }),
@@ -139,7 +147,7 @@ export function buildMergeMenuItems(
   if (candidatesSorted.length > 0) {
     items.push({
       id: 'merge-from-other',
-      label: '合并其他设备到本机…',
+      label: '合并设备到当前设备…',
       icon: GitMerge,
       disabled: !cb.onLinkMerge,
       children: candidatesSorted.map((g) => ({
@@ -177,6 +185,13 @@ export interface MergePickerCallbacks {
  */
 export function mergeTargetGroups(selfKey: string, groups: DeviceGroup[]): DeviceGroup[] {
   return groups
-    .filter((g) => !g.isTailnetOnly && !isTailnet(g.device) && g.key !== selfKey && !g.device.is_gateway)
+    .filter(
+      (g) =>
+        !g.isTailnetOnly &&
+        !isTailnet(g.device) &&
+        g.key !== selfKey &&
+        !g.device.is_gateway &&
+        !groupIsSelf(g),
+    )
     .sort((a, b) => a.displayIp.localeCompare(b.displayIp, undefined, { numeric: true }))
 }

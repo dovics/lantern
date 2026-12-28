@@ -82,6 +82,14 @@ export interface Device {
   merge_source?: string
   merge_confidence?: string
   merge_reason?: string
+  // --- 本机节点 (optional; older backends omit) ---
+  /**
+   * True for the two records representing the LANtern host itself (one LAN
+   * row + one tailnet row, linked with source "self"). Self devices are never
+   * deletable, do not support Wake-on-LAN and do not participate in manual
+   * link / duplicate-merge overrides.
+   */
+  is_self?: boolean
 }
 
 /** Compact summary of a merged LAN member embedded in `primary.merged_devices`. */
@@ -102,6 +110,7 @@ export interface DeviceSummary {
   merge_confidence?: string
   merge_reason?: string
   has_tailnet_link?: boolean
+  is_self?: boolean
   /** Compact summary of the tailnet node linked to this member (when has_tailnet_link). */
   linked_tailnet_device?: DeviceLinkPeer
 }
@@ -145,7 +154,7 @@ export interface DeviceMergeUpdateResponse {
   error?: string
 }
 
-export type DeviceLinkSource = 'auto_cur_addr' | 'auto_hostname' | 'auto_similar' | 'manual'
+export type DeviceLinkSource = 'auto_cur_addr' | 'auto_hostname' | 'auto_similar' | 'manual' | 'self'
 export type DeviceLinkConfidence = 'strong' | 'weak'
 
 /** Compact summary of the linked counterpart embedded in `Device.link`. */
@@ -159,6 +168,7 @@ export interface DeviceLinkPeer {
   online: boolean
   os?: string
   type: DeviceType
+  is_self?: boolean
 }
 
 /** Embedded link info on a linked `Device` (both sides carry the other's summary). */

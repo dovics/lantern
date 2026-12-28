@@ -57,9 +57,17 @@ export function isTailnet(d: { network?: string } | undefined | null): boolean {
   return d?.network === 'tailnet'
 }
 
-/** True when the device can receive Wake-on-LAN (LAN devices only). */
-export function canWake(d: { network?: string } | undefined | null): boolean {
-  return !isTailnet(d)
+/** True for the LANtern host itself (older backends omit `is_self` → false). */
+export function isSelf(d: { is_self?: boolean } | undefined | null): boolean {
+  return d?.is_self === true
+}
+
+/**
+ * True when the device can receive Wake-on-LAN.
+ * LAN devices only: tailnet nodes and the LANtern host itself (本机) cannot.
+ */
+export function canWake(d: { network?: string; is_self?: boolean } | undefined | null): boolean {
+  return !isTailnet(d) && !isSelf(d)
 }
 
 /** Normalized OS key from the backend `os` field (linux / windows / macOS / iOS / android ...). */

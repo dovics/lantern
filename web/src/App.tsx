@@ -44,7 +44,7 @@ import {
 } from './hooks/queries'
 import { useLanternEvents, type SseStatus } from './hooks/useLanternEvents'
 import type { LayoutMode } from './lib/layout'
-import { deviceTitle, isTailnet } from './lib/deviceMeta'
+import { deviceTitle, isSelf, isTailnet } from './lib/deviceMeta'
 import { buildDeviceGroups } from './lib/deviceGroups'
 import { MOCK_DEVICES } from './lib/mock'
 
@@ -398,6 +398,10 @@ function AppInner({
 
   const handleWake = useCallback(
     async (device: Device) => {
+      if (isSelf(device)) {
+        toast.push('本机设备不支持 Wake-on-LAN', 'warn')
+        return
+      }
       if (isTailnet(device)) {
         toast.push('Wake-on-LAN 仅支持局域网设备（Tailscale / tailnet 节点不支持）', 'warn')
         return

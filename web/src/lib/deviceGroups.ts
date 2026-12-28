@@ -470,6 +470,12 @@ export function groupForDeviceId(
   return groups.find((g) => g.deviceIds.includes(deviceId)) ?? null
 }
 
+/** True when the group represents the LANtern host itself (LAN and/or tailnet row). */
+export function groupIsSelf(g: Pick<DeviceGroup, 'device' | 'allDevices'> | null | undefined): boolean {
+  if (!g) return false
+  return g.device.is_self === true || g.allDevices.some((d) => d.is_self === true)
+}
+
 /** Node/row anchor id for a raw device id: primary LAN id or tailnet id. */
 export function groupAnchorId(groups: DeviceGroup[], deviceId: number): number | null {
   const g = groupForDeviceId(groups, deviceId)

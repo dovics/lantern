@@ -21,6 +21,7 @@ import {
 } from 'lucide-react'
 import type { Device, DeviceType } from '../api/types'
 import {
+  canWake,
   DEVICE_TYPE_OPTIONS,
   deviceExtras,
   deviceMeta,
@@ -38,6 +39,7 @@ import {
 import { linkAutoLabel, linksFeatureAvailable } from '../lib/deviceLinks'
 import {
   buildDeviceGroups,
+  groupIsSelf,
   memberTitle,
   mergeAutoLabel,
   mergeConfidenceLabel,
@@ -45,6 +47,7 @@ import {
   type DeviceGroup,
   type GroupMember,
 } from '../lib/deviceGroups'
+import { SelfBadge } from './SelfBadge'
 import { useDeviceLinkActions } from '../hooks/useDeviceLinkActions'
 import { useDeviceMergeActions } from '../hooks/useDeviceMergeActions'
 import { useDeviceLinksQuery, useDeviceMergesQuery } from '../hooks/queries'
@@ -283,6 +286,8 @@ export function DeviceListView({
       .sort(
         (a, b) =>
           Number(a.isTailnetOnly) - Number(b.isTailnetOnly) ||
+          // 本机 group always sorts first (matches backend `is_self DESC`).
+          Number(!groupIsSelf(a)) - Number(!groupIsSelf(b)) ||
           Number(Boolean(b.device.is_gateway)) - Number(Boolean(a.device.is_gateway)) ||
           a.displayIp.localeCompare(b.displayIp, undefined, { numeric: true }),
       )
@@ -294,6 +299,7 @@ export function DeviceListView({
       if (linksAvailable) {
         // A group's tailnet link may sit on a merged member record; build the
         // link menu against the LAN record that actually carries the link.
+        // (buildLinkMenuItems itself suppresses unlink/relink for 本机 pairs.)
         const linkDevice = group?.link && group.linkLan ? group.linkLan : device
         items.push(
           ...buildLinkMenuItems(linkDevice, devices, linksAvailable, {
@@ -304,7 +310,7 @@ export function DeviceListView({
           }),
         )
       }
-      if (mergesAvailable && group) {
+      if (mergesAvailable && group && !groupIsSelf(group)) {
         const mergeItems = buildMergeMenuItems(group, groups, mergesAvailable, {
           onViewDevice: (dev) => onViewHistory(dev),
           onUnlinkMerge: (primary, memberId, memberLabel) => {
@@ -322,6 +328,12 @@ export function DeviceListView({
       return items
     },
     [devices, groups, linksAvailable, mergesAvailable, linkActions, mergeActions, onViewHistory],
+  )
+  // Computed once per open row menu so an empty menu (e.g. 本机 with no merge
+  // entries on an old backend) never renders an empty popup.
+  const rowMenuItems = useMemo(
+    () => (rowMenu ? linkMenuItemsFor(rowMenu.device, rowMenu.group) : []),
+    [rowMenu, linkMenuItemsFor],
   )
 
   return (
@@ -525,6 +537,14 @@ export function DeviceListView({
                     const isExpanded = Boolean(expanded[g.key])
                     const memberIps = g.ips.slice(1)
                     const mergeReason = g.mergeReason || g.members.find((m) => m.merge_reason)?.merge_reason
+                    // 本机: dual-network group (LAN 192.168.1.59 + Tailscale 100.64.0.101).
+                    const selfGroup = groupIsSelf(g)
+                    const wolAllowed = canWake(d) && !selfGroup
+                    const wolTitle = selfGroup
+                      ? '本机设备不支持 Wake-on-LAN'
+                      : tailnet
+                        ? 'Wake-on-LAN 仅支持局域网设备（Tailscale 节点不支持）'
+                        : 'Wake-on-LAN'
                     return (
                       <FragmentRow key={g.key}>
                         <tr
@@ -535,6 +555,7 @@ export function DeviceListView({
                           ].join(' ')}
                           data-network={tailnet ? 'tailnet' : 'lan'}
                           data-device-id={d.id}
+                          data-is-self={selfGroup ? 'true' : undefined}
                           data-merged-tailnet-id={merged ? merged.id : undefined}
                           data-merged-count={hasMembers ? g.members.length : undefined}
                           data-merged-member-ids={hasMembers ? g.members.map((m) => m.id).join(',') : undefined}
@@ -590,6 +611,7 @@ export function DeviceListView({
                                   {d.is_gateway && (
                                     <span className="rounded bg-cyan-400/15 px-1.5 py-px text-[9.5px] text-cyan-200">网关</span>
                                   )}
+                                  {selfGroup && <SelfBadge />}
                                   {tailnet && (
                                     <span
                                       className="inline-flex items-center gap-0.5 rounded bg-teal-400/15 px-1.5 py-px text-[9.5px] font-semibold text-teal-200"
@@ -866,8 +888,8 @@ export function DeviceListView({
                                 <Pencil size={13} />
                               </IconBtn>
                               <IconBtn
-                                title={tailnet ? 'Wake-on-LAN 仅支持局域网设备（Tailscale 节点不支持）' : 'Wake-on-LAN'}
-                                disabled={tailnet}
+                                title={wolTitle}
+                                disabled={!wolAllowed}
                                 onClick={() => onWake(d)}
                               >
                                 {tailnet ? <WifiOff size={13} /> : <Power size={13} />}
@@ -885,7 +907,7 @@ export function DeviceListView({
                               >
                                 <Copy size={13} />
                               </IconBtn>
-                              {linksAvailable && (merged || tailnet || d.link || g.link) && (
+                              {linksAvailable && !selfGroup && (merged || tailnet || d.link || g.link) && (
                                 <IconBtn
                                   title={merged || d.link || g.link ? '管理 Tailscale 关联（解除 / 改关联）' : '关联到局域网设备'}
                                   data-testid="row-link-action"
@@ -897,7 +919,7 @@ export function DeviceListView({
                                   <Link2 size={13} />
                                 </IconBtn>
                               )}
-                              {mergesAvailable && !tailnet && (
+                              {mergesAvailable && !tailnet && !selfGroup && (
                                 <IconBtn
                                   title={hasMembers || g.mergeBlocked ? '管理合并（拆分 / 合并 / 恢复自动）' : '合并到其他局域网设备'}
                                   data-testid="row-merge-action"
@@ -978,9 +1000,9 @@ export function DeviceListView({
 
       {/* Row menu: LAN ↔ Tailscale links + duplicate-device merges */}
       <ContextMenu
-        point={rowMenu?.point ?? null}
+        point={rowMenu && rowMenuItems.length > 0 ? rowMenu.point : null}
         title={rowMenu ? `${deviceTitle(rowMenu.device)} · 设备关联与合并` : undefined}
-        items={rowMenu ? linkMenuItemsFor(rowMenu.device, rowMenu.group) : []}
+        items={rowMenu ? rowMenuItems : []}
         onClose={() => setRowMenu(null)}
       />
     </div>
@@ -1242,8 +1264,15 @@ function DeviceCard({
   const mergedOs = merged ? osLabel(merged.os) : ''
   const mergedOnline = merged ? merged.online : false
   const linkLabel = g.link ? linkAutoLabel(g.link.source) : merged?.link ? linkAutoLabel(merged.link.source) : ''
-  const showLinkAction = linksAvailable && (Boolean(merged) || Boolean(g.link) || tailnet)
-  const showMergeAction = mergesAvailable && !tailnet
+  const showLinkAction = linksAvailable && !groupIsSelf(g) && (Boolean(merged) || Boolean(g.link) || tailnet)
+  const showMergeAction = mergesAvailable && !tailnet && !groupIsSelf(g)
+  const selfGroup = groupIsSelf(g)
+  const wolAllowed = canWake(d) && !selfGroup
+  const wolTitle = selfGroup
+    ? '本机设备不支持 Wake-on-LAN'
+    : tailnet
+      ? 'Wake-on-LAN 仅支持局域网设备'
+      : 'Wake-on-LAN'
   const dupLanTitle = tailnet && !d.name && d.hostname ? lanHostnames.get(d.hostname.trim().toLowerCase()) : undefined
   const uptime =
     d.current_uptime_seconds ??
@@ -1265,6 +1294,7 @@ function DeviceCard({
       ].join(' ')}
       data-device-id={d.id}
       data-network={tailnet ? 'tailnet' : 'lan'}
+      data-is-self={selfGroup ? 'true' : undefined}
       data-merged-tailnet-id={merged ? merged.id : undefined}
       data-merged-count={hasMembers ? g.members.length : undefined}
       data-merged-member-ids={hasMembers ? g.members.map((m) => m.id).join(',') : undefined}
@@ -1318,6 +1348,7 @@ function DeviceCard({
             {d.is_gateway && (
               <span className="rounded bg-cyan-400/15 px-1.5 py-px text-[9.5px] text-cyan-200">网关</span>
             )}
+            {selfGroup && <SelfBadge />}
             {tailnet && (
               <span className="inline-flex items-center gap-0.5 rounded bg-teal-400/15 px-1.5 py-px text-[9.5px] font-semibold text-teal-200">
                 <Waypoints size={9} /> Tailscale
@@ -1531,12 +1562,12 @@ function DeviceCard({
         <button
           type="button"
           className={btn}
-          disabled={tailnet}
+          disabled={!wolAllowed}
           onClick={onWake}
           aria-label="Wake-on-LAN"
-          title={tailnet ? 'Wake-on-LAN 仅支持局域网设备' : 'Wake-on-LAN'}
+          title={wolTitle}
         >
-          {tailnet ? <WifiOff size={13} /> : <Power size={13} />} WOL
+          {!wolAllowed ? <WifiOff size={13} /> : <Power size={13} />} WOL
         </button>
         <button type="button" className={btn} onClick={() => onCopy(d.ip, 'IP')} aria-label="复制 IP">
           <Copy size={13} /> IP

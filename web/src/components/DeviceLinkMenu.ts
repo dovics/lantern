@@ -35,6 +35,10 @@ export function buildLinkMenuItems(
   // For a merged LAN primary the LAN's own `link` describes the pair; for a
   // persisted tailnet record the record's own `link` is authoritative.
   const link = device.link ?? tailnet?.link
+  // 本机: the LAN ↔ tailnet pair is the same host (source "self"); manual
+  // relink / unlink / restore-auto are rejected by the backend, so only the
+  // informational + view entries are offered.
+  const selfPair = device.is_self === true || tailnet?.is_self === true || link?.source === 'self'
 
   // --- Linked pair (merged view) ---
   if (link) {
@@ -64,6 +68,7 @@ export function buildLinkMenuItems(
         onSelect: () => cb.onViewDevice(linkedLan),
       })
     }
+    if (selfPair) return items
     if (tailnet) {
       // Manual override: pick another LAN device (link replaces conflicts).
       const lans = linkableLanDevices(devices)
@@ -107,6 +112,7 @@ export function buildLinkMenuItems(
 
   // --- Unlinked tailnet device: manual link / restore auto ---
   if (isTailnet(device)) {
+    if (device.is_self === true) return items
     const lans = linkableLanDevices(devices)
     items.push({
       id: 'link-to-lan',
