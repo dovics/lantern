@@ -46,6 +46,10 @@ func (s *Server) handleServicesRescan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid device_id")
 		return
 	}
+	if req.Mode == "full" && req.Ports != "" {
+		writeError(w, http.StatusBadRequest, monitor.ErrRescanFullNoPorts.Error())
+		return
+	}
 	// Validate the explicit device_id before acquiring the rescan slot so the
 	// API returns 404 for unknown devices (the monitor re-checks too).
 	if req.DeviceID != nil {
