@@ -18,7 +18,7 @@
 - **Tailscale tailnet 节点发现**：通过 tailscaled LocalAPI Unix socket（`/var/run/tailscale/tailscaled.sock`，只读）读取 `/localapi/v0/status`，把 tailnet 里的 peer 节点（100.64.0.0/10）作为 `network="tailnet"` 的独立设备展示：IP（首选 100.x IPv4）、hostname（hostname 为 `localhost` 的 iOS 客户端回退到 DNSName 首段）、MagicDNS 名、OS、设备类型（按 OS 推断：iOS/Android→phone，macOS/Windows/Linux→computer）、在线状态（直接使用 Tailscale 的 `Online`，不做 ARP/ICMP 探活、不扫描 `100.64.0.0/10`）、`tailnet_id`（稳定节点 ID）、退出节点与标签。启动首轮基线不告警，之后新加入 tailnet 的节点发 `new_device` 通知（正文标注 Tailscale）；节点从 tailnet 消失时标记离线。同机双记录（LAN 与 tailnet 各一条，`network` 不同）不自动合并。Tailscale 不可用不影响 `degraded`，只在 `capabilities.tailscale` 报告原因。
 - **服务目录（Phase 2 A）**：`GET /api/services` 从已存储的设备信息（开放端口、mDNS/SSDP 服务标签、型号/主机名/厂商/类型、HTTP 指纹标题/Server、lan/tailnet）推导服务项（home-assistant / nas / plex / jellyfin / airplay / printer / web / ssh / rdp / router / media / iot / other），每项含稳定 `id`、`label`、一键跳转 `url`、端口、`source`、`confidence` 与中文 `reason`；支持 `?network=lan|tailnet`、`?kind=` 过滤。发现扫描（首轮/手动）时 HTTP 头指纹会保存 `http_title`/`http_server`/`http_port`。
 - **网络健康曲线（Phase 2 B）**：低频（默认 60s）对网关与用户选定的关键 LAN 设备（默认目标：网关 + 最多 5 台在线设备；`GET/PUT /api/metrics/health/targets` 管理）发 3 个 ICMP echo，ICMP 不可用时降级 TCP connect；样本存 SQLite（`health_samples`，保留 7 天），提供 `GET /api/metrics/health/series`（1h/6h/24h/7d，>720 点自动降桶）、`GET /api/metrics/health/summary`（ok/warn/down/unknown）与 `POST /api/metrics/health/check`。网关连续 3 轮完全无响应发 `health` 站内通知（30 分钟冷却，恢复通知共用冷却）。
-- **DNS 解析测试 + 定期测速（Phase 2 C）**：DNS 默认每 5 分钟解析默认 4 个域名（可配 resolver），`POST /api/metrics/dns/test` 同步立即测试，`GET /api/metrics/dns?range=` 查看曲线（保留 30 天）；测速默认每 30 分钟（启动后 30s 首测）对 `mirrors.aliyun.com` 做 Range GET（默认 5MB），`POST /api/metrics/speed/test` 异步触发（进行中 409 `busy`），`GET /api/metrics/speed?range=` 查看 mbps/ttfb/summary（保留 90 天）。
+- **DNS 解析测试 + 定期测速（Phase 2 C）**：DNS 默认每 5 分钟解析默认 4 个域名（可配 resolver），`POST /api/metrics/dns/test` 同步立即测试，`GET /api/metrics/dns?range=` 查看曲线（保留 30 天）；测速默认每 30 分钟（启动后 30s 首测）先对 `mirrors.aliyun.com` 做 Range GET（默认 5MB），再向 `speed.cloudflare.com/__up` POST 5MB 测上行（`LANTERN_SPEED_UPLOAD_URL=""` 可禁用，每次约 5MB 上行、约 240MB/天）；`POST /api/metrics/speed/test` 异步触发（进行中 409 `busy`；可选 `{"mode":"down"}` 只测下载），`GET /api/metrics/speed?range=` 查看下载/上传 mbps、ttfb、summary（`up_*` 字段与三态，保留 90 天）。详情见 `docs/speed-upload-notes.md`。
 - **IPv6 暴露观测（Phase 2 D）**：默认每 10 分钟（及 `POST /api/metrics/ipv6/check`）采集主机 IPv6 地址（global/ula/link_local）、`/proc/net/{tcp,udp}6` 通配/特定监听、IPv6 邻居表按 MAC 匹配设备，给出 `exposed_risk`（none/low/medium/high）、说明与建议；`GET /api/metrics/ipv6` 返回最新快照（保留 30 天历史）。
 - **ARP 安全被动检测（Phase 3 A）**：纯被动观察邻居表/ARP 扫描/发现结果/探活确认（不发任何探测包），维护 10 分钟滑动窗口的 IP↔MAC 映射：`ip_conflict`（同一 IP 窗口内 ≥2 个 MAC 且各见 ≥2 次，medium，30 分钟冷却）、`gateway_mac_changed`（网关 MAC 首次写入基线并跨重启持久化，之后变化即 high，可通过 `POST /api/security/gateway/accept` 接受新基线）、`rogue_router`（邻居带 netlink `NTF_ROUTER` 但非网关/非网关 MAC，medium）、`multi_ip`（同一 MAC >3 个 IP，info 观察记录）、`arp_anomaly`（同一 MAC >5 个 IP，low）。事件写入 `security_events`（保留 30 天），发 `security` 站内通知与 SSE `security` 事件；`GET /api/security/status` 汇总风险（none/low/medium/high）、网关基线比对与暴露摘要；支持单条 ack 与 ack-all。
 - **公网暴露自检（Phase 3 B）**：合并 UPnP 映射（自有 + 外部，`upnp.Service.List`）与本机 `/proc/net/{tcp,tcp6,udp,udp6}` 监听端口，对每条映射判断 `listening`、`tool_owned`（Tailscale/ZeroTier 等）、风险（敏感外部端口 high / 管理类端口或失效映射 medium / 其余 low）与建议；列出本机通配监听的敏感端口（信息性，注明是否公网可达取决于光猫映射/DMZ）；给出 `summary{risk, score 0–100, recommendations}`；`GET /api/security/exposure` 返回最新快照、`POST /api/security/exposure/check` 同步重查（≤10s，不访问外网；可选 `LANTERN_EXPOSURE_PROBE_URL` 做一次 3s GET 探测）。
@@ -83,6 +83,9 @@ cd web && npm run dev                      # http://localhost:5173
 | `LANTERN_SPEED_URL` | `http://mirrors.aliyun.com/ubuntu/ls-lR.gz` | 测速下载 URL |
 | `LANTERN_SPEED_BYTES` | `5000000` | 每次最多下载字节数 |
 | `LANTERN_SPEED_TIMEOUT` | `20s` | 单次测速超时（钳制 1s–5m） |
+| `LANTERN_SPEED_UPLOAD_URL` | `https://speed.cloudflare.com/__up` | 上传测速端点；**显式设为 `""` 禁用上传测试**（不设则默认开启，每次约 5MB 上行） |
+| `LANTERN_SPEED_UPLOAD_BYTES` | `5000000` | 每次上传字节数（≤ `1<<30`） |
+| `LANTERN_SPEED_UPLOAD_TIMEOUT` | 跟随 `LANTERN_SPEED_TIMEOUT`（`20s`） | 上传超时（钳制 1s–5m） |
 | `LANTERN_IPV6_INTERVAL` | `600s` | IPv6 暴露快照周期；`0` 关闭周期（手动 `POST /api/metrics/ipv6/check` 仍可用） |
 | `LANTERN_IPV6_RETENTION` | `720h` | IPv6 历史快照保留期（30 天，始终保留最新一条） |
 | `LANTERN_SEED_DEMO` | 未设置 | 设为 `1` 时，若 `devices` 表为空则写入 7 台演示设备 |
@@ -209,8 +212,8 @@ lantern/
 | GET | `/api/metrics/health/summary` | 各目标汇总 `?range=`（默认 1h）→ 每目标 last_rtt/last_loss/avg/p95/loss_pct/status（ok/warn/down/unknown） |
 | POST | `/api/metrics/dns/test` | 同步立即 DNS 测试（总超时 8s）→ 200 `{resolver, results:[{domain, ok, duration_ms, ips, error}], ran_at}` 并落库 |
 | GET | `/api/metrics/dns` | DNS 曲线 `?range=1h\|6h\|24h\|7d`（默认 24h）→ 每域名 points + summary |
-| POST | `/api/metrics/speed/test` | 异步测速 → 202 `{"accepted":true,"running":true}`；进行中 409 `{"code":"busy","error":"测速进行中"}` |
-| GET | `/api/metrics/speed` | 测速曲线 `?range=1d\|7d\|30d`（默认 7d）→ latest/series/summary/running |
+| POST | `/api/metrics/speed/test` | 异步测速（下载+上传）→ 202 `{"accepted":true,"running":true}`；可选 body `{"mode":"both"\|"down"}`（空 body/`{}`=both；其它 400）；进行中 409 `{"code":"busy","error":"测速进行中"}` |
+| GET | `/api/metrics/speed` | 测速曲线 `?range=1d\|7d\|30d`（默认 7d）→ latest/series/summary/running + `upload_url/upload_bytes/upload_timeout_ms`；每点含 `up_mbps/up_bytes/up_duration_ms/up_ttfb_ms/up_ok`（三态：null 未测 / false 失败+`up_error` / true 成功）；`summary` 含 `up_avg_mbps/up_max_mbps/up_min_mbps/up_samples` |
 | GET | `/api/metrics/ipv6` | 最新 IPv6 暴露快照（无则当场生成）；`POST /api/metrics/ipv6/check` 立即刷新返回 200 快照 |
 | GET | `/api/security/events` | 安全事件列表 `?range=1h\|6h\|24h\|7d\|30d`（默认 24h）、`kind`、`severity`、`limit`（默认 100 最大 500）→ `{events:[{id, ts, kind, severity, ip, mac, detail, meta, acked_at}], count, from, to, by_kind, by_severity}` |
 | GET | `/api/security/status` | 安全态势 `{ok, risk, gateway{ip, mac, baseline_mac, mac_matches, baseline_at}, last_check_at, events_24h, unacked_high, counts_by_kind, exposure{risk, score, checked_at}}` |

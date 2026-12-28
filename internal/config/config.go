@@ -31,17 +31,20 @@ const (
 	DefaultTailscaleMode = "auto"
 
 	// Phase 2 metrics defaults.
-	DefaultHealthInterval   = 60 * time.Second
-	DefaultHealthMaxTargets = 8
-	DefaultMetricsRetention = 168 * time.Hour
-	DefaultDNSInterval      = 300 * time.Second
-	DefaultDNSRetention     = 720 * time.Hour
-	DefaultSpeedInterval    = 1800 * time.Second
-	DefaultSpeedURL         = "http://mirrors.aliyun.com/ubuntu/ls-lR.gz"
-	DefaultSpeedBytes       = int64(5000000)
-	DefaultSpeedTimeout     = 20 * time.Second
-	DefaultIPv6Interval     = 600 * time.Second
-	DefaultIPv6Retention    = 720 * time.Hour
+	DefaultHealthInterval     = 60 * time.Second
+	DefaultHealthMaxTargets   = 8
+	DefaultMetricsRetention   = 168 * time.Hour
+	DefaultDNSInterval        = 300 * time.Second
+	DefaultDNSRetention       = 720 * time.Hour
+	DefaultSpeedInterval      = 1800 * time.Second
+	DefaultSpeedURL           = "http://mirrors.aliyun.com/ubuntu/ls-lR.gz"
+	DefaultSpeedBytes         = int64(5000000)
+	DefaultSpeedTimeout       = 20 * time.Second
+	DefaultSpeedUploadURL     = "https://speed.cloudflare.com/__up"
+	DefaultSpeedUploadBytes   = int64(5000000)
+	DefaultSpeedUploadTimeout = 20 * time.Second
+	DefaultIPv6Interval       = 600 * time.Second
+	DefaultIPv6Retention      = 720 * time.Hour
 	// DefaultDNSDomains are the DNS test domains.
 	DefaultDNSDomains = "www.baidu.com,goproxy.cn,github.com,registry-1.docker.io"
 
@@ -132,6 +135,17 @@ type Config struct {
 	SpeedBytes int64
 	// SpeedTimeout is the overall speed test timeout (LANTERN_SPEED_TIMEOUT).
 	SpeedTimeout time.Duration
+	// SpeedUploadURL is the upload endpoint (LANTERN_SPEED_UPLOAD_URL; default
+	// https://speed.cloudflare.com/__up). Explicitly setting the environment
+	// variable to the empty string disables upload tests.
+	SpeedUploadURL string
+	// SpeedUploadBytes is the number of bytes uploaded per test
+	// (LANTERN_SPEED_UPLOAD_BYTES; default 5000000, max 1<<30).
+	SpeedUploadBytes int64
+	// SpeedUploadTimeout is the overall upload request timeout
+	// (LANTERN_SPEED_UPLOAD_TIMEOUT; default follows SpeedTimeout, clamped
+	// 1s..5m).
+	SpeedUploadTimeout time.Duration
 	// IPv6Interval is the IPv6 snapshot period (LANTERN_IPV6_INTERVAL; default
 	// 600s; "0" disables periodic snapshots).
 	IPv6Interval time.Duration
@@ -400,6 +414,14 @@ func (cfg *Config) loadMetrics() {
 	cfg.SpeedURL = envOr("LANTERN_SPEED_URL", DefaultSpeedURL)
 	cfg.SpeedBytes = DefaultSpeedBytes
 	cfg.SpeedTimeout = DefaultSpeedTimeout
+	// Upload URL: unset -> default; explicitly empty -> uploads disabled.
+	if raw, present := os.LookupEnv("LANTERN_SPEED_UPLOAD_URL"); present {
+		cfg.SpeedUploadURL = strings.TrimSpace(raw)
+	} else {
+		cfg.SpeedUploadURL = DefaultSpeedUploadURL
+	}
+	cfg.SpeedUploadBytes = DefaultSpeedUploadBytes
+	cfg.SpeedUploadTimeout = DefaultSpeedUploadTimeout
 	cfg.IPv6Interval = DefaultIPv6Interval
 	cfg.IPv6Retention = DefaultIPv6Retention
 
@@ -458,15 +480,25 @@ func (cfg *Config) loadMetrics() {
 	}
 	if raw := strings.TrimSpace(os.Getenv("LANTERN_SPEED_TIMEOUT")); raw != "" {
 		if d, err := ParseDuration(raw); err == nil && d > 0 {
-			if d < time.Second {
-				d = time.Second
-			}
-			if d > 5*time.Minute {
-				d = 5 * time.Minute
-			}
-			cfg.SpeedTimeout = d
+			cfg.SpeedTimeout = clampDuration(d, time.Second, 5*time.Minute)
 		} else {
 			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_SPEED_TIMEOUT %q; using %s", raw, DefaultSpeedTimeout))
+		}
+	}
+	// The upload timeout follows LANTERN_SPEED_TIMEOUT unless overridden.
+	cfg.SpeedUploadTimeout = cfg.SpeedTimeout
+	if raw := strings.TrimSpace(os.Getenv("LANTERN_SPEED_UPLOAD_TIMEOUT")); raw != "" {
+		if d, err := ParseDuration(raw); err == nil && d > 0 {
+			cfg.SpeedUploadTimeout = clampDuration(d, time.Second, 5*time.Minute)
+		} else {
+			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_SPEED_UPLOAD_TIMEOUT %q; using %s", raw, cfg.SpeedTimeout))
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("LANTERN_SPEED_UPLOAD_BYTES")); raw != "" {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 && n <= 1<<30 {
+			cfg.SpeedUploadBytes = n
+		} else {
+			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_SPEED_UPLOAD_BYTES %q; using %d", raw, DefaultSpeedUploadBytes))
 		}
 	}
 	if len(cfg.DNSDomains) == 0 {
@@ -540,4 +572,15 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// clampDuration bounds d to [lo, hi].
+func clampDuration(d, lo, hi time.Duration) time.Duration {
+	if d < lo {
+		return lo
+	}
+	if d > hi {
+		return hi
+	}
+	return d
 }

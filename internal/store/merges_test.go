@@ -431,8 +431,8 @@ func TestMigration0011UpgradesV10DBWithData(t *testing.T) {
 	if err := st2.DB().QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 13 {
-		t.Fatalf("schema version = %d, want 13", version)
+	if version != 14 {
+		t.Fatalf("schema version = %d, want 14", version)
 	}
 	gotReal, err := st2.GetDevice(ctx, realIPad.ID)
 	if err != nil || gotReal.MAC != "00:03:93:00:00:01" || gotReal.Model != "J617AP" || len(gotReal.MergedDevices) != 0 {

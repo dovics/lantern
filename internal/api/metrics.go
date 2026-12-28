@@ -1,7 +1,9 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -221,7 +223,29 @@ func (s *Server) handleSpeedTest(w http.ResponseWriter, r *http.Request) {
 	if svc == nil {
 		return
 	}
-	if err := svc.Speed().TriggerAsync(r.Context()); err != nil {
+	// Body is optional: empty body or {} = mode "both" (download + upload).
+	// {"mode":"down"} = download only (legacy behavior). Unknown modes -> 400.
+	mode := "both"
+	var req struct {
+		Mode string `json:"mode"`
+	}
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		dec := json.NewDecoder(r.Body)
+		if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+			return
+		}
+	}
+	if req.Mode != "" {
+		m, ok := metrics.ParseSpeedMode(req.Mode)
+		if !ok {
+			writeError(w, http.StatusBadRequest, "无效的 mode（可选 both 或 down）")
+			return
+		}
+		mode = m
+	}
+	if err := svc.Speed().TriggerModeAsync(r.Context(), mode); err != nil {
 		if errors.Is(err, metrics.ErrBusy) {
 			writeJSON(w, http.StatusConflict, map[string]any{"code": "busy", "error": "测速进行中"})
 			return

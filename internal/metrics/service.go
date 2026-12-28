@@ -74,6 +74,21 @@ type Options struct {
 	SpeedRetention time.Duration
 	// SpeedRunner overrides the downloader (tests).
 	SpeedRunner SpeedRunner
+	// SpeedUploadURL is the upload endpoint (e.g.
+	// https://speed.cloudflare.com/__up). Empty disables upload tests: the
+	// API reports upload_url "" and samples carry up_ok=null. config.Load
+	// supplies DefaultSpeedUploadURL unless LANTERN_SPEED_UPLOAD_URL is
+	// explicitly set to the empty string. (Zero-value Options therefore
+	// disable uploads, which keeps unit tests off the network.)
+	SpeedUploadURL string
+	// SpeedUploadBytes is the number of bytes POSTed per upload test
+	// (default DefaultSpeedUploadBytes = 5,000,000).
+	SpeedUploadBytes int64
+	// SpeedUploadTimeout is the overall upload request timeout (default
+	// DefaultSpeedUploadTimeout = 20s).
+	SpeedUploadTimeout time.Duration
+	// SpeedUploadRunner overrides the uploader (tests).
+	SpeedUploadRunner UploadRunner
 
 	// --- D. IPv6 ---
 	// IPv6Interval is the snapshot period (default 600s; 0 disables).
@@ -164,6 +179,12 @@ func New(opts Options) *Service {
 	}
 	if opts.SpeedRetention <= 0 {
 		opts.SpeedRetention = 90 * 24 * time.Hour
+	}
+	if opts.SpeedUploadBytes <= 0 {
+		opts.SpeedUploadBytes = DefaultSpeedUploadBytes
+	}
+	if opts.SpeedUploadTimeout <= 0 {
+		opts.SpeedUploadTimeout = DefaultSpeedUploadTimeout
 	}
 	if opts.IPv6Interval == 0 {
 		opts.IPv6Interval = 600 * time.Second

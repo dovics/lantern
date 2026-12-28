@@ -419,25 +419,40 @@ func (s *Store) PurgeDNSSamplesBefore(ctx context.Context, ts int64) (int64, err
 
 // --- speed samples ---
 
-// SpeedSample is one speed test result.
+// SpeedSample is one speed test result (download + optional upload).
 type SpeedSample struct {
-	ID         int64   `json:"-"`
-	TS         int64   `json:"ts"`
-	URL        string  `json:"-"`
-	Bytes      int64   `json:"bytes"`
-	DurationMS float64 `json:"duration_ms"`
-	TTFBMS     float64 `json:"ttfb_ms"`
-	Mbps       float64 `json:"mbps"`
-	OK         bool    `json:"ok"`
-	Error      string  `json:"error"`
+	ID           int64   `json:"-"`
+	TS           int64   `json:"ts"`
+	URL          string  `json:"-"`
+	Bytes        int64   `json:"bytes"`
+	DurationMS   float64 `json:"duration_ms"`
+	TTFBMS       float64 `json:"ttfb_ms"`
+	Mbps         float64 `json:"mbps"`
+	OK           bool    `json:"ok"`
+	Error        string  `json:"error"`
+	UpBytes      int64   `json:"up_bytes"`
+	UpDurationMS float64 `json:"up_duration_ms"`
+	UpTTFBMS     float64 `json:"up_ttfb_ms"`
+	UpMbps       float64 `json:"up_mbps"`
+	UpOK         bool    `json:"up_ok"`
+	UpError      string  `json:"up_error"`
+}
+
+// UploadTested reports whether the sample carries an upload measurement
+// (successful or failed). Rows written before migration 0014, or runs with
+// the upload test skipped/disabled, have all-zero defaults and report false.
+func (sp SpeedSample) UploadTested() bool {
+	return sp.UpOK || sp.UpError != "" || sp.UpBytes > 0 || sp.UpDurationMS > 0 || sp.UpTTFBMS > 0
 }
 
 // InsertSpeedSample appends one speed test result.
 func (s *Store) InsertSpeedSample(ctx context.Context, sp SpeedSample) error {
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO speed_samples (ts, url, bytes, duration_ms, ttfb_ms, mbps, ok, error)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		sp.TS, sp.URL, sp.Bytes, sp.DurationMS, sp.TTFBMS, sp.Mbps, boolInt(sp.OK), sp.Error)
+		INSERT INTO speed_samples (ts, url, bytes, duration_ms, ttfb_ms, mbps, ok, error,
+			up_bytes, up_duration_ms, up_ttfb_ms, up_mbps, up_ok, up_error)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sp.TS, sp.URL, sp.Bytes, sp.DurationMS, sp.TTFBMS, sp.Mbps, boolInt(sp.OK), sp.Error,
+		sp.UpBytes, sp.UpDurationMS, sp.UpTTFBMS, sp.UpMbps, boolInt(sp.UpOK), sp.UpError)
 	if err != nil {
 		return fmt.Errorf("store: insert speed sample: %w", err)
 	}
@@ -446,24 +461,29 @@ func (s *Store) InsertSpeedSample(ctx context.Context, sp SpeedSample) error {
 
 func scanSpeedSample(r rowScanner, withURL bool) (SpeedSample, error) {
 	var sp SpeedSample
-	var ok int
+	var ok, upOK int
 	var err error
 	if withURL {
-		err = r.Scan(&sp.TS, &sp.URL, &sp.Bytes, &sp.DurationMS, &sp.TTFBMS, &sp.Mbps, &ok, &sp.Error)
+		err = r.Scan(&sp.TS, &sp.URL, &sp.Bytes, &sp.DurationMS, &sp.TTFBMS, &sp.Mbps, &ok, &sp.Error,
+			&sp.UpBytes, &sp.UpDurationMS, &sp.UpTTFBMS, &sp.UpMbps, &upOK, &sp.UpError)
 	} else {
-		err = r.Scan(&sp.TS, &sp.Bytes, &sp.DurationMS, &sp.TTFBMS, &sp.Mbps, &ok, &sp.Error)
+		err = r.Scan(&sp.TS, &sp.Bytes, &sp.DurationMS, &sp.TTFBMS, &sp.Mbps, &ok, &sp.Error,
+			&sp.UpBytes, &sp.UpDurationMS, &sp.UpTTFBMS, &sp.UpMbps, &upOK, &sp.UpError)
 	}
 	if err != nil {
 		return SpeedSample{}, err
 	}
 	sp.OK = ok != 0
+	sp.UpOK = upOK != 0
 	return sp, nil
 }
 
 // ListSpeedSamples returns samples in [from, to] ascending by ts.
 func (s *Store) ListSpeedSamples(ctx context.Context, from, to int64) ([]SpeedSample, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT ts, bytes, duration_ms, ttfb_ms, mbps, ok, error FROM speed_samples
+		`SELECT ts, bytes, duration_ms, ttfb_ms, mbps, ok, error,
+			up_bytes, up_duration_ms, up_ttfb_ms, up_mbps, up_ok, up_error
+		 FROM speed_samples
 		 WHERE ts >= ? AND ts <= ? ORDER BY ts ASC, id ASC`, from, to)
 	if err != nil {
 		return nil, fmt.Errorf("store: list speed samples: %w", err)
@@ -483,7 +503,9 @@ func (s *Store) ListSpeedSamples(ctx context.Context, from, to int64) ([]SpeedSa
 // LatestSpeedSample returns the newest speed sample (ok=false when empty).
 func (s *Store) LatestSpeedSample(ctx context.Context) (SpeedSample, bool, error) {
 	row := s.db.QueryRowContext(ctx,
-		`SELECT ts, url, bytes, duration_ms, ttfb_ms, mbps, ok, error FROM speed_samples ORDER BY ts DESC, id DESC LIMIT 1`)
+		`SELECT ts, url, bytes, duration_ms, ttfb_ms, mbps, ok, error,
+			up_bytes, up_duration_ms, up_ttfb_ms, up_mbps, up_ok, up_error
+		 FROM speed_samples ORDER BY ts DESC, id DESC LIMIT 1`)
 	sp, err := scanSpeedSample(row, true)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SpeedSample{}, false, nil

@@ -64,6 +64,14 @@ services:
       LANTERN_SPEED_URL: "http://mirrors.aliyun.com/ubuntu/ls-lR.gz"
       LANTERN_SPEED_BYTES: "5000000"
       LANTERN_SPEED_TIMEOUT: "20s"
+      # Upload (上行) speed test, run after the download on each periodic or
+      # manual test. Set LANTERN_SPEED_UPLOAD_URL to "" to disable uploads
+      # (the only way to disable: omitting it keeps the default). Each run
+      # POSTs LANTERN_SPEED_UPLOAD_BYTES (5 MB default) to the endpoint.
+      LANTERN_SPEED_UPLOAD_URL: "https://speed.cloudflare.com/__up"
+      LANTERN_SPEED_UPLOAD_BYTES: "5000000"
+      # Defaults to LANTERN_SPEED_TIMEOUT (clamped 1s..5m):
+      LANTERN_SPEED_UPLOAD_TIMEOUT: "20s"
       # IPv6 exposure snapshots:
       LANTERN_IPV6_INTERVAL: "600s"
       LANTERN_IPV6_RETENTION: "720h"
