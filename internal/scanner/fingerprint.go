@@ -94,11 +94,19 @@ func (f *Fingerprinter) Fingerprint(ctx context.Context, ip string) FingerprintR
 	results := make(chan attempt, len(ports))
 	dialCtx, cancel := context.WithTimeout(ctx, timeout+300*time.Millisecond)
 	defer cancel()
+	// Bound the per-host concurrency so a large custom port list (or the
+	// expanded default list) cannot spawn hundreds of thousands of sockets.
+	sem := make(chan struct{}, 256)
 	var wg sync.WaitGroup
 	for _, port := range ports {
 		wg.Add(1)
 		go func(port int) {
 			defer wg.Done()
+			defer func() { <-sem }()
+			sem <- struct{}{}
+			if dialCtx.Err() != nil {
+				return
+			}
 			d := net.Dialer{Timeout: timeout}
 			conn, err := d.DialContext(dialCtx, "tcp4", net.JoinHostPort(ip, strconv.Itoa(port)))
 			if err != nil {

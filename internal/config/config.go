@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/dovics/lantern/internal/scanner"
 )
 
 // Default values shared with the Dockerfile / docker-compose.yml.
@@ -150,6 +152,11 @@ type Config struct {
 	// exposure self-check (3s timeout, no redirects) to hint external
 	// reachability. Empty = no outbound request at all.
 	ExposureProbeURL string
+	// FingerprintPorts are extra TCP ports for device fingerprinting / quick
+	// service rescans (LANTERN_FINGERPRINT_PORTS, comma-separated ports or
+	// ranges like "3000,8080,9000-9010"). They are merged on top of
+	// scanner.DefaultFingerprintPorts and the "fingerprint_ports" setting.
+	FingerprintPorts []int
 	// Warnings collects non-fatal configuration problems noticed at load time.
 	Warnings []string
 }
@@ -306,7 +313,23 @@ func Load() Config {
 	}
 	cfg.loadMetrics()
 	cfg.loadPhase3()
+	cfg.loadServiceCatalog()
 	return cfg
+}
+
+// loadServiceCatalog reads the service catalog / rescan environment variables
+// (LANTERN_FINGERPRINT_PORTS). Invalid tokens are skipped with a warning; the
+// valid ports / ranges are kept.
+func (cfg *Config) loadServiceCatalog() {
+	raw := strings.TrimSpace(os.Getenv("LANTERN_FINGERPRINT_PORTS"))
+	if raw == "" {
+		return
+	}
+	ports, warns := scanner.ParsePortSpec(raw, scanner.MaxPortSpecEntries)
+	for _, w := range warns {
+		cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("LANTERN_FINGERPRINT_PORTS: %s", w))
+	}
+	cfg.FingerprintPorts = ports
 }
 
 // loadPhase3 reads the Phase 3 environment variables (webhook delivery and

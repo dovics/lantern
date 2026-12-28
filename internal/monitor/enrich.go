@@ -48,6 +48,12 @@ func (s *Service) enrichDevices(ctx context.Context) {
 		return
 	}
 
+	// Resolve the effective fingerprint port list right before the scan so a
+	// changed setting ("fingerprint_ports") applies without a restart.
+	ports := s.effectiveFingerprintPorts(ctx)
+	fp := *s.fp
+	fp.Ports = ports
+
 	// Run the three lookups concurrently; each is individually bounded.
 	var (
 		ptr map[string]string
@@ -70,7 +76,7 @@ func (s *Service) enrichDevices(ctx context.Context) {
 	}()
 	go func() {
 		defer wg.Done()
-		fps = s.fp.FingerprintMany(ctx, fpTargets)
+		fps = fp.FingerprintMany(ctx, fpTargets)
 	}()
 	wg.Wait()
 
@@ -113,7 +119,9 @@ func (s *Service) enrichDevices(ctx context.Context) {
 		if err := s.opts.Store.UpdateDeviceIdentity(ctx, d.ID, store.DeviceIdentity{
 			Hostname: hostname, Type: cls.Type, TypeReason: cls.Reason,
 			TypeConfidence: cls.Confidence, OpenPorts: openPorts,
+			ResetHTTP: true,
 			HTTPTitle: httpTitle, HTTPServer: httpServer, HTTPPort: httpPort,
+			PortsScannedAt: time.Now().Unix(),
 		}); err != nil {
 			s.log.Debug("enrich: update identity failed", "mac", d.MAC, "err", err)
 			continue

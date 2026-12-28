@@ -52,6 +52,14 @@ type Options struct {
 	// SelfRefresh is the LAN self row ("本机") reconciliation period (default
 	// 30s). It runs independently of Tailscale availability.
 	SelfRefresh time.Duration
+	// FingerprintPorts are extra TCP ports added to the default fingerprint
+	// port list for every discovery scan / quick rescan (from
+	// LANTERN_FINGERPRINT_PORTS). The store setting "fingerprint_ports" is
+	// merged on top and read before each scan, so changes apply immediately.
+	FingerprintPorts []int
+	// TailnetProbePorts overrides the small safe port list used for manual
+	// tailnet rescans (tests). Empty uses DefaultTailnetProbePorts.
+	TailnetProbePorts []int
 	// Security, when non-nil, receives passive observations (neighbor table
 	// entries and IP↔MAC pairs from ARP/multicast/probe paths) for Phase 3
 	// ARP security detection. It never sends packets.
@@ -176,6 +184,10 @@ type Service struct {
 	ingestMu  sync.Mutex
 	pendingMu sync.Mutex
 	pending   map[string]pendingHint
+
+	// rescan tracks the single in-flight manual service rescan
+	// (POST /api/services/rescan).
+	rescan rescanState
 }
 
 // New constructs the monitor and runs the capability self-check. It does not
@@ -428,7 +440,8 @@ func (s *Service) Start(ctx context.Context) error {
 			s.mdns.Listen(runCtx, func(sit scanner.MDNSSighting) {
 				s.onMulticastSighting(runCtx, scanner.Observation{
 					IP: sit.IP, Hostname: sit.Hostname, HostnameHint: sit.HostnameHint,
-					Vendor: sit.Vendor, Model: sit.Model, Services: sit.Services, Source: sit.Source,
+					Vendor: sit.Vendor, Model: sit.Model, Services: sit.Services,
+					MDNSServices: sit.MDNSServices, Source: sit.Source,
 				})
 			})
 		}()
@@ -512,6 +525,7 @@ func (s *Service) Stop() {
 	if s.cancel != nil {
 		s.cancel()
 	}
+	s.stopRescan()
 	// Closing sockets unblocks reads/joins.
 	_ = s.mdns.Close()
 	_ = s.ssdp.Close()
@@ -742,7 +756,8 @@ func (s *Service) runScan(ctx context.Context, trigger string) (scanResult, erro
 		for _, sit := range sights {
 			obs := scanner.Observation{
 				IP: sit.IP, Hostname: sit.Hostname, HostnameHint: sit.HostnameHint,
-				Vendor: sit.Vendor, Model: sit.Model, Services: sit.Services, Source: sit.Source,
+				Vendor: sit.Vendor, Model: sit.Model, Services: sit.Services,
+				MDNSServices: sit.MDNSServices, Source: sit.Source,
 			}
 			if rerr := s.ingestIPServiceSighting(ctx, obs, &res, seenMAC); rerr != nil {
 				s.log.Warn("ingest mdns sighting", "err", rerr)
@@ -760,7 +775,8 @@ func (s *Service) runScan(ctx context.Context, trigger string) (scanResult, erro
 		for _, sit := range usights {
 			obs := scanner.Observation{
 				IP: sit.IP, Hostname: sit.Hostname, HostnameHint: sit.HostnameHint,
-				Vendor: sit.Vendor, Model: sit.Model, Services: sit.Services, Source: sit.Source,
+				Vendor: sit.Vendor, Model: sit.Model, Services: sit.Services,
+				MDNSServices: sit.MDNSServices, Source: sit.Source,
 			}
 			if rerr := s.ingestIPServiceSighting(ctx, obs, &res, seenMAC); rerr != nil {
 				s.log.Warn("ingest mdns unicast sighting", "err", rerr)
@@ -996,12 +1012,13 @@ func (s *Service) ingestIPServiceSighting(ctx context.Context, obs scanner.Obser
 }
 
 type pendingHint struct {
-	hostname string
-	hint     string
-	vendor   string
-	model    string
-	services []string
-	at       time.Time
+	hostname     string
+	hint         string
+	vendor       string
+	model        string
+	services     []string
+	mdnsServices []scanner.MDNSServiceInstance
+	at           time.Time
 }
 
 func (s *Service) rememberPending(obs scanner.Observation) {
@@ -1024,6 +1041,7 @@ func (s *Service) rememberPending(obs scanner.Observation) {
 		h.model = obs.Model
 	}
 	h.services = scanner.MergeServices(h.services, obs.Services)
+	h.mdnsServices = scanner.MergeMDNSServices(h.mdnsServices, obs.MDNSServices)
 	h.at = time.Now()
 	s.pending[obs.IP] = h
 }
@@ -1095,6 +1113,7 @@ func (s *Service) ingest(ctx context.Context, obs scanner.Observation, res *scan
 			obs.Model = hint.model
 		}
 		obs.Services = scanner.MergeServices(obs.Services, hint.services)
+		obs.MDNSServices = scanner.MergeMDNSServices(obs.MDNSServices, hint.mdnsServices)
 	}
 
 	vendor := obs.Vendor
@@ -1142,7 +1161,8 @@ func (s *Service) ingest(ctx context.Context, obs scanner.Observation, res *scan
 			MAC: mac, IP: obs.IP, Hostname: obs.Hostname, Vendor: vendor, Type: devType,
 			Online: false, IsGateway: isGateway, Services: obs.Services,
 			Model: obs.Model, TypeReason: cls.Reason, TypeConfidence: cls.Confidence,
-			FirstSeen: now, LastSeen: now,
+			MDNSServices: obs.MDNSServices,
+			FirstSeen:    now, LastSeen: now,
 		})
 		if err != nil {
 			return err
@@ -1187,6 +1207,7 @@ func (s *Service) ingest(ctx context.Context, obs scanner.Observation, res *scan
 		IP: obs.IP, Hostname: obs.Hostname, Vendor: vendor, Type: devType,
 		Services: obs.Services, IsGateway: &isGW, Model: obs.Model,
 		TypeReason: cls.Reason, TypeConfidence: cls.Confidence, SeenAt: now,
+		MDNSServices: obs.MDNSServices,
 	}); err != nil {
 		return err
 	}
@@ -1319,7 +1340,8 @@ func (s *Service) onMulticastSighting(ctx context.Context, sight scanner.Observa
 			if e.IP == ip && e.Valid() && e.State != "INCOMPLETE" && e.State != "FAILED" {
 				obs := scanner.Observation{
 					MAC: e.MAC, IP: ip, Hostname: hostname, HostnameHint: hintName, Vendor: vendor,
-					Model: model, Services: services, Source: source, Confirmed: true,
+					Model: model, Services: services, MDNSServices: sight.MDNSServices,
+					Source: source, Confirmed: true,
 					IsGateway: ip == s.opts.Iface.Gateway,
 				}
 				if ierr := s.ingest(ctx, obs, st, nil); ierr == nil {

@@ -144,6 +144,7 @@ func (s *Server) routes(staticFS staticFS) {
 	s.mux.HandleFunc("PUT /api/settings/{key}", s.handleSetSetting)
 
 	s.mux.HandleFunc("GET /api/services", s.handleListServices)
+	s.mux.HandleFunc("POST /api/services/rescan", s.handleServicesRescan)
 
 	// Phase 2 metrics: health (B), DNS (C1), speed (C2), IPv6 (D).
 	s.mux.HandleFunc("GET /api/metrics/health/targets", s.handleHealthTargets)
