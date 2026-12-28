@@ -90,6 +90,9 @@ type Device struct {
 	Services  []string
 	Online    bool
 	IsGateway bool
+	// IsSelf marks the LANtern host's own record: never a core, candidate or
+	// member of any merge group.
+	IsSelf    bool
 	FirstSeen int64
 	LastSeen  int64
 }
@@ -315,7 +318,7 @@ func Evaluate(a, b Device) Evidence {
 	if a.ID <= 0 || b.ID <= 0 || a.ID == b.ID {
 		return Evidence{}
 	}
-	if a.IsGateway || b.IsGateway {
+	if a.IsGateway || b.IsGateway || a.IsSelf || b.IsSelf {
 		return Evidence{}
 	}
 	if a.Network == "tailnet" || b.Network == "tailnet" {
@@ -422,7 +425,7 @@ func Compute(devices []Device, manual []ManualMerge, blocked []BlockedPair) Plan
 	plan := Plan{Merges: []Match{}, Ambiguous: []Ambiguous{}}
 	byID := map[int64]Device{}
 	for _, d := range devices {
-		if d.ID <= 0 || d.Network == "tailnet" {
+		if d.ID <= 0 || d.Network == "tailnet" || d.IsSelf {
 			continue
 		}
 		byID[d.ID] = d

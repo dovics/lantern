@@ -7,6 +7,9 @@ const (
 	LinkSourceAutoHostname = "auto_hostname"
 	LinkSourceAutoSimilar  = "auto_similar"
 	LinkSourceManual       = "manual"
+	// LinkSourceSelf is the forced association between the LAN self row and
+	// the Tailscale Self row ("LANtern 本机（同一主机）").
+	LinkSourceSelf = "self"
 
 	LinkConfidenceStrong = "strong"
 	LinkConfidenceWeak   = "weak"
@@ -25,6 +28,8 @@ type LinkedDeviceSummary struct {
 	Online   bool       `json:"online"`
 	OS       string     `json:"os,omitempty"`
 	Type     DeviceType `json:"type"`
+	// IsSelf marks the LANtern host's own record (link source "self").
+	IsSelf bool `json:"is_self,omitempty"`
 }
 
 // DeviceLinkView is the association of a device with its linked counterpart,

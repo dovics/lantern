@@ -19,6 +19,10 @@
 //     suffix at a separator boundary and the shorter normalized name is at
 //     least 6 characters long, with a unique LAN candidate.
 //
+// The LANtern host's own rows (Device.IsSelf: one LAN row and one tailnet
+// row) are paired first with source "self" (strong, highest priority, ignoring
+// manual/blocked) and never take part in any other matching.
+//
 // Gateways (is_gateway) are never linked. Manual links are fixed and block
 // automatic reassignment of their endpoints; manually unlinked pairs
 // (BlockedPair) are never auto-linked again.
@@ -39,6 +43,9 @@ const (
 	SourceAutoCurAddr  = "auto_cur_addr"
 	SourceAutoHostname = "auto_hostname"
 	SourceAutoSimilar  = "auto_similar"
+	// SourceSelf is the forced association between the LAN self row and the
+	// Tailscale Self row (same host running LANtern).
+	SourceSelf = "self"
 
 	ConfidenceStrong = "strong"
 	ConfidenceWeak   = "weak"
@@ -55,6 +62,7 @@ type Device struct {
 	CurAddr        string
 	Online         bool
 	IsGateway      bool
+	IsSelf         bool
 	LastSeen       int64
 }
 
@@ -102,15 +110,32 @@ func Compute(devices []Device, manual []ManualLink, blocked []BlockedPair) Plan 
 	var lans, tailnets []Device
 	lanByID := map[int64]Device{}
 	tnByID := map[int64]Device{}
+	var selfLan, selfTN *Device
 	for _, d := range devices {
 		if d.ID <= 0 {
 			continue
 		}
 		if d.Network == "tailnet" {
-			tailnets = append(tailnets, d)
 			tnByID[d.ID] = d
+			// The self row is paired explicitly below and never competes in
+			// the automatic matcher.
+			if d.IsSelf {
+				if selfTN == nil {
+					cp := d
+					selfTN = &cp
+				}
+				continue
+			}
+			tailnets = append(tailnets, d)
 		} else {
 			lanByID[d.ID] = d
+			if d.IsSelf {
+				if selfLan == nil {
+					cp := d
+					selfLan = &cp
+				}
+				continue
+			}
 			// Gateways (router/modem) are never association candidates.
 			if !d.IsGateway {
 				lans = append(lans, d)
@@ -122,11 +147,30 @@ func Compute(devices []Device, manual []ManualLink, blocked []BlockedPair) Plan 
 
 	takenLan := map[int64]bool{}
 	takenTN := map[int64]bool{}
+	plan := Plan{Matches: []Match{}}
+	// --- Phase 0: forced self pair (highest priority; ignores manual/blocked
+	// and never participates in other matching) ---
+	if selfLan != nil && selfTN != nil {
+		takenLan[selfLan.ID] = true
+		takenTN[selfTN.ID] = true
+		plan.Matches = append(plan.Matches, Match{
+			LanDeviceID:     selfLan.ID,
+			TailnetDeviceID: selfTN.ID,
+			Source:          SourceSelf,
+			Confidence:      ConfidenceStrong,
+			Reason:          "LANtern 本机（同一主机）",
+		})
+	}
 	for _, m := range manual {
-		if _, ok := lanByID[m.LanDeviceID]; !ok {
+		lanD, lok := lanByID[m.LanDeviceID]
+		tnD, tok := tnByID[m.TailnetDeviceID]
+		if !lok || !tok {
 			continue
 		}
-		if _, ok := tnByID[m.TailnetDeviceID]; !ok {
+		if lanD.IsSelf || tnD.IsSelf {
+			continue // self endpoints are owned by the forced self pair
+		}
+		if takenLan[m.LanDeviceID] || takenTN[m.TailnetDeviceID] {
 			continue
 		}
 		takenLan[m.LanDeviceID] = true
@@ -136,7 +180,6 @@ func Compute(devices []Device, manual []ManualLink, blocked []BlockedPair) Plan 
 	for _, b := range blocked {
 		blockedSet[[2]int64{b.LanDeviceID, b.TailnetDeviceID}] = true
 	}
-	plan := Plan{Matches: []Match{}}
 
 	// candidateFree reports whether the LAN device can still be linked to the
 	// given tailnet node by the automatic matcher.

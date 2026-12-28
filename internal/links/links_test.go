@@ -372,3 +372,89 @@ func TestComputeX99RealSnapshot(t *testing.T) {
 		t.Errorf("ambiguous = %+v, want none", p.Ambiguous)
 	}
 }
+
+func TestSelfPairIsForcedAndIsolated(t *testing.T) {
+	selfLan := Device{ID: 50, Network: "lan", IP: "192.168.1.59", MAC: "00:fa:00:00:00:01", Hostname: "lantern-host", Online: true, IsSelf: true}
+	selfTN := Device{ID: 60, Network: "tailnet", IP: "100.64.0.101", Hostname: "lantern-host", TailnetDNSName: "lantern-host.tail.ts.net", Online: true, IsSelf: true}
+	// A normal LAN device that would match the self tailnet node by cur_addr /
+	// hostname, and a normal tailnet node that matches the self LAN device.
+	lanOther := lan(5, "192.168.1.59", "lantern-host", "aa:bb:cc:00:00:05", true)
+	tnOther := tailnet(13, "lantern-host", "lantern-host.tail.ts.net", "192.168.1.59:41641", true)
+	devices := []Device{selfLan, selfTN, lanOther, tnOther}
+
+	// Forced pairing even with a manual link / blocked pair pointing at self
+	// endpoints and even though lanOther/tnOther have matching evidence.
+	manual := []ManualLink{{LanDeviceID: lanOther.ID, TailnetDeviceID: selfTN.ID}}
+	blocked := []BlockedPair{{LanDeviceID: selfLan.ID, TailnetDeviceID: selfTN.ID}}
+	plan := Compute(devices, manual, blocked)
+	got := map[[2]int64]Match{}
+	for _, m := range plan.Matches {
+		got[[2]int64{m.LanDeviceID, m.TailnetDeviceID}] = m
+	}
+	m, ok := got[[2]int64{selfLan.ID, selfTN.ID}]
+	if !ok {
+		t.Fatalf("self pair missing: %+v", plan.Matches)
+	}
+	if m.Source != SourceSelf || m.Confidence != ConfidenceStrong || m.Reason != "LANtern 本机（同一主机）" {
+		t.Errorf("self match = %+v", m)
+	}
+	// The manual link referencing the self tailnet endpoint is ignored and the
+	// self endpoints never appear in any other match; the two normal devices
+	// still match each other by cur_addr.
+	for _, mm := range plan.Matches {
+		if (mm.LanDeviceID == selfLan.ID || mm.TailnetDeviceID == selfTN.ID) &&
+			!(mm.LanDeviceID == selfLan.ID && mm.TailnetDeviceID == selfTN.ID) {
+			t.Errorf("self endpoint matched elsewhere: %+v", mm)
+		}
+		if mm.LanDeviceID == lanOther.ID && mm.TailnetDeviceID == selfTN.ID {
+			t.Errorf("manual link to self endpoint honored: %+v", mm)
+		}
+	}
+	if len(plan.Matches) != 2 {
+		t.Errorf("matches = %+v, want self + lanOther/tnOther", plan.Matches)
+	}
+	if len(plan.Ambiguous) != 0 {
+		t.Errorf("unexpected ambiguous: %+v", plan.Ambiguous)
+	}
+	// The normal LAN/tailnet pair is not forced together: conflicting hostname
+	// with two LAN candidates (selfLan is excluded), plus self IS an
+	// association candidate? No: self rows are excluded from matching entirely,
+	// so tnOther matches lanOther unambiguously by hostname/cur_addr.
+	plan2 := Compute([]Device{selfLan, selfTN, lanOther, tnOther}, nil, nil)
+	got2 := map[[2]int64]Match{}
+	for _, m := range plan2.Matches {
+		got2[[2]int64{m.LanDeviceID, m.TailnetDeviceID}] = m
+	}
+	if _, ok := got2[[2]int64{selfLan.ID, selfTN.ID}]; !ok {
+		t.Fatalf("self pair missing without manual: %+v", plan2.Matches)
+	}
+	if len(plan2.Matches) != 2 {
+		t.Fatalf("matches = %+v, want self + lanOther/tnOther", plan2.Matches)
+	}
+	// The non-self match is not a self source.
+	for _, m := range plan2.Matches {
+		if m.LanDeviceID == lanOther.ID && m.TailnetDeviceID == tnOther.ID {
+			if m.Source == SourceSelf {
+				t.Errorf("non-self pair got source self: %+v", m)
+			}
+		}
+	}
+}
+
+func TestSelfOnlyOneSideNoCrash(t *testing.T) {
+	// Only a LAN self row (Tailscale unavailable): no self match and the self
+	// row is not matched to other tailnet nodes.
+	selfLan := Device{ID: 50, Network: "lan", IP: "192.168.1.59", MAC: "00:fa:00:00:00:01", Hostname: "lantern-host", Online: true, IsSelf: true}
+	tnOther := tailnet(13, "lantern-host", "lantern-host.tail.ts.net", "192.168.1.59:41641", true)
+	plan := Compute([]Device{selfLan, tnOther}, nil, nil)
+	if len(plan.Matches) != 0 {
+		t.Errorf("self lan matched a normal tailnet node: %+v", plan.Matches)
+	}
+	// Only a tailnet self row: same.
+	selfTN := Device{ID: 60, Network: "tailnet", IP: "100.64.0.101", Hostname: "lantern-host", Online: true, IsSelf: true}
+	lanOther := lan(5, "192.168.1.59", "lantern-host", "aa:bb:cc:00:00:05", true)
+	plan2 := Compute([]Device{selfTN, lanOther}, nil, nil)
+	if len(plan2.Matches) != 0 {
+		t.Errorf("self tailnet matched a normal LAN node: %+v", plan2.Matches)
+	}
+}

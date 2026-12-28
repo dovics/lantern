@@ -101,6 +101,10 @@ func (s *Server) loadLinkEndpoints(ctx context.Context, w http.ResponseWriter, r
 		writeError(w, http.StatusInternalServerError, "读取设备失败")
 		return lan, tn, false
 	}
+	if lan.IsSelf || tn.IsSelf {
+		writeError(w, http.StatusBadRequest, "本机设备不支持手动修改关联")
+		return lan, tn, false
+	}
 	if lan.Network != scanner.NetworkLAN {
 		writeError(w, http.StatusBadRequest, "lan_device_id 必须是局域网设备")
 		return lan, tn, false
@@ -177,7 +181,8 @@ func (s *Server) handleDeviceLinkAuto(ctx context.Context, w http.ResponseWriter
 		return
 	}
 	if lanID != 0 {
-		if _, err := s.store.GetDevice(ctx, lanID); err != nil {
+		d, err := s.store.GetDevice(ctx, lanID)
+		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "LAN 设备不存在")
 				return
@@ -186,15 +191,24 @@ func (s *Server) handleDeviceLinkAuto(ctx context.Context, w http.ResponseWriter
 			writeError(w, http.StatusInternalServerError, "读取设备失败")
 			return
 		}
+		if d.IsSelf {
+			writeError(w, http.StatusBadRequest, "本机设备不支持手动修改关联")
+			return
+		}
 	}
 	if tnID != 0 {
-		if _, err := s.store.GetDevice(ctx, tnID); err != nil {
+		d, err := s.store.GetDevice(ctx, tnID)
+		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "Tailscale 设备不存在")
 				return
 			}
 			s.log.Error("link auto: load tailnet device", "err", err)
 			writeError(w, http.StatusInternalServerError, "读取设备失败")
+			return
+		}
+		if d.IsSelf {
+			writeError(w, http.StatusBadRequest, "本机设备不支持手动修改关联")
 			return
 		}
 	}

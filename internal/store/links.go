@@ -623,7 +623,7 @@ func (s *Store) attachLinks(ctx context.Context, devices []scanner.Device) error
 				LinkedDevice: scanner.LinkedDeviceSummary{
 					ID: od.ID, Network: od.Network, IP: od.IP, MAC: od.MAC,
 					Hostname: od.Hostname, Name: od.Name, Online: od.Online,
-					OS: od.OS, Type: od.Type,
+					OS: od.OS, Type: od.Type, IsSelf: od.IsSelf,
 				},
 			}
 		}

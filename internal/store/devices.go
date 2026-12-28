@@ -15,18 +15,19 @@ import (
 // ErrNotFound is returned when a requested row does not exist.
 var ErrNotFound = errors.New("store: not found")
 
-const deviceColumns = `id, mac, ip, hostname, name, note, vendor, type, online, is_gateway, services,
+const deviceColumns = `id, mac, ip, hostname, name, note, vendor, type, online, is_gateway, is_self, services,
 	first_seen, last_seen, online_since, uptime_seconds, disconnects, type_source,
 	type_reason, type_confidence, open_ports, model,
 	http_title, http_server, http_port,
 	network, tailnet_id, tailnet_dns_name, os, exit_node, tags, cur_addr`
 
-// ListDevices returns all known devices (LAN and tailnet), gateway first,
-// then LAN devices sorted by IP followed by tailnet devices sorted by IP. The
-// dynamic uptime fields are computed relative to now.
+// ListDevices returns all known devices (LAN and tailnet), self rows first
+// (is_self DESC), then the gateway, then LAN devices sorted by IP followed by
+// tailnet devices sorted by IP. The dynamic uptime fields are computed
+// relative to now.
 func (s *Store) ListDevices(ctx context.Context) ([]scanner.Device, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+deviceColumns+` FROM devices ORDER BY is_gateway DESC, network ASC, ip ASC, id ASC`)
+		`SELECT `+deviceColumns+` FROM devices ORDER BY is_self DESC, is_gateway DESC, network ASC, ip ASC, id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list devices: %w", err)
 	}
@@ -365,6 +366,12 @@ func (s *Store) UpdateDeviceIdentity(ctx context.Context, id int64, in DeviceIde
 	if err != nil {
 		return err
 	}
+	if d.IsSelf {
+		// Self rows are maintained exclusively by UpsertSelfDevice: discovery
+		// observations (mDNS/SSDP/ARP/probe) must never rewrite their identity,
+		// services or online-derived metadata.
+		return nil
+	}
 	ip := d.IP
 	if in.IP != "" {
 		ip = in.IP
@@ -691,6 +698,7 @@ func scanDevice(r rowScanner) (scanner.Device, error) {
 	var (
 		d                   scanner.Device
 		online, gateway     int
+		isSelf              int
 		services            string
 		firstSeen, lastSeen int64
 		onlineSince         int64
@@ -706,7 +714,7 @@ func scanDevice(r rowScanner) (scanner.Device, error) {
 		openPorts           string
 	)
 	err := r.Scan(&d.ID, &d.MAC, &d.IP, &d.Hostname, &d.Name, &d.Note, &d.Vendor, &d.Type,
-		&online, &gateway, &services, &firstSeen, &lastSeen,
+		&online, &gateway, &isSelf, &services, &firstSeen, &lastSeen,
 		&onlineSince, &uptime, &disconnects, &typeSource,
 		&d.TypeReason, &d.TypeConfidence, &openPorts, &d.Model,
 		&d.HTTPTitle, &d.HTTPServer, &d.HTTPPort,
@@ -716,6 +724,7 @@ func scanDevice(r rowScanner) (scanner.Device, error) {
 	}
 	d.Online = online != 0
 	d.IsGateway = gateway != 0
+	d.IsSelf = isSelf != 0
 	d.FirstSeen = firstSeen
 	d.LastSeen = lastSeen
 	d.OnlineSince = onlineSince

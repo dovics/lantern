@@ -102,6 +102,9 @@ type Node struct {
 	ExitNodeOption bool `json:"exit_node_option,omitempty"`
 	// IsSelf is true for the local node running LANtern.
 	IsSelf bool `json:"is_self,omitempty"`
+	// Created is when the node was registered in the tailnet (the Self entry
+	// carries it in tailscaled's status); zero when unknown.
+	Created time.Time `json:"created,omitzero"`
 }
 
 // PrimaryIP returns the best address to show as the device IP: the preferred
@@ -191,6 +194,7 @@ type rawNode struct {
 	Tags           []string  `json:"Tags"`
 	ExitNode       bool      `json:"ExitNode"`
 	ExitNodeOption bool      `json:"ExitNodeOption"`
+	Created        time.Time `json:"Created"`
 }
 
 // Status fetches and normalizes /localapi/v0/status from tailscaled.
@@ -364,6 +368,7 @@ func normalizeNode(rn rawNode, mapKey string, isSelf bool, backendState string) 
 		ExitNode:       rn.ExitNode,
 		ExitNodeOption: rn.ExitNodeOption,
 		IsSelf:         isSelf,
+		Created:        rn.Created,
 	}
 	// Self is online whenever the backend is Running, even if the status
 	// document omits Online for Self.

@@ -52,7 +52,12 @@ type Device struct {
 	Type      DeviceType `json:"type"`
 	Online    bool       `json:"online"`
 	IsGateway bool       `json:"is_gateway"`
-	Services  []string   `json:"services"`
+	// IsSelf marks the host running LANtern itself ("本机"): one row on the
+	// LAN network (its interface MAC/IP) and one on the tailnet (Tailscale
+	// Self). Self rows are never deletable, WOL-able or merged, and are
+	// linked to each other with source "self".
+	IsSelf   bool     `json:"is_self,omitempty"`
+	Services []string `json:"services"`
 	FirstSeen int64      `json:"first_seen"` // unix seconds, UTC
 	LastSeen  int64      `json:"last_seen"`  // unix seconds, UTC
 

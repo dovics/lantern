@@ -169,6 +169,10 @@ func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	var network, key string
 	if d, gerr := s.store.GetDevice(r.Context(), id); gerr == nil {
+		if d.IsSelf {
+			writeError(w, http.StatusBadRequest, "本机设备不可删除")
+			return
+		}
 		network = d.Network
 		if d.IsTailnet() {
 			key = d.TailnetID
@@ -207,6 +211,11 @@ func (s *Server) handleWakeOnLAN(w http.ResponseWriter, r *http.Request) {
 		}
 		s.log.Error("wol: load device", "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to load device")
+		return
+	}
+	// The LANtern host itself cannot be woken.
+	if d.IsSelf {
+		writeError(w, http.StatusBadRequest, "本机设备不支持 Wake-on-LAN")
 		return
 	}
 	// Wake-on-LAN is a LAN broadcast primitive: tailnet devices have no LAN
@@ -360,7 +369,8 @@ type exportDevice struct {
 // uptime_seconds,current_uptime_seconds,type_source,type_reason,model,open_ports,
 // network,tailnet_id,tailnet_dns_name,os,exit_node,tags,cur_addr,
 // linked_device_id,link_source,link_confidence,link_reason,merged_into,
-// merged_device_ids,merge_sources,group_online,merge_blocked.
+// merged_device_ids,merge_sources,group_online,merge_blocked,is_self.
+// is_self is true for the LANtern host's own rows ("本机").
 // JSON export embeds scanner.Device, so cur_addr/link/link_blocked and the
 // merge view fields (merged_into/merged_devices/merge_blocked/group_online)
 // are included.
@@ -404,6 +414,7 @@ func (s *Server) handleExportDevices(w http.ResponseWriter, r *http.Request) {
 			"network", "tailnet_id", "tailnet_dns_name", "os", "exit_node", "tags",
 			"cur_addr", "linked_device_id", "link_source", "link_confidence", "link_reason",
 			"merged_into", "merged_device_ids", "merge_sources", "group_online", "merge_blocked",
+			"is_self",
 		})
 		for _, d := range devices {
 			svcs, _ := json.Marshal(d.Services)
@@ -443,6 +454,7 @@ func (s *Server) handleExportDevices(w http.ResponseWriter, r *http.Request) {
 				d.CurAddr, linkedID, linkSource, linkConfidence, linkReason,
 				mergedInto, mergedIDs, mergeSources,
 				strconv.FormatBool(d.GroupOnline), strconv.FormatBool(d.MergeBlocked),
+				strconv.FormatBool(d.IsSelf),
 			})
 		}
 		cw.Flush()
