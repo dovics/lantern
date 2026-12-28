@@ -14,6 +14,8 @@ import '@xyflow/react/dist/style.css'
 import {
   Copy,
   Download,
+  Eye,
+  EyeOff,
   FileJson,
   FileSpreadsheet,
   History,
@@ -82,6 +84,23 @@ export type TopologyTab = 'lan' | 'tailnet' | 'combined'
 export type TopologySelection = TopologyTab | `board:${number}`
 
 const TAB_STORAGE_KEY = 'lantern:topology-tab'
+const HIDE_OFFLINE_STORAGE_KEY = 'lantern:topology-hide-offline'
+
+function readStoredHideOffline(): boolean {
+  try {
+    return window.localStorage.getItem(HIDE_OFFLINE_STORAGE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function writeStoredHideOffline(v: boolean) {
+  try {
+    window.localStorage.setItem(HIDE_OFFLINE_STORAGE_KEY, v ? '1' : '0')
+  } catch {
+    /* storage unavailable */
+  }
+}
 
 function readStoredTab(): TopologySelection {
   try {
@@ -191,6 +210,17 @@ function TopologyInner({
   const boardsQuery = useBoardsQuery()
   const boards = useMemo(() => boardsQuery.data?.boards ?? [], [boardsQuery.data])
   const [selection, setSelection] = useState<TopologySelection>(readStoredTab)
+  // "隐藏已下线设备" toggle: shared by the built-in LAN / combined / Tailscale
+  // tabs (custom boards have their own per-board hidden list), persisted in
+  // localStorage, OFF by default so online devices never vanish unexpectedly.
+  const [hideOffline, setHideOfflineState] = useState<boolean>(readStoredHideOffline)
+  const setHideOffline = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
+    setHideOfflineState((prev) => {
+      const v = typeof next === 'function' ? next(prev) : next
+      writeStoredHideOffline(v)
+      return v
+    })
+  }, [])
   const boardId = boardIdOf(selection)
   const activeBoard = useMemo(() => (boardId != null ? boards.find((b) => b.id === boardId) ?? null : null), [boards, boardId])
   const [boardDialog, setBoardDialog] = useState<
@@ -259,13 +289,39 @@ function TopologyInner({
   const tailnetAvailable = tailscale ? tailscale.available !== false : undefined
   const tailnetReason = tailscale?.reason || tailscale?.error
 
+  // "隐藏已下线设备" stats for the active built-in tab: how many nodes the
+  // filter removes and how many stay visible (used for the toggle badge and
+  // the "all online devices hidden" empty state).
+  const offlineFilterStats = useMemo(() => {
+    if (isBoardTab) return { hidden: 0, visible: 0, total: 0 }
+    if (network === 'tailnet') {
+      const total = tailnetDevices.length
+      const online = tailnetDevices.filter((d) => d.online).length
+      return hideOffline ? { hidden: total - online, visible: online, total } : { hidden: 0, visible: total, total }
+    }
+    if (network === 'combined') {
+      const tailnetOk = tailscale ? tailscale.available !== false : true
+      const onTab = [...lanGroups, ...(tailnetOk ? tailnetOnlyGroups : [])]
+      const total = onTab.length
+      const online = onTab.filter((g) => g.online).length
+      return hideOffline ? { hidden: total - online, visible: online, total } : { hidden: 0, visible: total, total }
+    }
+    const total = lanGroups.length
+    const online = lanGroups.filter((g) => g.online).length
+    return hideOffline ? { hidden: total - online, visible: online, total } : { hidden: 0, visible: total, total }
+  }, [isBoardTab, network, hideOffline, tailnetDevices, lanGroups, tailnetOnlyGroups, tailscale])
+  const allHiddenByOffline = hideOffline && !isBoardTab && offlineFilterStats.total > 0 && offlineFilterStats.visible === 0
+
   const switchTab = useCallback((next: TopologySelection) => {
     setSelection((prev) => (prev === next ? prev : next))
   }, [])
 
   const { nodes, edges } = useMemo(
-    () => (isBoardTab ? { nodes: [], edges: [] } : buildGraph(network, groups, layoutMode, hoveredId, focusedId, pulseKeys, tailscale)),
-    [isBoardTab, network, groups, layoutMode, hoveredId, focusedId, pulseKeys, tailscale],
+    () =>
+      isBoardTab
+        ? { nodes: [], edges: [] }
+        : buildGraph(network, groups, layoutMode, hoveredId, focusedId, pulseKeys, tailscale, { hideOffline }),
+    [isBoardTab, network, groups, layoutMode, hoveredId, focusedId, pulseKeys, tailscale, hideOffline],
   )
 
   // Fall back to the LAN tab if the stored board no longer exists (deleted) or
@@ -375,10 +431,27 @@ function TopologyInner({
     }
   }, [selection])
 
+  // Toggling "隐藏已下线设备" changes which nodes exist: drop hover/menu so
+  // nothing points at a node that just disappeared. When the toggle is turned
+  // ON also clear focus (the focused node may just have been filtered out);
+  // when it is turned OFF keep focus so a focus request on a hidden offline
+  // device (which flips this toggle off in the same render) can focus it.
+  useEffect(() => {
+    setHoveredId(null)
+    setCtx(null)
+    if (hideOffline) setFocusedId(null)
+  }, [hideOffline])
+
   // Refit whenever the tab, layout mode or active device count changes.
   // On the combined tab the rendered node count changes when links merge or
-  // split, so use it to trigger a refit as well.
-  const deviceCount = isCombinedTab ? nodes.length : tabDevices.length
+  // split (or offline nodes are hidden), so the *rendered* node count drives
+  // the refit. `tabDevices`/`tabGroups` stay unfiltered so menus/focus keep
+  // resolving raw ids.
+  const renderedDeviceCount = useMemo(
+    () => nodes.reduce((n, node) => n + (node.type === 'tailnetHub' ? 0 : 1), 0),
+    [nodes],
+  )
+  const deviceCount = isCombinedTab ? nodes.length : renderedDeviceCount
   // Large topologies get a tighter fit margin so cards stay as readable as
   // possible at the minimum zoom level.
   const fitPadding = deviceCount >= 15 ? 0.05 : 0.16
@@ -414,6 +487,21 @@ function TopologyInner({
     const target = devices.find((d) => d.id === focusRequest.deviceId)
     if (!target) return
     const targetGroup = groupForDeviceId(groups, target.id)
+    // "隐藏已下线设备" is ON and the focus target is an offline node on the
+    // destination built-in tab: reveal offline devices first (auto switch the
+    // toggle off + toast) so the target can actually be focused.
+    const revealIfHiddenByOffline = (tab: TopologyTab, anchorId: number, group: DeviceGroup | null) => {
+      if (!hideOffline) return
+      const online =
+        tab === 'tailnet'
+          ? Boolean(devices.find((d) => d.id === anchorId)?.online)
+          : group
+            ? group.online
+            : Boolean(devices.find((d) => d.id === anchorId)?.online)
+      if (online) return
+      setHideOffline(false)
+      toast.push(`已显示已下线设备以聚焦 ${deviceTitle(target)}`, 'info')
+    }
     // On a custom board: LAN devices are all shown (under their primary id),
     // so stay on the board; tailnet-only records jump to the Tailscale tab.
     if (isBoardTab) {
@@ -443,6 +531,7 @@ function TopologyInner({
         switchTab('tailnet')
         return
       }
+      revealIfHiddenByOffline('combined', anchorId, targetGroup)
       focusOnNode(anchorId)
       return
     }
@@ -453,8 +542,9 @@ function TopologyInner({
       return
     }
     const focusId = want === 'lan' && targetGroup && !targetGroup.isTailnetOnly ? targetGroup.device.id : target.id
+    revealIfHiddenByOffline(want, focusId, want === 'lan' && targetGroup && !targetGroup.isTailnetOnly ? targetGroup : null)
     focusOnNode(focusId)
-  }, [focusRequest, devices, groups, network, isBoardTab, activeBoard, switchTab, focusOnNode, tailnetAvailable])
+  }, [focusRequest, devices, groups, network, isBoardTab, activeBoard, switchTab, focusOnNode, tailnetAvailable, hideOffline, setHideOffline, toast])
 
   const closeCtx = useCallback(() => setCtx(null), [])
 
@@ -620,6 +710,18 @@ function TopologyInner({
         onSelect: onRefreshScan,
       },
       {
+        id: 'hide-offline',
+        label: hideOffline ? '隐藏已下线设备（已开启）' : '隐藏已下线设备',
+        icon: hideOffline ? EyeOff : Eye,
+        separatorBefore: true,
+        hint: hideOffline
+          ? offlineFilterStats.hidden > 0
+            ? `已隐藏 ${offlineFilterStats.hidden} 台`
+            : '当前开启'
+          : '当前关闭',
+        onSelect: () => setHideOffline((v) => !v),
+      },
+      {
         id: 'export',
         label: '导出设备清单',
         icon: Download,
@@ -652,7 +754,7 @@ function TopologyInner({
         onSelect: () => onLayoutModeChange('grid'),
       },
     ],
-    [layoutMode, onLayoutModeChange, onExport, onRefreshScan, scanRunning, scanPhase],
+    [layoutMode, onLayoutModeChange, onExport, onRefreshScan, scanRunning, scanPhase, hideOffline, setHideOffline, offlineFilterStats],
   )
 
   const ctxDevice = ctx?.device ? (devices.find((d) => d.id === ctx.device?.id) ?? ctx.device) : null
@@ -684,16 +786,29 @@ function TopologyInner({
   const boardsUnsupported = boardsQuery.isError && isP3NotReady(boardsQuery.error)
   const boardsError = boardsQuery.isError ? boardErrorText(boardsQuery.error, '无法读取自定义面板') : null
   const boardsAvailable = !boardsQuery.isLoading && !boardsQuery.isError
-  const showGraph = network === 'tailnet' ? tailnetDevices.length > 0 : tabGroups.length > 0
+  // When "隐藏已下线设备" is on and every node on the active tab is offline,
+  // buildGraph renders nothing: hide the canvas and show the empty hint below.
+  const showGraph =
+    network === 'tailnet'
+      ? hideOffline
+        ? tailnetDevices.length > 0 && !allHiddenByOffline
+        : tailnetDevices.length > 0
+      : tabGroups.length > 0 && !allHiddenByOffline
   const showLoadError = !loading && !demo && Boolean(loadError)
   const showLanEmpty = !loading && !demo && !loadError && !isTailnetTab && !isCombinedTab && !isBoardTab && lanDevices.length === 0
   const showTailnetEmpty = !loading && !demo && !loadError && isTailnetTab && tailnetDevices.length === 0
+  const showOfflineHiddenEmpty = !loading && !demo && !loadError && allHiddenByOffline && !showTailnetEmpty
   const showInitialEmpty = !loading && !demo && !loadError && empty && !isTailnetTab && !isBoardTab
   const showBoardMissing =
     isBoardTab && !boardsQuery.isLoading && !boardsQuery.isError && !activeBoard
 
   return (
-    <div className="relative h-full w-full" data-topology-tab={isBoardTab ? 'board' : network} data-topology-selection={selection}>
+    <div
+      className="relative h-full w-full"
+      data-topology-tab={isBoardTab ? 'board' : network}
+      data-topology-selection={selection}
+      data-topology-hide-offline={hideOffline ? '1' : '0'}
+    >
       {/* Ambient background glows */}
       <div className="pointer-events-none absolute inset-0 overflow-hidden">
         <div className="animate-float-slow absolute -top-32 left-1/4 h-[420px] w-[420px] rounded-full bg-cyan-500/10 blur-[110px]" />
@@ -794,6 +909,44 @@ function TopologyInner({
           )}
         </div>
         </div>
+        {/* "隐藏已下线设备" quick toggle — visible pill below the tabs so it is
+            discoverable without opening the pane context menu (incl. phones).
+            Shared by the built-in LAN / combined / Tailscale tabs only. */}
+        {!isBoardTab && !loading && (lanGroups.length > 0 || tailnetDevices.length > 0) && (
+          <div className="mt-1.5 flex items-center justify-center px-1">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={hideOffline}
+              aria-pressed={hideOffline}
+              onClick={() => setHideOffline((v) => !v)}
+              data-testid="topology-hide-offline-toggle"
+              data-on={hideOffline ? '1' : '0'}
+              title={
+                hideOffline
+                  ? `隐藏已下线设备：当前开启${offlineFilterStats.hidden > 0 ? `（已隐藏 ${offlineFilterStats.hidden} 台）` : ''}。点击显示全部设备；右键画布空白处也可切换。`
+                  : '隐藏已下线设备：当前关闭。点击隐藏离线的设备节点（按合并组聚合在线状态判断），内置三个拓扑标签共享。'
+              }
+              className={[
+                'glass flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] transition-colors',
+                hideOffline
+                  ? 'bg-cyan-400/20 text-cyan-50 ring-1 ring-cyan-300/50 hover:bg-cyan-400/25'
+                  : 'text-slate-300 hover:bg-white/[0.08] hover:text-slate-100',
+              ].join(' ')}
+            >
+              {hideOffline ? <EyeOff size={12} className="text-cyan-200" /> : <Eye size={12} className="text-slate-400" />}
+              <span className="whitespace-nowrap font-medium">隐藏已下线设备</span>
+              {hideOffline && (
+                <span
+                  data-testid="topology-hide-offline-badge"
+                  className="whitespace-nowrap rounded-full bg-cyan-400/25 px-1.5 py-px font-mono text-[10px] text-cyan-100"
+                >
+                  {offlineFilterStats.hidden > 0 ? `已隐藏 ${offlineFilterStats.hidden}` : '已开启'}
+                </span>
+              )}
+            </button>
+          </div>
+        )}
         {boardsQuery.isLoading === false && boardsError && (
           <span
             data-testid="topology-boards-unavailable"
@@ -963,6 +1116,33 @@ function TopologyInner({
           </div>
         </div>
       ) : null}
+
+      {/* "隐藏已下线设备" filtered out every node on the active tab */}
+      {showOfflineHiddenEmpty && (
+        <div className="absolute inset-0 z-[2] flex items-center justify-center p-6">
+          <div
+            className="glass flex max-w-[420px] flex-col items-center gap-3 rounded-2xl px-7 py-7 text-center"
+            data-testid="topology-hide-offline-empty"
+          >
+            <div className="flex h-14 w-14 items-center justify-center rounded-full border border-cyan-300/30 bg-cyan-400/10 text-cyan-200">
+              <EyeOff size={24} />
+            </div>
+            <div className="text-[15px] font-semibold text-slate-100">在线设备已全部隐藏</div>
+            <div className="text-[12px] leading-relaxed text-slate-400">
+              当前标签下 {offlineFilterStats.total} 台设备均已下线，已全部被「隐藏已下线设备」过滤。
+              关闭该开关即可显示全部设备（设置同样作用于其他内置拓扑标签）。
+            </div>
+            <button
+              type="button"
+              onClick={() => setHideOffline(false)}
+              data-testid="topology-hide-offline-show-all"
+              className="mt-1 flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-cyan-400 to-blue-500 px-4 py-2 text-[12.5px] font-semibold text-slate-950 hover:opacity-90"
+            >
+              <Eye size={14} /> 关闭「隐藏已下线设备」
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Load error state */}
       {showLoadError && (
