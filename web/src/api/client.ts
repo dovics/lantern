@@ -266,6 +266,7 @@ import type {
   ServiceRescanResponse,
   ServicesResponse,
   SpeedMetricsResponse,
+  SpeedTestMode,
   SpeedTestStartResponse,
 } from './types'
 
@@ -379,8 +380,15 @@ export async function fetchSpeedMetrics(range: string): Promise<SpeedMetricsResp
   return { ...data, series: Array.isArray(data?.series) ? data.series : [] }
 }
 
-export async function startSpeedTest(): Promise<SpeedTestStartResponse> {
-  return request<SpeedTestStartResponse>('/api/metrics/speed/test', { method: 'POST' })
+/**
+ * Trigger a speed test. Without `mode` (or mode 'both') the backend measures
+ * download + upload; `mode: 'down'` runs the legacy download-only test. Older
+ * backends ignore the body and always run download-only.
+ */
+export async function startSpeedTest(mode?: SpeedTestMode): Promise<SpeedTestStartResponse> {
+  const init: RequestInit = { method: 'POST' }
+  if (mode && mode !== 'both') init.body = JSON.stringify({ mode })
+  return request<SpeedTestStartResponse>('/api/metrics/speed/test', init)
 }
 
 export async function fetchIpv6Metrics(): Promise<Ipv6MetricsResponse> {

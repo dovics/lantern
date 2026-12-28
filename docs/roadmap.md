@@ -158,3 +158,12 @@
 - `runOnce` 先下载后上传，两者独立（`ok` 仅表示下载成功，`up_ok` 表示上传）；`GET /api/metrics/speed` 新增 `upload_url/upload_bytes/upload_timeout_ms` 顶层字段、`SpeedLatest/SpeedPoint` 的 `up_*` 字段与 `summary.up_avg_mbps/up_max_mbps/up_min_mbps/up_samples`（仅统计 `up_ok=true`）；`POST /api/metrics/speed/test` 兼容空 body/`{}`=`both`，可选 `{"mode":"both"|"down"}`，其它 400（不做 up-only）。
 - x99 临时实例（18082/18083，不动 18080，v13 快照升级 v14 保留 116 条旧样本）实测：阿里云下载 ~3.9 Mbps + Cloudflare 上传 ~19.2–19.3 Mbps（5MB / ~2.08s）；`mode:"down"` 上行 `up_ok: null`；上传不可达时 `up_ok:false`+`up_error` 且下载 `ok:true`；`LANTERN_SPEED_UPLOAD_URL=""` 禁用上传（`upload_url: ""`、`up_ok: null`）；SSE `metrics` kind `speed` 不变。
 - 流量提醒：默认每 30 分钟约 5MB 上行（≈240MB/天），可用 `LANTERN_SPEED_UPLOAD_BYTES` / `LANTERN_SPEED_UPLOAD_URL=""` / `LANTERN_SPEED_INTERVAL=0` 调整；18080 升级后若未设 `LANTERN_SPEED_UPLOAD_URL` 将默认开启上行测试。
+
+---
+
+## 2026-12-28 增量：测速增加上行带宽（item 42，前端）
+
+分支 `lantern-dev/speed-upload-frontend`（`web/src/components/SpeedSection.tsx`、`web/src/api/types.ts`、`web/src/api/client.ts`、`web/src/lib/chartTheme.tsx`）：
+
+- `SpeedPoint/SpeedSummary/SpeedMetricsResponse` 新增 `up_*` / `upload_url|upload_bytes|upload_timeout_ms` 字段；`startSpeedTest(mode?: 'both' | 'down')`（缺省空 body = both，`down` 发 `{"mode":"down"}`）；`CHART_COLORS` 新增 `speedUp`（青绿）与 `speedUpFail`（琥珀）。
+- `SpeedSection`：新增「最近上传」卡片（`data-testid="speed-latest-upload"`，三态：成功 `xx.xx Mbps` + 时间/耗时/字节、失败「失败」+ `up_error`、未测「未测」）；区间摘要新增上行平均/最高/最低/样本；图表改双系列分组柱状图（下载蓝 + 上传青绿，`fail` 红 / `upFail` 琥珀分别标注下载/上传失败，未测不画上传柱），Tooltip/图例同时显示两方向；文案改「定时下载+上传测速」，`upload_url === ""` 提示「上传测速未配置」；旧后端缺 `up_*` 字段时整段上传 UI 优雅降级隐藏。`npm run build` 通过；新后端（18082）真实 both 测速、路由 mock（失败/未测/未配置/旧后端）与 360px 移动端截图验证均通过（`/tmp/lantern-speed-shots`）。

@@ -10,7 +10,16 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
-import { AlertTriangle, ArrowDownToLine, Gauge, LoaderCircle, Play, RefreshCw, Timer } from 'lucide-react'
+import {
+  AlertTriangle,
+  ArrowDownToLine,
+  ArrowUpToLine,
+  Gauge,
+  LoaderCircle,
+  Play,
+  RefreshCw,
+  Timer,
+} from 'lucide-react'
 import { ApiError, startSpeedTest } from '../api/client'
 import type { SpeedMetricsResponse, SpeedPoint } from '../api/types'
 import { useSpeedMetricsQuery } from '../hooks/queries'
@@ -39,6 +48,39 @@ interface SpeedDatum {
   duration_ms: number | null
   bytes: number | null
   error?: string
+  /** Upload speed (Mbps) for successful upload samples, else null. */
+  up: number | null
+  /** Upload failure marker bar (same top-of-scale convention as `fail`). */
+  upFail: number | null
+  /** Three-state upload result: ok / fail (with up_error) / none (not measured). */
+  upState: 'ok' | 'fail' | 'none'
+  upError?: string
+  up_duration_ms: number | null
+  up_bytes: number | null
+  up_ttfb_ms: number | null
+}
+
+/** True when a sample carries any upload-related field (new backend). */
+function hasUpFields(p: SpeedPoint | null | undefined): boolean {
+  if (!p) return false
+  return (
+    p.up_ok !== undefined ||
+    p.up_mbps !== undefined ||
+    p.up_bytes !== undefined ||
+    p.up_duration_ms !== undefined ||
+    p.up_ttfb_ms !== undefined ||
+    p.up_error !== undefined
+  )
+}
+
+/** Classify a sample's upload result according to the backend contract. */
+export function upStateOf(p: SpeedPoint | null | undefined): 'ok' | 'fail' | 'none' {
+  if (!p) return 'none'
+  if (p.up_ok === true && typeof p.up_mbps === 'number' && Number.isFinite(p.up_mbps)) return 'ok'
+  // Failed = up_ok === false (up_error is the reason, possibly empty);
+  // everything else (null / absent) is "not measured".
+  if (p.up_ok === false) return 'fail'
+  return 'none'
 }
 
 function toSpeedData(series: SpeedPoint[]): SpeedDatum[] {
@@ -46,12 +88,19 @@ function toSpeedData(series: SpeedPoint[]): SpeedDatum[] {
     .map((p) => ({ ...p, tsSec: normalizeTs(p.ts) ?? 0 }))
     .filter((p) => p.tsSec > 0)
     .sort((a, b) => a.tsSec - b.tsSec)
+  const upVal = (p: SpeedPoint) =>
+    upStateOf(p) === 'ok' && typeof p.up_mbps === 'number' && Number.isFinite(p.up_mbps) ? p.up_mbps : 0
   const maxOk = Math.max(
     1,
-    ...sorted.map((p) => (p.ok && typeof p.mbps === 'number' && Number.isFinite(p.mbps) ? p.mbps : 0)),
+    ...sorted.map((p) => {
+      const down = p.ok && typeof p.mbps === 'number' && Number.isFinite(p.mbps) ? p.mbps : 0
+      return Math.max(down, upVal(p))
+    }),
   )
   return sorted.map((p) => {
     const mbps = p.ok && typeof p.mbps === 'number' && Number.isFinite(p.mbps) ? p.mbps : null
+    const upState = upStateOf(p)
+    const up = upState === 'ok' && typeof p.up_mbps === 'number' ? p.up_mbps : null
     return {
       ts: p.tsSec,
       t: hhmm(p.tsSec),
@@ -62,8 +111,20 @@ function toSpeedData(series: SpeedPoint[]): SpeedDatum[] {
       duration_ms: p.duration_ms ?? null,
       bytes: p.bytes ?? null,
       error: p.error,
+      up,
+      upFail: upState === 'fail' ? maxOk : null,
+      upState,
+      upError: typeof p.up_error === 'string' && p.up_error ? p.up_error : undefined,
+      up_duration_ms: p.up_duration_ms ?? null,
+      up_bytes: p.up_bytes ?? null,
+      up_ttfb_ms: p.up_ttfb_ms ?? null,
     }
   })
+}
+
+/** Upload summary values of 0/missing mean "no successful upload sample" -> "—". */
+function fmtUpSummary(v: number | null | undefined): string {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? fmtMbps(v) : '—'
 }
 
 export function SpeedSection({ demo }: { demo: boolean }) {
@@ -121,11 +182,11 @@ export function SpeedSection({ demo }: { demo: boolean }) {
       waitStart.current = Date.now()
       invalidate()
       if (waitTimer.current) window.clearTimeout(waitTimer.current)
-      // Give up waiting after ~30s (the server may still finish later; SSE/refetch will update).
+      // Give up waiting after ~60s (upload adds time; the server may still finish later; SSE/refetch will update).
       waitTimer.current = window.setTimeout(() => {
         setWaiting(false)
         invalidate()
-      }, 30_000)
+      }, 60_000)
     },
     onError: (err) => {
       if (err instanceof ApiError && err.status === 409) {
@@ -158,23 +219,48 @@ export function SpeedSection({ demo }: { demo: boolean }) {
   const latest = data?.latest ?? null
   const latestLive = latest ? { ...latest, ts: normalizeTs(latest.ts) ?? latest.ts } : null
   const summary = data?.summary
+  // New backend (upload-aware) exposes up_* fields on samples and/or upload_url.
+  // Old backends omit them entirely — hide every upload UI piece in that case.
+  const showUpload = hasUpFields(latest) || series.some(hasUpFields) || data?.upload_url !== undefined
+  const showUpSummary =
+    showUpload &&
+    !!summary &&
+    (summary.up_avg_mbps !== undefined ||
+      summary.up_max_mbps !== undefined ||
+      summary.up_min_mbps !== undefined ||
+      summary.up_samples !== undefined)
+  const upOkPoints = chartData.filter((d) => d.upState === 'ok')
+  const upState = upStateOf(latest)
+  const uploadUnconfigured = showUpload && data?.upload_url === ''
 
   const tooltip = makeTooltip((raw) => {
     const d = raw as unknown as SpeedDatum
+    const rows: TooltipRow[] = []
     if (!d.ok) {
-      const rows: TooltipRow[] = [{ label: '结果', value: '测速失败', color: CHART_COLORS.loss }]
-      return { title: mmddhhmm(d.ts), rows, footer: d.error || undefined }
+      rows.push({ label: '下载', value: '测速失败', color: CHART_COLORS.loss })
+    } else {
+      rows.push({ label: '下载速度', value: `${fmtMbps(d.mbps)} Mbps`, color: CHART_COLORS.speed })
     }
-    const rows: TooltipRow[] = [
-      { label: '下载速度', value: `${fmtMbps(d.mbps)} Mbps`, color: CHART_COLORS.speed },
-    ]
-    if (d.ttfb_ms != null) rows.push({ label: 'TTFB', value: fmtMs(d.ttfb_ms, 0) })
-    if (d.duration_ms != null) rows.push({ label: '耗时', value: fmtMs(d.duration_ms, 0) })
-    if (d.bytes != null) rows.push({ label: '数据量', value: fmtBytes(d.bytes) })
-    return { title: mmddhhmm(d.ts), rows }
+    if (showUpload) {
+      if (d.upState === 'ok') {
+        rows.push({ label: '上传速度', value: `${fmtMbps(d.up)} Mbps`, color: CHART_COLORS.speedUp })
+        if (d.up_duration_ms != null) rows.push({ label: '上传耗时', value: fmtMs(d.up_duration_ms, 0) })
+        if (d.up_bytes != null) rows.push({ label: '上传数据量', value: fmtBytes(d.up_bytes) })
+      } else if (d.upState === 'fail') {
+        rows.push({ label: '上传', value: '失败', color: CHART_COLORS.speedUpFail })
+      }
+    }
+    if (d.ok) {
+      if (d.ttfb_ms != null) rows.push({ label: 'TTFB', value: fmtMs(d.ttfb_ms, 0) })
+      if (d.duration_ms != null) rows.push({ label: '耗时', value: fmtMs(d.duration_ms, 0) })
+      if (d.bytes != null) rows.push({ label: '数据量', value: fmtBytes(d.bytes) })
+    }
+    const footer =
+      (!d.ok && d.error) || (d.upState === 'fail' && d.upError) || undefined
+    return { title: mmddhhmm(d.ts), rows, footer }
   })
 
-  const yMax = Math.max(1, ...chartData.map((d) => d.mbps ?? d.fail ?? 0))
+  const yMax = Math.max(1, ...chartData.map((d) => Math.max(d.mbps ?? 0, d.fail ?? 0, d.up ?? 0, d.upFail ?? 0)))
   const single = chartData.length === 1
 
   return (
@@ -186,8 +272,9 @@ export function SpeedSection({ demo }: { demo: boolean }) {
         <div className="min-w-0">
           <div className="text-[13px] font-semibold text-slate-100">公网测速</div>
           <div className="truncate text-[10.5px] text-slate-500">
-            定时下载测速（每 30 分钟自动，或手动触发）
+            定时下载+上传测速（每 30 分钟自动，或手动触发）
             {data?.url ? ` · ${data.url}` : ''}
+            {uploadUnconfigured ? ' · 上传测速未配置' : ''}
           </div>
         </div>
         <div className="ml-auto flex flex-wrap items-center gap-2">
@@ -252,6 +339,16 @@ export function SpeedSection({ demo }: { demo: boolean }) {
         </div>
       )}
 
+      {uploadUnconfigured && series.length > 0 && (
+        <div
+          className="mb-2 flex items-center gap-2 rounded-xl border border-white/8 bg-white/[0.03] px-3 py-1.5 text-[11px] text-slate-400"
+          data-testid="speed-upload-unconfigured"
+        >
+          <AlertTriangle size={13} className="shrink-0 text-amber-300/80" />
+          <span className="min-w-0 flex-1 truncate">上传测速未配置（仅测下载）</span>
+        </div>
+      )}
+
       {query.isLoading ? (
         <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
           {Array.from({ length: 4 }).map((_, i) => (
@@ -282,7 +379,13 @@ export function SpeedSection({ demo }: { demo: boolean }) {
       ) : (
         <div className="flex flex-col gap-3">
           {/* Headline tiles */}
-          <div className="grid grid-cols-2 gap-2 lg:grid-cols-4" data-testid="speed-tiles">
+          <div
+            className={[
+              'grid grid-cols-2 gap-2',
+              showUpload ? 'sm:grid-cols-3 lg:grid-cols-5' : 'lg:grid-cols-4',
+            ].join(' ')}
+            data-testid="speed-tiles"
+          >
             <SpeedTile
               icon={<ArrowDownToLine size={13} />}
               label="最近下载"
@@ -292,6 +395,35 @@ export function SpeedSection({ demo }: { demo: boolean }) {
               hero
               bad={latest ? !latest.ok : false}
             />
+            {showUpload && (
+              <SpeedTile
+                icon={<ArrowUpToLine size={13} />}
+                label="最近上传"
+                testId="speed-latest-upload"
+                value={upState === 'ok' ? fmtMbps(latest?.up_mbps) : upState === 'fail' ? '失败' : '未测'}
+                unit={upState === 'ok' ? 'Mbps' : undefined}
+                sub={
+                  upState === 'ok'
+                    ? [
+                        latestLive?.ts ? mmddhhmm(latestLive.ts) : '',
+                        latest?.up_duration_ms != null ? fmtMs(latest.up_duration_ms, 0) : '',
+                        latest?.up_bytes != null ? fmtBytes(latest.up_bytes) : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')
+                    : upState === 'fail'
+                      ? latest?.up_error || '上传测速失败'
+                      : uploadUnconfigured
+                        ? '上传测速未配置'
+                        : '旧样本或未测上传'
+                }
+                hint={upState === 'fail' ? latest?.up_error : undefined}
+                hero
+                tone="upload"
+                bad={upState === 'fail'}
+                warn={upState === 'none'}
+              />
+            )}
             <SpeedTile
               icon={<Timer size={13} />}
               label="TTFB"
@@ -327,19 +459,51 @@ export function SpeedSection({ demo }: { demo: boolean }) {
               <span>
                 样本 <span className="font-mono text-slate-300">{summary.samples ?? points.length}</span>
               </span>
+              {showUpSummary && (
+                <span
+                  className="flex flex-wrap items-center gap-x-4 gap-y-1 border-l border-white/10 pl-4"
+                  data-testid="speed-summary-upload"
+                >
+                  <span>
+                    上行平均 <span className="font-mono text-teal-200/90">{fmtUpSummary(summary.up_avg_mbps)} Mbps</span>
+                  </span>
+                  <span>
+                    上行最高 <span className="font-mono text-teal-200/90">{fmtUpSummary(summary.up_max_mbps)} Mbps</span>
+                  </span>
+                  <span>
+                    上行最低 <span className="font-mono text-teal-200/90">{fmtUpSummary(summary.up_min_mbps)} Mbps</span>
+                  </span>
+                  <span>
+                    上行样本{' '}
+                    <span className="font-mono text-teal-200/90">
+                      {summary.up_samples ?? upOkPoints.length}
+                    </span>
+                  </span>
+                </span>
+              )}
               <span className="text-slate-600">{RANGE_LABELS[range] ?? range}</span>
             </div>
           )}
 
           {/* Bars over time; failed runs in red at the top of the scale */}
-          <div className="flex items-center justify-between px-0.5 text-[10px] text-slate-400">
-            <span className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-0.5 text-[10px] text-slate-400">
+            <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
               <span className="flex items-center gap-1.5">
                 <span className="inline-block h-2 w-2 rounded-sm" style={{ background: CHART_COLORS.speed }} /> 下载速度 (Mbps)
               </span>
+              {showUpload && (
+                <span className="flex items-center gap-1.5">
+                  <span className="inline-block h-2 w-2 rounded-sm" style={{ background: CHART_COLORS.speedUp }} /> 上传速度 (Mbps)
+                </span>
+              )}
               {chartData.some((d) => !d.ok) && (
                 <span className="flex items-center gap-1.5">
-                  <span className="inline-block h-2 w-2 rounded-sm" style={{ background: CHART_COLORS.loss }} /> 失败
+                  <span className="inline-block h-2 w-2 rounded-sm" style={{ background: CHART_COLORS.loss }} /> 下载失败
+                </span>
+              )}
+              {showUpload && chartData.some((d) => d.upState === 'fail') && (
+                <span className="flex items-center gap-1.5">
+                  <span className="inline-block h-2 w-2 rounded-sm" style={{ background: CHART_COLORS.speedUpFail }} /> 上传失败
                 </span>
               )}
               {single && <span className="text-amber-300/80">仅 1 个样本</span>}
@@ -372,11 +536,25 @@ export function SpeedSection({ demo }: { demo: boolean }) {
                     <Cell key={d.ts} fill={CHART_COLORS.speed} fillOpacity={0.85} />
                   ))}
                 </Bar>
+                {showUpload && (
+                  <Bar dataKey="up" name="上传速度" maxBarSize={22} radius={[4, 4, 0, 0]} isAnimationActive={false}>
+                    {chartData.map((d) => (
+                      <Cell key={d.ts} fill={CHART_COLORS.speedUp} fillOpacity={0.85} />
+                    ))}
+                  </Bar>
+                )}
                 <Bar dataKey="fail" name="失败" maxBarSize={22} radius={[4, 4, 0, 0]} isAnimationActive={false}>
                   {chartData.map((d) => (
                     <Cell key={d.ts} fill={CHART_COLORS.loss} fillOpacity={0.8} />
                   ))}
                 </Bar>
+                {showUpload && (
+                  <Bar dataKey="upFail" name="上传失败" maxBarSize={22} radius={[4, 4, 0, 0]} isAnimationActive={false}>
+                    {chartData.map((d) => (
+                      <Cell key={d.ts} fill={CHART_COLORS.speedUpFail} fillOpacity={0.8} />
+                    ))}
+                  </Bar>
+                )}
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -394,6 +572,10 @@ function SpeedTile({
   sub,
   hero,
   bad,
+  warn,
+  tone,
+  testId,
+  hint,
 }: {
   icon: React.ReactNode
   label: string
@@ -402,15 +584,31 @@ function SpeedTile({
   sub?: string
   hero?: boolean
   bad?: boolean
+  warn?: boolean
+  tone?: 'down' | 'upload'
+  testId?: string
+  hint?: string
 }) {
+  const upload = tone === 'upload'
   return (
     <div
       className={[
-        'rounded-xl border px-3 py-2.5',
-        hero ? 'border-violet-300/25 bg-violet-400/[0.07]' : 'border-white/8 bg-white/[0.025]',
+        'min-w-0 rounded-xl border px-3 py-2.5',
+        hero
+          ? upload
+            ? 'border-teal-300/25 bg-teal-400/[0.07]'
+            : 'border-violet-300/25 bg-violet-400/[0.07]'
+          : 'border-white/8 bg-white/[0.025]',
       ].join(' ')}
+      data-testid={testId}
+      title={hint}
     >
-      <div className="flex items-center gap-1.5 text-[10px] text-slate-500">
+      <div
+        className={[
+          'flex items-center gap-1.5 text-[10px]',
+          upload ? 'text-teal-300/70' : 'text-slate-500',
+        ].join(' ')}
+      >
         {icon}
         {label}
       </div>
@@ -419,15 +617,23 @@ function SpeedTile({
           className={[
             'font-mono font-semibold tabular-nums',
             hero ? 'text-[26px] leading-none' : 'text-[17px]',
-            bad ? 'text-rose-300' : hero ? 'text-violet-100' : 'text-slate-100',
+            bad
+              ? 'text-rose-300'
+              : warn
+                ? 'text-slate-500'
+                : upload
+                  ? 'text-teal-100'
+                  : hero
+                    ? 'text-violet-100'
+                    : 'text-slate-100',
           ].join(' ')}
-          data-testid={hero ? 'speed-latest' : undefined}
+          data-testid={testId ? `${testId}-value` : hero ? 'speed-latest' : undefined}
         >
           {value}
         </span>
         {unit && <span className="text-[11px] text-slate-500">{unit}</span>}
       </div>
-      {sub && <div className="mt-0.5 truncate text-[10px] text-slate-600">{sub}</div>}
+      {sub && <div className="mt-0.5 truncate text-[10px] text-slate-600" title={sub}>{sub}</div>}
     </div>
   )
 }
