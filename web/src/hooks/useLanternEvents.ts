@@ -1,7 +1,8 @@
 import { useEffect, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import type { LanternEvent, MetricsEventPayload } from '../api/types'
+import type { LanternEvent, MetricsEventPayload, ServiceScanEvent } from '../api/types'
 import { queryKeys } from './queries'
+import { applyServiceScanEvent } from './serviceScan'
 
 export type SseStatus = 'connecting' | 'open' | 'closed'
 
@@ -53,6 +54,11 @@ export function useLanternEvents({ onEvent, onStatus }: UseLanternEventsOptions 
           const id = payload?.device?.id
           if (typeof id === 'number') {
             void queryClient.invalidateQueries({ queryKey: queryKeys.deviceIPsFor(id) })
+          }
+          // Port-scan / rescan updates reuse `device` with reason "ports";
+          // the service catalog derives from device data, so refresh it too.
+          if (String(payload?.reason ?? '') === 'ports') {
+            void queryClient.invalidateQueries({ queryKey: queryKeys.services })
           }
           // Link changes are broadcast as a full `device` payload carrying `link`
           // (reason "link_change"), and CurAddr updates use reason "cur_addr":
@@ -141,6 +147,20 @@ export function useLanternEvents({ onEvent, onStatus }: UseLanternEventsOptions 
           void queryClient.invalidateQueries({ queryKey: queryKeys.boards })
           break
         }
+        case 'service_scan': {
+          // Manual service rescan progress (quick / full port scan).
+          const ev = parsed.payload as ServiceScanEvent | undefined
+          if (ev && typeof ev === 'object') {
+            applyServiceScanEvent(ev)
+            const done = ev.running === false || ev.phase === 'done'
+            if (done) {
+              void queryClient.invalidateQueries({ queryKey: queryKeys.services })
+              void queryClient.invalidateQueries({ queryKey: queryKeys.devices })
+              void queryClient.invalidateQueries({ queryKey: queryKeys.scan })
+            }
+          }
+          break
+        }
         default:
           break
       }
@@ -152,7 +172,7 @@ export function useLanternEvents({ onEvent, onStatus }: UseLanternEventsOptions 
       onStatusRef.current?.(everOpened ? 'connecting' : 'connecting')
       source = new EventSource('/api/events')
 
-      const named = ['notification', 'device', 'device_link', 'scan', 'public_ip', 'upnp', 'metrics', 'security', 'webhook', 'layout', 'heartbeat', 'hello'] as const
+      const named = ['notification', 'device', 'device_link', 'scan', 'service_scan', 'public_ip', 'upnp', 'metrics', 'security', 'webhook', 'layout', 'heartbeat', 'hello'] as const
       for (const name of named) {
         source.addEventListener(name, handle as EventListener)
       }
