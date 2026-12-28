@@ -386,3 +386,82 @@ func TestBuildMDNSQueryQUAllQuestions(t *testing.T) {
 		off += 4
 	}
 }
+
+func TestMDNSSRVPInstanceInstances(t *testing.T) {
+	m := NewMDNS(InterfaceInfo{})
+	// SRV + A records announce several DNS-SD instances on one host.
+	raw := buildTestMDNSResponse(t, []dnsmessage.Resource{
+		srvRR(t, "Living Room._airplay._tcp.local", "Living-Room.local", 7000),
+		srvRR(t, "macbook._companion-link._tcp.local", "Living-Room.local", 49152),
+		srvRR(t, "pi._ssh._tcp.local", "Living-Room.local", 2222),
+		aRR(t, "Living-Room.local", "192.168.1.95"),
+	})
+	msg, err := ParseMDNS(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sights := m.ingest(msg, "192.168.1.95", "mdns-query")
+	if len(sights) == 0 {
+		t.Fatal("expected a sighting")
+	}
+	var got []MDNSServiceInstance
+	for _, s := range sights {
+		if s.IP == "192.168.1.95" {
+			got = s.MDNSServices
+		}
+	}
+	has := func(svc string, port int, name string) bool {
+		for _, it := range got {
+			if it.Service == svc && it.Port == port && it.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+	if !has("airplay", 7000, "living room") || !has("companion-link", 49152, "macbook") || !has("ssh", 2222, "pi") {
+		t.Errorf("MDNSServices = %+v", got)
+	}
+
+	// PTR arriving after SRV+A also yields the instance.
+	m2 := NewMDNS(InterfaceInfo{})
+	rawA := buildTestMDNSResponse(t, []dnsmessage.Resource{
+		srvRR(t, "Living Room._airplay._tcp.local", "Living-Room.local", 7000),
+		aRR(t, "Living-Room.local", "192.168.1.96"),
+	})
+	msgA, _ := ParseMDNS(rawA)
+	m2.ingest(msgA, "192.168.1.96", "mdns-passive")
+	rawPTR := buildTestMDNSResponse(t, []dnsmessage.Resource{
+		ptrRR(t, "_airplay._tcp.local", "Living Room._airplay._tcp.local"),
+	})
+	msgPTR, _ := ParseMDNS(rawPTR)
+	sights2 := m2.ingest(msgPTR, "192.168.1.96", "mdns-passive")
+	found := false
+	for _, s := range sights2 {
+		for _, it := range s.MDNSServices {
+			if it.Service == "airplay" && it.Port == 7000 {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Errorf("PTR after SRV/A missing instance: %+v", sights2)
+	}
+
+	// MergeMDNSServices dedupes and caps at 32.
+	var many []MDNSServiceInstance
+	for i := 0; i < 40; i++ {
+		many = append(many, MDNSServiceInstance{Service: "svc", Port: 1000 + i, Name: "x"})
+	}
+	many = append(many, MDNSServiceInstance{Service: "svc", Port: 1000, Name: "x"})
+	merged := MergeMDNSServices(nil, many)
+	if len(merged) != 32 {
+		t.Errorf("merged len = %d, want 32", len(merged))
+	}
+	dup := MergeMDNSServices([]MDNSServiceInstance{{Service: "ssh", Port: 22, Name: "a"}}, []MDNSServiceInstance{{Service: "SSH", Port: 22, Name: "A"}})
+	if len(dup) != 1 {
+		t.Errorf("dedupe failed: %+v", dup)
+	}
+	if got := MergeMDNSServices(nil, nil); got != nil {
+		t.Errorf("empty merge = %+v, want nil", got)
+	}
+}

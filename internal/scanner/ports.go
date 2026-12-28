@@ -116,7 +116,22 @@ func MergePortListsOrdered(lists ...[]int) []int {
 // more with force when the scan finishes. Callers must not mutate the snapshot
 // slice.
 func FullPortScan(ctx context.Context, ip string, timeout time.Duration, workers int, onProgress func(done, total int, open []int)) []int {
+	return scanPortRange(ctx, ip, 1, FullScanPorts, timeout, workers, onProgress)
+}
+
+// scanPortRange is the shared implementation of FullPortScan: TCP connect on
+// ports [from, to] with bounded concurrency and throttled progress callbacks.
+func scanPortRange(ctx context.Context, ip string, from, to int, timeout time.Duration, workers int, onProgress func(done, total int, open []int)) []int {
 	if _, ok := ParseIdentityIP(ip); !ok {
+		return []int{}
+	}
+	if from < 1 {
+		from = 1
+	}
+	if to > 65535 {
+		to = 65535
+	}
+	if from > to {
 		return []int{}
 	}
 	if timeout <= 0 {
@@ -125,10 +140,10 @@ func FullPortScan(ctx context.Context, ip string, timeout time.Duration, workers
 	if workers <= 0 {
 		workers = 512
 	}
-	if workers > FullScanPorts {
-		workers = FullScanPorts
+	if workers > to-from+1 {
+		workers = to - from + 1
 	}
-	const total = FullScanPorts
+	total := to - from + 1
 
 	var next atomic.Int32
 	var done atomic.Int32
@@ -165,8 +180,8 @@ func FullPortScan(ctx context.Context, ip string, timeout time.Duration, workers
 				if ctx.Err() != nil {
 					return
 				}
-				p := int(next.Add(1))
-				if p > total {
+				p := from + int(next.Add(1)) - 1
+				if p > to {
 					return
 				}
 				conn, err := d.DialContext(ctx, "tcp4", net.JoinHostPort(ip, strconv.Itoa(p)))

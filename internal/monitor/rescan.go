@@ -53,7 +53,7 @@ var DefaultTailnetProbePorts = []int{
 var (
 	ErrRescanRunning        = errors.New("服务扫描正在进行中")
 	ErrRescanFullSingleLAN  = errors.New("全端口扫描仅支持单台局域网设备（需指定 device_id）")
-	ErrRescanFullLANOnly    = errors.New("全端口扫描仅支持局域网设备")
+	ErrRescanFullLANOnly    = errors.New("全端口扫描仅支持单台局域网设备（需指定 device_id）")
 	ErrRescanFullNoPorts    = errors.New("全端口扫描不支持自定义 ports")
 	ErrRescanInvalidScope   = errors.New("无效的 scope（可选 lan、tailnet 或 all）")
 	ErrRescanInvalidMode    = errors.New("无效的 mode（可选 quick 或 full）")
@@ -164,6 +164,7 @@ func (s *Service) effectiveTailnetPorts(ctx context.Context, extra ...string) []
 // requests. Callers (the API) validate device existence before calling.
 func (s *Service) StartRescan(ctx context.Context, req RescanRequest) (RescanResponse, error) {
 	scope := req.Scope
+	scopeExplicit := scope != ""
 	if scope == "" {
 		scope = "lan"
 	}
@@ -265,6 +266,8 @@ func (s *Service) StartRescan(ctx context.Context, req RescanRequest) (RescanRes
 	}
 	if mode == "full" && fullDevice != nil {
 		scope = "lan"
+	} else if req.DeviceID != nil && !scopeExplicit && len(targets) == 1 && targets[0].IsTailnet() {
+		scope = "tailnet"
 	}
 
 	// Atomically claim the single rescan slot.
