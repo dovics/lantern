@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/dovics/lantern/internal/scanner"
@@ -175,5 +176,150 @@ func TestSelectInitialTargets(t *testing.T) {
 	noFlag := []scanner.Device{{ID: 20, IP: "192.168.1.1", Type: scanner.TypeRouter, Online: true}}
 	if ids := selectInitialTargets(noFlag, "192.168.1.1", 8); len(ids) != 1 || ids[0] != 20 {
 		t.Fatalf("gateway by IP: %v", ids)
+	}
+}
+
+func TestDeriveServicesExtendedKinds(t *testing.T) {
+	devices := []scanner.Device{
+		// VNC by port and by mDNS rfb instance (non-default SRV port 5905).
+		{ID: 1, IP: "192.168.1.65", Hostname: "vncbox", OpenPorts: []int{5985}, Network: "lan", MDNSServices: []scanner.MDNSServiceInstance{{Service: "rfb", Port: 5905, Name: "vncbox"}}},
+		// Windows host with SMB only: smb kind, no NAS item.
+		{ID: 2, IP: "192.168.1.66", Hostname: "win", OpenPorts: []int{139, 445, 3389}, Network: "lan"},
+		// Synology NAS: both nas (device-level) and smb (file sharing) items.
+		{ID: 3, IP: "192.168.1.67", Hostname: "synology", Type: scanner.TypeNAS, OpenPorts: []int{5000, 5001, 445}, Network: "lan"},
+		// RTSP camera via 554 and ONVIF mDNS instance.
+		{ID: 4, IP: "192.168.1.68", Hostname: "cam", OpenPorts: []int{554, 8554}, Network: "lan", MDNSServices: []scanner.MDNSServiceInstance{{Service: "onvif", Port: 8080}}},
+		// Ollama on 11434.
+		{ID: 5, IP: "192.168.1.69", Hostname: "gpu", OpenPorts: []int{11434}, Network: "lan"},
+		// Ollama by HTTP header only.
+		{ID: 6, IP: "192.168.1.72", Hostname: "llm", OpenPorts: []int{8080}, HTTPTitle: "Ollama", HTTPPort: 8080, Network: "lan"},
+		// Apple companion-link/asquic mDNS: apple item, NOT iot.
+		{ID: 7, IP: "192.168.1.73", Hostname: "ipad", Services: []string{"companion-link", "asquic"}, MDNSServices: []scanner.MDNSServiceInstance{{Service: "companion-link", Port: 49152, Name: "ipad"}, {Service: "asquic", Port: 443, Name: "ipad"}}, Network: "lan"},
+		// HomeKit stays iot, separate from apple.
+		{ID: 8, IP: "192.168.1.74", Hostname: "homebridge", Services: []string{"homekit", "hap"}, Network: "lan"},
+		// mDNS instances with SRV ports without open_ports: ssh, smb, http, ipp.
+		{ID: 9, IP: "192.168.1.75", Hostname: "pi", Network: "lan", MDNSServices: []scanner.MDNSServiceInstance{
+			{Service: "ssh", Port: 2222, Name: "pi"}, {Service: "http", Port: 80, Name: "pi"},
+			{Service: "smb", Port: 445, Name: "pi"}, {Service: "ipp", Port: 631, Name: "pi"},
+			{Service: "googlecast", Port: 8009, Name: "pi"},
+		}},
+		// Unrecognized mDNS service only: no catalog item noise.
+		{ID: 10, IP: "192.168.1.78", Hostname: "mystery", MDNSServices: []scanner.MDNSServiceInstance{{Service: "weird-svc", Port: 1234, Name: "x"}}, Network: "lan"},
+	}
+	got := DeriveServices(devices, "")
+	find := func(dev int64, kind string) *ServiceItem {
+		for i := range got {
+			if got[i].DeviceID == dev && got[i].Kind == kind {
+				return &got[i]
+			}
+		}
+		return nil
+	}
+	urlOf := func(it *ServiceItem) string {
+		if it == nil || it.URL == nil {
+			return ""
+		}
+		return *it.URL
+	}
+	must := func(dev int64, kind, wantURL string, wantPorts ...int) *ServiceItem {
+		t.Helper()
+		it := find(dev, kind)
+		if it == nil {
+			t.Errorf("device %d: missing kind %s", dev, kind)
+			return nil
+		}
+		if gotURL := urlOf(it); gotURL != wantURL {
+			t.Errorf("device %d %s url = %q, want %q", dev, kind, gotURL, wantURL)
+		}
+		if len(wantPorts) > 0 {
+			if len(it.Ports) != len(wantPorts) {
+				t.Errorf("device %d %s ports = %v, want %v", dev, kind, it.Ports, wantPorts)
+			} else {
+				for i := range wantPorts {
+					if it.Ports[i] != wantPorts[i] {
+						t.Errorf("device %d %s ports = %v, want %v", dev, kind, it.Ports, wantPorts)
+						break
+					}
+				}
+			}
+		}
+		if it.Label == "" || it.Reason == "" || it.Protocol == "" || it.Confidence <= 0 {
+			t.Errorf("device %d %s incomplete metadata: %+v", dev, kind, *it)
+		}
+		return it
+	}
+
+	// 1: VNC from mDNS rfb SRV port.
+	vnc := must(1, KindVNC, "vnc://192.168.1.65:5905", 5905)
+	if vnc != nil && (vnc.Label != "VNC 远程桌面" || vnc.Protocol != "vnc") {
+		t.Errorf("vnc meta = %+v", *vnc)
+	}
+	// 2: plain Windows SMB host -> smb, no nas.
+	smb2 := must(2, KindSMB, "smb://192.168.1.66/", 139, 445)
+	if smb2 != nil && (smb2.Label != "SMB/文件共享" || smb2.Protocol != "smb") {
+		t.Errorf("smb meta = %+v", *smb2)
+	}
+	if find(2, KindNAS) != nil {
+		t.Errorf("plain SMB host should not be NAS: %+v", *find(2, KindNAS))
+	}
+	// 3: Synology keeps both nas and smb.
+	must(3, KindNAS, "https://192.168.1.67:5001/", 445, 5000, 5001)
+	must(3, KindSMB, "smb://192.168.1.67/", 445)
+	// 4: camera with 554 (primary URL) and 8554 merged, mdns onvif port merged too.
+	cam := must(4, KindCamera, "rtsp://192.168.1.68:554/", 554, 8080, 8554)
+	if cam != nil && (cam.Label != "摄像头/RTSP 视频流" || cam.Protocol != "rtsp") {
+		t.Errorf("camera meta = %+v", *cam)
+	}
+	// 5 & 6: Ollama by port / by HTTP header.
+	oll := must(5, KindOllama, "http://192.168.1.69:11434/", 11434)
+	if oll != nil && oll.Label != "Ollama (本地大模型)" {
+		t.Errorf("ollama meta = %+v", *oll)
+	}
+	must(6, KindOllama, "http://192.168.1.72:11434/")
+	// 7: Apple services -> apple kind, not iot.
+	apple := must(7, KindApple, "")
+	if apple != nil {
+		if apple.Protocol != "mdns" || !strings.Contains(apple.Label, "companion-link") {
+			t.Errorf("apple meta = %+v", *apple)
+		}
+		if len(apple.Ports) == 0 || apple.Ports[0] != 443 && apple.Ports[0] != 49152 {
+			t.Errorf("apple ports = %v", apple.Ports)
+		}
+	}
+	if find(7, KindIoT) != nil {
+		t.Errorf("Apple device should not produce iot item: %+v", *find(7, KindIoT))
+	}
+	// 8: HomeKit stays iot.
+	must(8, KindIoT, "")
+	// 9: mDNS instance ports surface without open_ports.
+	ssh := must(9, KindSSH, "ssh://192.168.1.75:2222/", 2222)
+	if ssh != nil && ssh.Source != "service" {
+		t.Errorf("ssh source = %q", ssh.Source)
+	}
+	must(9, KindSMB, "smb://192.168.1.75/", 445)
+	web := must(9, KindWeb, "http://192.168.1.75:80/", 80)
+	if web != nil && web.Source != "service" {
+		t.Errorf("web source = %q", web.Source)
+	}
+	must(9, KindPrinter, "http://192.168.1.75:631/", 631)
+	must(9, KindIoT, "")
+	// 10: unknown mDNS service does not create catalog noise.
+	if items := deriveDevice(devices[9], ""); len(items) != 0 {
+		t.Errorf("mystery device items = %+v, want none", items)
+	}
+	// covered ports no longer leak into "other".
+	for _, p := range []int{554, 8554, 5900, 5901, 11434, 139, 88} {
+		d := scanner.Device{ID: 50, IP: "10.0.0.50", OpenPorts: []int{p}, Network: "lan"}
+		for _, it := range deriveDevice(d, "") {
+			if it.Kind == KindOther {
+				t.Errorf("port %d leaked into other: %+v", p, it)
+			}
+		}
+	}
+	// 11434 is covered by ollama, not web/other.
+	for _, it := range deriveDevice(scanner.Device{ID: 51, IP: "10.0.0.51", OpenPorts: []int{11434}, Network: "lan"}, "") {
+		if it.Kind == KindWeb || it.Kind == KindOther {
+			t.Errorf("11434 produced %s: %+v", it.Kind, it)
+		}
 	}
 }

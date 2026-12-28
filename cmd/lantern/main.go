@@ -136,6 +136,7 @@ func run() error {
 		TailnetDisabled:       tsOpts.disabled,
 		TailnetDisabledReason: tsOpts.reason,
 		Security:              securitySvc,
+		FingerprintPorts:      cfg.FingerprintPorts,
 	})
 	if err != nil {
 		return err

@@ -51,14 +51,79 @@ var MDNSServiceTypes = []string{
 
 // MDNSSighting is one device-level finding derived from mDNS traffic.
 type MDNSSighting struct {
-	IP           string     `json:"ip"`
-	Hostname     string     `json:"hostname,omitempty"`
-	HostnameHint string     `json:"hostname_hint,omitempty"`
-	Vendor       string     `json:"vendor,omitempty"`
-	Model        string     `json:"model,omitempty"`
-	Services     []string   `json:"services,omitempty"`
-	Type         DeviceType `json:"type,omitempty"`
-	Source       string     `json:"source"` // "mdns-passive" | "mdns-query"
+	IP           string                `json:"ip"`
+	Hostname     string                `json:"hostname,omitempty"`
+	HostnameHint string                `json:"hostname_hint,omitempty"`
+	Vendor       string                `json:"vendor,omitempty"`
+	Model        string                `json:"model,omitempty"`
+	Services     []string              `json:"services,omitempty"`
+	MDNSServices []MDNSServiceInstance `json:"mdns_services,omitempty"`
+	Type         DeviceType            `json:"type,omitempty"`
+	Source       string                `json:"source"` // "mdns-passive" | "mdns-query"
+}
+
+// maxMDNSServiceInstances caps the deduplicated instance list stored per device.
+const maxMDNSServiceInstances = 32
+
+// MergeMDNSServices returns the union of existing and added service instances
+// de-duplicated by (service, port, name) and capped at maxMDNSServiceInstances.
+// Order is stable: existing entries first, then new ones in arrival order.
+func MergeMDNSServices(existing, added []MDNSServiceInstance) []MDNSServiceInstance {
+	if len(existing) == 0 && len(added) == 0 {
+		return nil
+	}
+	out := make([]MDNSServiceInstance, 0, len(existing)+len(added))
+	seen := map[string]bool{}
+	add := func(list []MDNSServiceInstance) {
+		for _, it := range list {
+			svc := strings.ToLower(strings.TrimSpace(it.Service))
+			name := strings.TrimSpace(it.Name)
+			if svc == "" && name == "" {
+				continue
+			}
+			port := it.Port
+			if port < 0 || port > 65535 {
+				port = 0
+			}
+			key := fmt.Sprintf("%s|%d|%s", svc, port, strings.ToLower(name))
+			if seen[key] {
+				continue
+			}
+			if len(out) >= maxMDNSServiceInstances {
+				return
+			}
+			seen[key] = true
+			out = append(out, MDNSServiceInstance{Service: svc, Port: port, Name: name})
+		}
+	}
+	add(existing)
+	add(added)
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// instanceDisplayName returns the human-readable first label of a DNS-SD
+// instance name ("Living Room._airplay._tcp.local" -> "Living Room").
+func instanceDisplayName(instance string) string {
+	s := strings.TrimSuffix(strings.TrimSpace(instance), ".")
+	if s == "" {
+		return ""
+	}
+	if i := strings.IndexByte(s, '.'); i > 0 {
+		s = s[:i]
+	}
+	return strings.TrimSpace(s)
+}
+
+// serviceInstanceFrom builds a service instance from an SRV owner name and port.
+func serviceInstanceFrom(instanceName string, port uint16) MDNSServiceInstance {
+	label := ServiceLabel(ServiceTypeFromInstance(instanceName))
+	if label == "" {
+		return MDNSServiceInstance{}
+	}
+	return MDNSServiceInstance{Service: label, Port: int(port), Name: instanceDisplayName(instanceName)}
 }
 
 // MDNS implements passive mDNS listening and active DNS-SD queries on the LAN
@@ -84,6 +149,9 @@ type MDNS struct {
 	hostVendor   map[string]string   // lower-case host name -> vendor from TXT (e.g. "Apple")
 	instModel    map[string]string   // lower-case instance name -> model from TXT (before SRV)
 	instVendor   map[string]string   // lower-case instance name -> vendor from TXT
+	// hostInstances maps lower-case SRV target host name -> service instances
+	// (service label + SRV port + instance name) announced for that host.
+	hostInstances map[string][]MDNSServiceInstance
 }
 
 type srvCache struct {
@@ -94,14 +162,15 @@ type srvCache struct {
 // NewMDNS creates an mDNS component for the interface. Call Start to bind.
 func NewMDNS(info InterfaceInfo) *MDNS {
 	return &MDNS{
-		Info:         info,
-		instance:     map[string]srvCache{},
-		hostIPv4:     map[string]string{},
-		hostServices: map[string][]string{},
-		hostModel:    map[string]string{},
-		hostVendor:   map[string]string{},
-		instModel:    map[string]string{},
-		instVendor:   map[string]string{},
+		Info:          info,
+		instance:      map[string]srvCache{},
+		hostIPv4:      map[string]string{},
+		hostServices:  map[string][]string{},
+		hostModel:     map[string]string{},
+		hostVendor:    map[string]string{},
+		instModel:     map[string]string{},
+		instVendor:    map[string]string{},
+		hostInstances: map[string][]MDNSServiceInstance{},
 	}
 }
 
@@ -235,11 +304,12 @@ func isServiceHostName(name string) bool {
 // for the source IP and for other IPs resolved via records.
 func (m *MDNS) ingest(msg *MDNSMessage, srcIP, source string) []MDNSSighting {
 	type agg struct {
-		hostname string
-		hint     string
-		model    string
-		vendor   string
-		services []string
+		hostname  string
+		hint      string
+		model     string
+		vendor    string
+		services  []string
+		instances []MDNSServiceInstance
 	}
 	byIP := map[string]*agg{}
 	get := func(ip string) *agg {
@@ -256,6 +326,21 @@ func (m *MDNS) ingest(msg *MDNSMessage, srcIP, source string) []MDNSSighting {
 		}
 		a := get(ip)
 		a.services = MergeServices(a.services, []string{label})
+	}
+	addInst := func(ip string, inst MDNSServiceInstance) {
+		if ip == "" || (inst.Service == "" && inst.Name == "") {
+			return
+		}
+		a := get(ip)
+		a.instances = MergeMDNSServices(a.instances, []MDNSServiceInstance{inst})
+	}
+	addHostInstances := func(ip, host string) {
+		if ip == "" || host == "" {
+			return
+		}
+		for _, inst := range m.hostInstances[host] {
+			addInst(ip, inst)
+		}
 	}
 	setHost := func(ip, name string) {
 		name = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), ".")
@@ -283,6 +368,13 @@ func (m *MDNS) ingest(msg *MDNSMessage, srcIP, source string) []MDNSSighting {
 				continue
 			}
 			m.instance[rec.Name] = srvCache{Target: rec.SRV.Target, Port: rec.SRV.Port}
+			inst := serviceInstanceFrom(rec.Name, rec.SRV.Port)
+			if inst.Service != "" {
+				m.hostInstances[rec.SRV.Target] = MergeMDNSServices(m.hostInstances[rec.SRV.Target], []MDNSServiceInstance{inst})
+				if ip := m.hostIPv4[rec.SRV.Target]; ip != "" {
+					addInst(ip, inst)
+				}
+			}
 			if mdl := m.instModel[rec.Name]; mdl != "" && m.hostModel[rec.SRV.Target] == "" {
 				m.hostModel[rec.SRV.Target] = mdl
 			}
@@ -324,6 +416,9 @@ func (m *MDNS) ingest(msg *MDNSMessage, srcIP, source string) []MDNSSighting {
 			if c, ok := m.instance[inst]; ok {
 				if ip := m.hostIPv4[c.Target]; ip != "" {
 					addSvc(ip, svcLabel)
+					if si := serviceInstanceFrom(inst, c.Port); si.Service != "" {
+						addInst(ip, si)
+					}
 					setHost(ip, c.Target)
 					if mdl := m.hostModel[c.Target]; mdl != "" {
 						a := get(ip)
@@ -341,6 +436,7 @@ func (m *MDNS) ingest(msg *MDNSMessage, srcIP, source string) []MDNSSighting {
 			for _, s := range m.hostServices[rec.Name] {
 				addSvc(rec.A, s)
 			}
+			addHostInstances(rec.A, rec.Name)
 			if mdl := m.hostModel[rec.Name]; mdl != "" {
 				a := get(rec.A)
 				if a.model == "" {
@@ -394,6 +490,9 @@ func (m *MDNS) ingest(msg *MDNSMessage, srcIP, source string) []MDNSSighting {
 				m.hostServices[c.Target] = MergeServices(m.hostServices[c.Target], []string{svcLabel})
 				if ip := m.hostIPv4[c.Target]; ip != "" {
 					addSvc(ip, svcLabel)
+					if si := serviceInstanceFrom(rec.Name, c.Port); si.Service != "" {
+						addInst(ip, si)
+					}
 					setHost(ip, c.Target)
 					if model != "" {
 						a := get(ip)
@@ -421,10 +520,10 @@ func (m *MDNS) ingest(msg *MDNSMessage, srcIP, source string) []MDNSSighting {
 
 	out := make([]MDNSSighting, 0, len(byIP))
 	for ip, a := range byIP {
-		if ip == "" || (a.hostname == "" && a.hint == "" && a.model == "" && a.vendor == "" && len(a.services) == 0 && ip != srcIP) {
+		if ip == "" || (a.hostname == "" && a.hint == "" && a.model == "" && a.vendor == "" && len(a.services) == 0 && len(a.instances) == 0 && ip != srcIP) {
 			continue
 		}
-		out = append(out, MDNSSighting{IP: ip, Hostname: a.hostname, HostnameHint: a.hint, Vendor: a.vendor, Model: a.model, Services: a.services, Source: source})
+		out = append(out, MDNSSighting{IP: ip, Hostname: a.hostname, HostnameHint: a.hint, Vendor: a.vendor, Model: a.model, Services: a.services, MDNSServices: a.instances, Source: source})
 	}
 	return out
 }
@@ -496,6 +595,7 @@ func (m *MDNS) QueryWithReverse(ctx context.Context, window time.Duration, rever
 			cur.Vendor = s.Vendor
 		}
 		cur.Services = MergeServices(cur.Services, s.Services)
+		cur.MDNSServices = MergeMDNSServices(cur.MDNSServices, s.MDNSServices)
 	}
 
 	deadline := time.Now().Add(window)
@@ -587,7 +687,7 @@ func (m *MDNS) QueryWithReverse(ctx context.Context, window time.Duration, rever
 
 	out := make([]MDNSSighting, 0, len(coll.byIP))
 	for _, s := range coll.byIP {
-		if s.Hostname == "" && s.HostnameHint == "" && s.Model == "" && s.Vendor == "" && len(s.Services) == 0 {
+		if s.Hostname == "" && s.HostnameHint == "" && s.Model == "" && s.Vendor == "" && len(s.Services) == 0 && len(s.MDNSServices) == 0 {
 			continue
 		}
 		out = append(out, *s)
@@ -738,6 +838,7 @@ func (m *MDNS) UnicastQuery(ctx context.Context, ips []string, window time.Durat
 			cur.Vendor = s.Vendor
 		}
 		cur.Services = MergeServices(cur.Services, s.Services)
+		cur.MDNSServices = MergeMDNSServices(cur.MDNSServices, s.MDNSServices)
 	}
 
 	deadline := time.Now().Add(window)
@@ -796,7 +897,7 @@ func (m *MDNS) UnicastQuery(ctx context.Context, ips []string, window time.Durat
 	}
 	out := make([]MDNSSighting, 0, len(coll.byIP))
 	for _, s := range coll.byIP {
-		if s.Hostname == "" && s.HostnameHint == "" && s.Model == "" && s.Vendor == "" && len(s.Services) == 0 {
+		if s.Hostname == "" && s.HostnameHint == "" && s.Model == "" && s.Vendor == "" && len(s.Services) == 0 && len(s.MDNSServices) == 0 {
 			continue
 		}
 		out = append(out, *s)

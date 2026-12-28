@@ -14,8 +14,8 @@ import (
 )
 
 // Event is the JSON payload pushed to SSE subscribers. Type is one of
-// "notification", "device", "scan", "public_ip", "upnp", "metrics",
-// "security", "layout" or "heartbeat".
+// "notification", "device", "scan", "service_scan", "public_ip", "upnp",
+// "metrics", "security", "layout" or "heartbeat".
 type Event struct {
 	Type    string `json:"type"`
 	Payload any    `json:"payload,omitempty"`
@@ -27,12 +27,16 @@ const (
 	EventNotification = "notification"
 	EventDevice       = "device"
 	EventScan         = "scan"
-	EventPublicIP     = "public_ip"
-	EventUPnP         = "upnp"
-	EventMetrics      = "metrics"
-	EventSecurity     = "security"
-	EventLayout       = "layout"
-	EventHeartbeat    = "heartbeat"
+	// EventServiceScan reports on-demand service rescan progress
+	// (POST /api/services/rescan): start, per-device switch, throttled full
+	// port scan progress and the final done event with per-device results.
+	EventServiceScan = "service_scan"
+	EventPublicIP    = "public_ip"
+	EventUPnP        = "upnp"
+	EventMetrics     = "metrics"
+	EventSecurity    = "security"
+	EventLayout      = "layout"
+	EventHeartbeat   = "heartbeat"
 )
 
 // Center is the notification service. It is safe for concurrent use.

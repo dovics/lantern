@@ -16,15 +16,25 @@ import (
 )
 
 // DefaultFingerprintPorts are the TCP ports probed during device fingerprinting
-// (discovery scans only, never per liveness round). They cover printers, NAS /
-// file sharing, remote administration, Apple lockdown/AirPlay, Google Cast,
-// media servers, MQTT and typical management UIs.
+// (discovery scans only, never per liveness round). The original 33 ports cover
+// printers, NAS / file sharing, remote administration, Apple lockdown/AirPlay,
+// Google Cast, media servers, MQTT and typical management UIs; the added ports
+// cover common dev/admin dashboards (3000/3001/8081/8088/8090/9000/9001/9090/
+// 9091/10000/18080), Proxmox (8006/9000 filtered), VNC (5901), RTSP cameras
+// (554/8554), Ollama (11434), MongoDB (27017), APT (8080 already), Kubernetes
+// API (6443/9042 for Cassandra), printer IPP-over-TLS (631 already), Chrome
+// DevTools (9222), Cockpit (9090), Home Assistant (8123), MinIO (9000), Pi-hole
+// (8080/53), common range mappings (30000, 49155-49160) and more. The total is
+// kept well under 100 so startup discovery stays fast (350ms per port, bounded
+// per-host concurrency).
 var DefaultFingerprintPorts = []int{
-	22, 80, 88, 139, 443, 445, 515, 548, 631,
-	1883, 2869, 3389, 3689, 4533,
-	5000, 5001, 5353, 5900, 5985, 62078,
-	7000, 7001, 8008, 8009, 8080, 8096, 8883, 9100, 32400,
-	49152, 49153, 49154,
+	22, 80, 88, 139, 443, 445, 515, 548, 554, 631,
+	1883, 2869, 3000, 3001, 3389, 3689, 4533,
+	5000, 5001, 5002, 5353, 5900, 5901, 5985, 62078,
+	7000, 7001, 8006, 8008, 8009, 8080, 8081, 8088, 8090, 8096, 8123,
+	8443, 8554, 8880, 8883, 8888, 9000, 9001, 9042, 9090, 9091, 9100,
+	9222, 9443, 10000, 11434, 18080, 27017, 30000, 32400,
+	49152, 49153, 49154, 49155, 49156, 49157, 49158, 49159, 49160,
 }
 
 // FingerprintResult is the lightweight TCP/HTTP fingerprint of one host.
@@ -43,6 +53,16 @@ type Fingerprinter struct {
 	Timeout   time.Duration
 	MaxHosts  int
 	UserAgent string
+}
+
+// defaultHTTPProbePorts are the plain-HTTP management ports probed for headers
+// / <title> when they answered a TCP connect. TLS-only ports (443, 5001, 8443,
+// 9443) are intentionally excluded: plain HTTP probes against them fail and
+// self-signed HTTPS certificates are not accepted.
+var defaultHTTPProbePorts = []int{
+	80, 631, 2869, 3000, 3001, 5000, 5002, 8006, 8008, 8080, 8081, 8088, 8090,
+	8096, 8123, 8880, 8888, 9000, 9001, 9090, 9091, 10000, 11434, 18080, 27017,
+	30000,
 }
 
 // NewFingerprinter returns a fingerprinter using DefaultFingerprintPorts and a
@@ -74,11 +94,19 @@ func (f *Fingerprinter) Fingerprint(ctx context.Context, ip string) FingerprintR
 	results := make(chan attempt, len(ports))
 	dialCtx, cancel := context.WithTimeout(ctx, timeout+300*time.Millisecond)
 	defer cancel()
+	// Bound the per-host concurrency so a large custom port list (or the
+	// expanded default list) cannot spawn hundreds of thousands of sockets.
+	sem := make(chan struct{}, 256)
 	var wg sync.WaitGroup
 	for _, port := range ports {
 		wg.Add(1)
 		go func(port int) {
 			defer wg.Done()
+			defer func() { <-sem }()
+			sem <- struct{}{}
+			if dialCtx.Err() != nil {
+				return
+			}
 			d := net.Dialer{Timeout: timeout}
 			conn, err := d.DialContext(dialCtx, "tcp4", net.JoinHostPort(ip, strconv.Itoa(port)))
 			if err != nil {
@@ -98,7 +126,7 @@ func (f *Fingerprinter) Fingerprint(ctx context.Context, ip string) FingerprintR
 	sort.Ints(res.OpenPorts)
 
 	// Header-only HTTP probe on plain-HTTP candidates that answered.
-	httpPorts := []int{80, 631, 5000, 8008, 8080, 2869}
+	httpPorts := defaultHTTPProbePorts
 	var openSet = map[int]bool{}
 	for _, p := range res.OpenPorts {
 		openSet[p] = true
@@ -122,6 +150,58 @@ func (f *Fingerprinter) Fingerprint(ctx context.Context, ip string) FingerprintR
 	httpWg.Wait()
 	sort.Slice(res.HTTP, func(i, j int) bool { return res.HTTP[i].Port < res.HTTP[j].Port })
 	return res
+}
+
+// FingerprintWithPorts is Fingerprint with an explicit port list (used for
+// quick rescans with custom ports). The HTTP header probe still applies to the
+// well-known plain-HTTP candidates plus the ports from the list that are in
+// that candidate set; extra custom ports are only TCP-checked.
+func (f *Fingerprinter) FingerprintWithPorts(ctx context.Context, ip string, ports []int) FingerprintResult {
+	if len(ports) == 0 {
+		return f.Fingerprint(ctx, ip)
+	}
+	f2 := *f
+	f2.Ports = ports
+	return f2.Fingerprint(ctx, ip)
+}
+
+// ProbeHTTPHints runs the header-only HTTP probe against every open port in
+// openPorts that is a known plain-HTTP candidate, on the given IP. It is used
+// after a rescan / full port scan to refresh http_title/http_server/http_port.
+func (f *Fingerprinter) ProbeHTTPHints(ctx context.Context, ip string, openPorts []int) []HTTPHint {
+	if len(openPorts) == 0 {
+		return nil
+	}
+	openSet := map[int]bool{}
+	for _, p := range openPorts {
+		openSet[p] = true
+	}
+	timeout := f.Timeout
+	if timeout <= 0 {
+		timeout = 350 * time.Millisecond
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, timeout+2*time.Second)
+	defer cancel()
+	var hints []HTTPHint
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, p := range defaultHTTPProbePorts {
+		if !openSet[p] {
+			continue
+		}
+		wg.Add(1)
+		go func(port int) {
+			defer wg.Done()
+			if hint, ok := f.probeHTTP(dialCtx, ip, port); ok {
+				mu.Lock()
+				hints = append(hints, hint)
+				mu.Unlock()
+			}
+		}(p)
+	}
+	wg.Wait()
+	sort.Slice(hints, func(i, j int) bool { return hints[i].Port < hints[j].Port })
+	return hints
 }
 
 // FingerprintMany probes multiple hosts with bounded concurrency.

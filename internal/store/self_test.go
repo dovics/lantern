@@ -362,7 +362,7 @@ func TestMigration0012UpgradesV11DBWithData(t *testing.T) {
 	if _, err := st.DB().Exec(`PRAGMA foreign_keys = ON`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.DB().Exec(`DELETE FROM schema_migrations WHERE version = 12`); err != nil {
+	if _, err := st.DB().Exec(`DELETE FROM schema_migrations WHERE version IN (12, 13)`); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Close(); err != nil {
@@ -378,8 +378,8 @@ func TestMigration0012UpgradesV11DBWithData(t *testing.T) {
 	if err := st2.DB().QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 12 {
-		t.Fatalf("schema version = %d, want 12", version)
+	if version != 13 {
+		t.Fatalf("schema version = %d, want 13", version)
 	}
 	// Existing rows default is_self = 0 and keep their data.
 	gotReal, err := st2.GetDevice(ctx, realIPad.ID)

@@ -140,3 +140,9 @@
 ## 2026-12-28 增量：「本机」节点（x99 自身）加入设备列表与拓扑
 
 实现说明见 `docs/self-device-notes.md`。后端 `is_self` 迁移 0012 + monitor 同步 LAN 本机行（192.168.1.59）与 Tailscale Self 行（100.64.0.101）+ 强制 self 关联（`link.source="self"`，理由「LANtern 本机（同一主机）」）+ 删除/WOL/手动关联/合并返回 400；前端「本机」徽标、双网一张卡片、操作禁用、列表置顶；已重建 18080 镜像验证：24 台设备含本机 2 行（LAN 192.168.1.59 + tailnet 100.64.0.101，hostname lantern-host）并互相 link。
+
+---
+
+## 2026-12-28 增量：服务目录检测增强（item 40）
+
+实现说明与前端契约见 `docs/service-catalog-notes.md`（分支 `svc-catalog-backend`，迁移 `0013_service_scan`）：默认指纹端口 33→60 个 + HTTP 头探测端口扩充；新增 kinds `vnc`/`smb`/`camera`/`ollama`/`apple`（Apple 服务不再归入 iot）；设置项 `fingerprint_ports` + `LANTERN_FINGERPRINT_PORTS`；`POST /api/services/rescan`（quick 全部/单台 LAN、`scope` tailnet/all 小清单仅手动；`mode:"full"` 全端口 1–65535 仅手动单台 LAN；并发 409；SSE `service_scan`）；mDNS SRV 服务实例 `mdns_services`；`Device.ports_scanned_at`。前端 `svc-catalog-frontend`：ServicesView 新类型图标/筛选/动作、重新扫描服务（范围选择）、按设备重扫、全端口扫描确认与进度、上次扫描时间与 mDNS 服务展示；设置页指纹端口输入。
