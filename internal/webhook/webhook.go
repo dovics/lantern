@@ -147,13 +147,13 @@ func MapEvent(ev notify.Event) []MappedEvent {
 		reason, _ := payloadMap["reason"].(string)
 		data := map[string]any{"id": payloadMap["id"], "online": payloadMap["online"], "reason": reason}
 		if d, ok := dev.(map[string]any); ok {
-			for _, k := range []string{"id", "mac", "ip", "hostname", "name", "network", "is_gateway", "type"} {
+			for _, k := range []string{"id", "mac", "ip", "hostname", "name", "network", "is_gateway", "is_self", "type"} {
 				if v, exists := d[k]; exists {
 					data[k] = v
 				}
 			}
 		} else if dm, err := toMap(dev); err == nil {
-			for _, k := range []string{"id", "mac", "ip", "hostname", "name", "network", "is_gateway", "type"} {
+			for _, k := range []string{"id", "mac", "ip", "hostname", "name", "network", "is_gateway", "is_self", "type"} {
 				if v, exists := dm[k]; exists {
 					data[k] = v
 				}

@@ -343,3 +343,40 @@ func TestManualAndBlockedHandling(t *testing.T) {
 		}
 	}
 }
+
+func TestSelfDevicesNeverMerge(t *testing.T) {
+	// The self LAN row has a real MAC and the host's name; it must never be a
+	// merge core or candidate even if an Apple random-MAC device shares its
+	// hostname/model/services.
+	self := Device{
+		ID: 50, Network: "lan", MAC: "00:fa:00:00:00:01", IP: "192.168.1.59",
+		Hostname: "myipad", Vendor: "LANtern 本机", Model: "J617AP",
+		Services: []string{"companion-link"}, Online: true, IsSelf: true, FirstSeen: 1, LastSeen: 999,
+	}
+	rand := dev(21, "02:aa:bb:cc:dd:41", "myipad", "随机 MAC", "J617AP", "companion-link")
+	selfRand := Device{
+		ID: 51, Network: "lan", MAC: "62:aa:bb:cc:dd:ee", IP: "192.168.1.65",
+		Hostname: "myipad", Vendor: "随机 MAC", Model: "J617AP",
+		Services: []string{"companion-link"}, Online: true, IsSelf: true, FirstSeen: 1, LastSeen: 999,
+	}
+	// Even a manual merge naming a self device is ignored.
+	manual := []ManualMerge{{PrimaryDeviceID: self.ID, MergedDeviceID: rand.ID}}
+	plan := Compute([]Device{self, rand, selfRand}, manual, nil)
+	if len(plan.Merges) != 0 {
+		t.Errorf("self devices merged: %+v", plan.Merges)
+	}
+	// Evaluate rejects self directly too.
+	if ev := Evaluate(self, rand); ev.OK {
+		t.Errorf("Evaluate(self, rand) = %+v, want not OK", ev)
+	}
+	if ev := Evaluate(selfRand, rand); ev.OK {
+		t.Errorf("Evaluate(selfRand, rand) = %+v, want not OK", ev)
+	}
+	// A normal real-MAC core + random follower still merges when a self device
+	// is present in the input.
+	real := dev(3, "00:03:93:00:00:01", "myipad", "Apple", "J617AP", "companion-link")
+	plan2 := Compute([]Device{self, selfRand, real, rand}, nil, nil)
+	if len(plan2.Merges) != 1 || plan2.Merges[0].PrimaryDeviceID != real.ID || plan2.Merges[0].MergedDeviceID != rand.ID {
+		t.Errorf("normal merge broken by self presence: %+v", plan2.Merges)
+	}
+}

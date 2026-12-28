@@ -49,6 +49,9 @@ type Options struct {
 	// TailnetRefresh is the tailnet status sync period (default 60s). A zero
 	// value uses the default; only Start's tailnetLoop uses it.
 	TailnetRefresh time.Duration
+	// SelfRefresh is the LAN self row ("本机") reconciliation period (default
+	// 30s). It runs independently of Tailscale availability.
+	SelfRefresh time.Duration
 	// Security, when non-nil, receives passive observations (neighbor table
 	// entries and IP↔MAC pairs from ARP/multicast/probe paths) for Phase 3
 	// ARP security detection. It never sends packets.
@@ -443,6 +446,18 @@ func (s *Service) Start(ctx context.Context) error {
 		}()
 	}
 
+	// Self row ("本机"): reconcile the LAN self row right away so it exists
+	// regardless of Tailscale availability, then periodically. It is created
+	// silently (never a new_device alert).
+	if err := s.SyncSelf(runCtx); err != nil && runCtx.Err() == nil {
+		s.log.Warn("initial self device sync failed", "err", err)
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.selfLoop(runCtx)
+	}()
+
 	// Probe loop.
 	s.wg.Add(1)
 	go func() {
@@ -465,6 +480,9 @@ func (s *Service) Start(ctx context.Context) error {
 			reason = "tailscale 未配置"
 		}
 		s.setTailnetFailure(reason, "")
+		s.tailnetSyncMu.Lock()
+		s.markSelfTailnetOffline(runCtx, reason, time.Now())
+		s.tailnetSyncMu.Unlock()
 	}
 
 	// Startup scan: enters the alert baseline first so nothing found during
@@ -965,6 +983,10 @@ func (s *Service) ingestIPServiceSighting(ctx context.Context, obs scanner.Obser
 		s.rememberPending(obs)
 		return nil
 	}
+	if match.IsSelf {
+		// Never enrich the self row via mDNS/SSDP sightings.
+		return nil
+	}
 	obs.MAC = match.MAC
 	obs.Confirmed = true
 	if match.IsGateway || ip == s.opts.Iface.Gateway {
@@ -1046,6 +1068,11 @@ func (s *Service) ingest(ctx context.Context, obs scanner.Observation, res *scan
 	var existing scanner.Device
 	exists := false
 	if d, err := s.opts.Store.GetDeviceByMAC(ctx, mac); err == nil {
+		if d.IsSelf {
+			// The LAN self row is owned by the self sync; observations of our
+			// own MAC must never create a duplicate or replay transitions.
+			return nil
+		}
 		existing = d
 		exists = true
 	} else if !errors.Is(err, store.ErrNotFound) {

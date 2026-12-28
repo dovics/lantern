@@ -747,6 +747,7 @@ func (s *Store) attachMerges(ctx context.Context, devices []scanner.Device) erro
 				ID: md.ID, Network: md.Network, IP: md.IP, MAC: md.MAC,
 				Hostname: md.Hostname, Name: md.Name, Online: md.Online,
 				OS: md.OS, Type: md.Type, Vendor: md.Vendor, Services: md.Services,
+				IsSelf:      md.IsSelf,
 				MergeSource: m.Source, MergeConfidence: m.Confidence, MergeReason: m.Reason,
 			}
 			if sum.Services == nil {
@@ -759,7 +760,7 @@ func (s *Store) attachMerges(ctx context.Context, devices []scanner.Device) erro
 					sum.LinkedTailnetDevice = &scanner.LinkedDeviceSummary{
 						ID: td.ID, Network: td.Network, IP: td.IP, MAC: td.MAC,
 						Hostname: td.Hostname, Name: td.Name, Online: td.Online,
-						OS: td.OS, Type: td.Type,
+						OS: td.OS, Type: td.Type, IsSelf: td.IsSelf,
 					}
 				}
 			}

@@ -645,8 +645,10 @@ func TestSystemTailscaleStatusWithMonitor(t *testing.T) {
 	if resp.Tailscale.SelfIP != "100.64.0.101" || resp.Tailscale.PeerCount != 2 || resp.Tailscale.OnlineCount != 1 {
 		t.Errorf("system tailscale = %+v", resp.Tailscale)
 	}
-	if resp.DeviceCount != 2 || resp.OnlineCount != 1 {
-		t.Errorf("device counts = %d/%d, want 2/1", resp.DeviceCount, resp.OnlineCount)
+	// Device rows: 2 peers + the self tailnet row (online). This monitor has
+	// no LAN interface configured, so no LAN self row is created.
+	if resp.DeviceCount != 3 || resp.OnlineCount != 2 {
+		t.Errorf("device counts = %d/%d, want 3/2", resp.DeviceCount, resp.OnlineCount)
 	}
 	if !resp.Capabilities.Tailscale.Available || resp.Capabilities.Tailscale.NodeCount != 2 ||
 		resp.Capabilities.Tailscale.Tailnet != "tail.ts.net" {
@@ -657,19 +659,27 @@ func TestSystemTailscaleStatusWithMonitor(t *testing.T) {
 		t.Errorf("degraded mismatch: %v vs %v", resp.Degraded, resp.Capabilities.Degraded)
 	}
 
-	// /api/devices includes the synced tailnet devices.
+	// /api/devices includes the synced tailnet devices plus the Tailscale Self
+	// row (is_self: true).
 	rec = doJSON(t, srv.Handler(), "GET", "/api/devices?network=tailnet", "")
 	var list struct {
 		Count   int              `json:"count"`
 		Devices []map[string]any `json:"devices"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &list)
-	if list.Count != 2 {
-		t.Fatalf("tailnet devices = %d, want 2", list.Count)
+	if list.Count != 3 {
+		t.Fatalf("tailnet devices = %d, want 3 (2 peers + self)", list.Count)
 	}
+	selfRows := 0
 	for _, d := range list.Devices {
 		if d["network"] != "tailnet" || d["os"] == "" {
 			t.Errorf("tailnet device = %+v", d)
 		}
+		if d["is_self"] == true {
+			selfRows++
+		}
+	}
+	if selfRows != 1 {
+		t.Errorf("tailnet self rows = %d, want 1", selfRows)
 	}
 }

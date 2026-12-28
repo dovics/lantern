@@ -336,11 +336,22 @@ func TestTailnetBaselineThenNewPeerAlerts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(devs) != 2 {
-		t.Fatalf("devices = %d, want 2", len(devs))
+	// 2 peers + the Tailscale Self row (本机).
+	var peerDevs []scanner.Device
+	for _, d := range devs {
+		if d.IsSelf {
+			if d.Network != scanner.NetworkTailnet || d.TailnetID != "self" || !d.Online {
+				t.Errorf("self tailnet row = %+v", d)
+			}
+			continue
+		}
+		peerDevs = append(peerDevs, d)
+	}
+	if len(peerDevs) != 2 {
+		t.Fatalf("peer devices = %d, want 2", len(peerDevs))
 	}
 	byKey := map[string]scanner.Device{}
-	for _, d := range devs {
+	for _, d := range peerDevs {
 		if d.Network != scanner.NetworkTailnet {
 			t.Errorf("device network = %q, want tailnet", d.Network)
 		}
@@ -363,12 +374,12 @@ func TestTailnetBaselineThenNewPeerAlerts(t *testing.T) {
 	if phone.Type != scanner.TypePhone {
 		t.Errorf("iOS type = %q, want phone", phone.Type)
 	}
-	// Events: seen + online per node.
+	// Events: seen + online per node (2 peers + the self tailnet row).
 	var seenEvents, onlineEvents int
 	_ = st.DB().QueryRow(`SELECT COUNT(*) FROM device_events WHERE kind='seen'`).Scan(&seenEvents)
 	_ = st.DB().QueryRow(`SELECT COUNT(*) FROM device_events WHERE kind='online'`).Scan(&onlineEvents)
-	if seenEvents != 2 || onlineEvents != 2 {
-		t.Errorf("events seen=%d online=%d, want 2/2", seenEvents, onlineEvents)
+	if seenEvents != 3 || onlineEvents != 3 {
+		t.Errorf("events seen=%d online=%d, want 3/3", seenEvents, onlineEvents)
 	}
 	// SSE device events broadcast for created online devices.
 	sawDevice := false
@@ -458,10 +469,17 @@ func TestTailnetOnlineOfflineTransitions(t *testing.T) {
 	if d.LastSeen > time.Now().Unix()+1 {
 		t.Errorf("offline last_seen = %d is in the future", d.LastSeen)
 	}
-	// Device ID preserved across transitions, no duplicate rows.
+	// Device ID preserved across transitions, no duplicate rows (ignoring the
+	// self tailnet row).
 	devs, _ := st.ListDevices(ctx)
-	if len(devs) != 1 || devs[0].ID != d.ID {
-		t.Errorf("devices after offline = %+v", devs)
+	peers := []scanner.Device{}
+	for _, dev := range devs {
+		if !dev.IsSelf {
+			peers = append(peers, dev)
+		}
+	}
+	if len(peers) != 1 || peers[0].ID != d.ID {
+		t.Errorf("devices after offline = %+v", peers)
 	}
 	// Offline event + SSE.
 	events, _ := st.ListDeviceEvents(ctx, d.ID, 20)
@@ -650,8 +668,14 @@ func TestTailnetPeerDisappearsMarksOffline(t *testing.T) {
 		t.Errorf("returned peer = %+v (old id %d)", n2b, n2.ID)
 	}
 	devs, _ := st.ListDevices(ctx)
-	if len(devs) != 2 {
-		t.Errorf("devices = %d, want 2", len(devs))
+	peers := 0
+	for _, dev := range devs {
+		if !dev.IsSelf {
+			peers++
+		}
+	}
+	if peers != 2 {
+		t.Errorf("peer devices = %d, want 2", peers)
 	}
 }
 

@@ -35,20 +35,30 @@ func (s *Service) recomputeLinksLocked(ctx context.Context) error {
 		return err
 	}
 	exists := make(map[int64]bool, len(devices))
+	selfIDs := make(map[int64]bool)
 	manualSet := map[[2]int64]bool{}
 	var manual []links.ManualLink
 	var blocked []links.BlockedPair
 	planInput := make([]links.Device, 0, len(devices))
 	for _, d := range devices {
 		exists[d.ID] = true
+		if d.IsSelf {
+			selfIDs[d.ID] = true
+		}
 		planInput = append(planInput, links.Device{
 			ID: d.ID, Network: d.Network, IP: d.IP, MAC: d.MAC,
 			Hostname: d.Hostname, TailnetDNSName: d.TailnetDNSName, CurAddr: d.CurAddr,
-			Online: d.Online, IsGateway: d.IsGateway, LastSeen: d.LastSeen,
+			Online: d.Online, IsGateway: d.IsGateway, IsSelf: d.IsSelf, LastSeen: d.LastSeen,
 		})
 	}
 	desired := make([]store.DeviceLink, 0, len(devices))
 	for _, l := range existing {
+		// The self pair is forced (source "self"): ignore any stale manual
+		// link/block rows that reference a self device (they cannot be
+		// created through the API anymore).
+		if selfIDs[l.LanDeviceID] || selfIDs[l.TailnetDeviceID] {
+			continue
+		}
 		if l.ManualBlocked {
 			blocked = append(blocked, links.BlockedPair{LanDeviceID: l.LanDeviceID, TailnetDeviceID: l.TailnetDeviceID})
 			continue

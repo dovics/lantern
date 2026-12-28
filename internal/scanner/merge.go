@@ -29,6 +29,8 @@ type MergeDeviceSummary struct {
 	Type     DeviceType `json:"type"`
 	Vendor   string     `json:"vendor,omitempty"`
 	Services []string   `json:"services,omitempty"`
+	// IsSelf marks the LANtern host's own record (never merged).
+	IsSelf bool `json:"is_self,omitempty"`
 
 	// Merge evidence for this member (from the device_merges row).
 	MergeSource     string `json:"merge_source,omitempty"`

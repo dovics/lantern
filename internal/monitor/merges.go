@@ -35,16 +35,20 @@ func (s *Service) recomputeMergesLocked(ctx context.Context) error {
 		return err
 	}
 	exists := make(map[int64]bool, len(devices))
+	selfIDs := make(map[int64]bool)
 	var manual []merge.ManualMerge
 	var blocked []merge.BlockedPair
 	planInput := make([]merge.Device, 0, len(devices))
 	for _, d := range devices {
 		exists[d.ID] = true
+		if d.IsSelf {
+			selfIDs[d.ID] = true
+		}
 		if d.Network == scanner.NetworkLAN {
 			planInput = append(planInput, merge.Device{
 				ID: d.ID, Network: d.Network, IP: d.IP, MAC: d.MAC,
 				Hostname: d.Hostname, Name: d.Name, Vendor: d.Vendor, Model: d.Model,
-				Services: d.Services, Online: d.Online, IsGateway: d.IsGateway,
+				Services: d.Services, Online: d.Online, IsGateway: d.IsGateway, IsSelf: d.IsSelf,
 				FirstSeen: d.FirstSeen, LastSeen: d.LastSeen,
 			})
 		}
@@ -53,6 +57,9 @@ func (s *Service) recomputeMergesLocked(ctx context.Context) error {
 	manualMerged := map[int64]bool{}
 	manualPair := map[[2]int64]bool{}
 	for _, m := range existing {
+		if selfIDs[m.PrimaryDeviceID] || selfIDs[m.MergedDeviceID] {
+			continue // self rows never participate in merges
+		}
 		if m.ManualBlocked {
 			blocked = append(blocked, merge.BlockedPair{DeviceA: m.PrimaryDeviceID, DeviceB: m.MergedDeviceID})
 			continue

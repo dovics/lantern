@@ -397,7 +397,7 @@ func selectInitialTargets(devices []scanner.Device, gatewayIP string, maxTargets
 		}
 	}
 	for _, d := range devices {
-		if d.IsTailnet() || !d.Online || d.IP == "" {
+		if d.IsTailnet() || d.IsSelf || !d.Online || d.IP == "" {
 			continue
 		}
 		if gateway != nil && d.ID == gateway.ID {
@@ -476,6 +476,9 @@ func (h *HealthService) runRound(ctx context.Context) {
 			var dev scanner.Device
 			if d, ok := devByID[t.DeviceID]; ok {
 				dev = d
+			}
+			if dev.IsSelf {
+				return // never probe the LANtern host itself
 			}
 			out, perr := h.probe(ctx, t.IP, dev, DefaultHealthPackets)
 			results[i] = result{t: t, out: out, err: perr}
@@ -695,6 +698,9 @@ func (h *HealthService) ValidateTargetSelection(ctx context.Context, deviceIDs [
 		}
 		if d.IsTailnet() {
 			return nil, h.opts.HealthMaxTargets, fmt.Errorf("设备 %d (%s) 是 tailnet 设备，仅支持局域网设备", id, d.DisplayName())
+		}
+		if d.IsSelf {
+			return nil, h.opts.HealthMaxTargets, fmt.Errorf("设备 %d (%s) 是本机设备，不支持加入健康监测目标", id, d.DisplayName())
 		}
 		if d.IP == "" {
 			return nil, h.opts.HealthMaxTargets, fmt.Errorf("设备 %d (%s) 没有 IP 地址", id, d.DisplayName())

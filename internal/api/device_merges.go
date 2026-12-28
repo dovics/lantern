@@ -108,6 +108,10 @@ func (s *Server) loadMergeEndpoints(ctx context.Context, w http.ResponseWriter, 
 		writeError(w, http.StatusBadRequest, "merged_device_id 必须是局域网设备")
 		return primary, merged, false
 	}
+	if primary.IsSelf || merged.IsSelf {
+		writeError(w, http.StatusBadRequest, "本机设备不支持合并操作")
+		return primary, merged, false
+	}
 	if primary.IsGateway || merged.IsGateway {
 		writeError(w, http.StatusBadRequest, "网关设备不允许参与设备合并")
 		return primary, merged, false
@@ -180,7 +184,8 @@ func (s *Server) handleDeviceMergeAuto(ctx context.Context, w http.ResponseWrite
 		return
 	}
 	if primaryID != 0 {
-		if _, err := s.store.GetDevice(ctx, primaryID); err != nil {
+		d, err := s.store.GetDevice(ctx, primaryID)
+		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "主设备不存在")
 				return
@@ -189,15 +194,24 @@ func (s *Server) handleDeviceMergeAuto(ctx context.Context, w http.ResponseWrite
 			writeError(w, http.StatusInternalServerError, "读取设备失败")
 			return
 		}
+		if d.IsSelf {
+			writeError(w, http.StatusBadRequest, "本机设备不支持合并操作")
+			return
+		}
 	}
 	if mergedID != 0 {
-		if _, err := s.store.GetDevice(ctx, mergedID); err != nil {
+		d, err := s.store.GetDevice(ctx, mergedID)
+		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "被合并设备不存在")
 				return
 			}
 			s.log.Error("merge auto: load merged device", "err", err)
 			writeError(w, http.StatusInternalServerError, "读取设备失败")
+			return
+		}
+		if d.IsSelf {
+			writeError(w, http.StatusBadRequest, "本机设备不支持合并操作")
 			return
 		}
 	}

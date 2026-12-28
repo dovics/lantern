@@ -35,7 +35,7 @@ func (s *Service) enrichDevices(ctx context.Context) {
 	)
 	seenIP := map[string]bool{}
 	for _, d := range devices {
-		if d.IsTailnet() || d.IP == "" || d.IP == s.opts.Iface.IP || !s.ipInSubnet(d.IP) || seenIP[d.IP] {
+		if d.IsTailnet() || d.IsSelf || d.IP == "" || d.IP == s.opts.Iface.IP || !s.ipInSubnet(d.IP) || seenIP[d.IP] {
 			continue
 		}
 		seenIP[d.IP] = true
@@ -80,7 +80,7 @@ func (s *Service) enrichDevices(ctx context.Context) {
 	}
 
 	for _, d := range devices {
-		if d.IsTailnet() || d.IP == "" || d.IP == s.opts.Iface.IP || !s.ipInSubnet(d.IP) {
+		if d.IsTailnet() || d.IsSelf || d.IP == "" || d.IP == s.opts.Iface.IP || !s.ipInSubnet(d.IP) {
 			continue
 		}
 		hostname := d.Hostname
