@@ -95,6 +95,8 @@ cd web && npm run dev                      # http://localhost:5173
 | `LANTERN_WEBHOOK_QUEUE` | `256` | webhook 异步投递队列容量（16–4096；满时丢弃事件、不阻塞主流程） |
 | `LANTERN_WEBHOOK_RETRY` | `10s,60s,300s` | 失败重试退避序列（逗号分隔；`0`/`off` 关闭重试） |
 | `LANTERN_EXPOSURE_PROBE_URL` | 空 | 可选：配置后暴露自检会 GET 该 URL（3s 超时、不跟随重定向）用于外部可达性提示；默认不发任何外网请求 |
+| `LANTERN_SESSION_TTL` | `720h` | 全站登录会话有效期（Go duration 或秒数；滑动续期；钳制 1h–8760h）；见 `docs/ssh-notes.md` |
+| `LANTERN_AUTH_RESET` | 未设置 | 设为 `1` 启动一次：清空管理员账号、会话与全部已保存 SSH 凭据（保留连接配置），用于忘记密码；启动后请移除 |
 
 ### 常用命令
 
