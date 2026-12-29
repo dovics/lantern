@@ -54,12 +54,6 @@ export function setOnUnauthorized(handler: (() => void) | null): void {
   unauthorizedHandler = handler
 }
 
-function isCsrfExempt(path: string): boolean {
-  // /api/auth/* and /api/health are public; sending the header is harmless but
-  // unnecessary. Keep it uniform for all non-GET /api/* calls per the contract.
-  return false
-}
-
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const method = (init?.method ?? 'GET').toUpperCase()
   const isMutation = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS'
@@ -72,7 +66,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       headers: {
         Accept: 'application/json',
         ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
-        ...(isMutation && !isCsrfExempt(path) ? { 'X-Lantern-Csrf': '1' } : {}),
+        ...(isMutation ? { 'X-Lantern-Csrf': '1' } : {}),
         ...extraHeaders,
       },
     })

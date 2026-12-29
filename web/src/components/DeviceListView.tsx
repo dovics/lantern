@@ -15,6 +15,7 @@ import {
   Search,
   Split,
   Tag,
+  Terminal,
   Waypoints,
   WifiOff,
   X,
@@ -67,6 +68,7 @@ interface DeviceListViewProps {
   onCopy: (text: string, label: string) => void
   onSetType: (device: Device, type: DeviceType) => void
   onExport: (format: 'csv' | 'json') => void
+  onSsh?: (device: Device) => void
 }
 
 export function DeviceListView({
@@ -81,6 +83,7 @@ export function DeviceListView({
   onCopy,
   onSetType,
   onExport,
+  onSsh,
 }: DeviceListViewProps) {
   const [query, setQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'offline'>('all')
@@ -296,6 +299,14 @@ export function DeviceListView({
   const linkMenuItemsFor = useCallback(
     (device: Device, group: DeviceGroup | null): MenuItem[] => {
       const items: MenuItem[] = []
+      if (onSsh && group?.device) {
+        items.push({
+          id: 'ssh-open',
+          label: 'SSH 终端 / 文件',
+          icon: Terminal,
+          onSelect: () => onSsh(group.device),
+        })
+      }
       if (linksAvailable) {
         // A group's tailnet link may sit on a merged member record; build the
         // link menu against the LAN record that actually carries the link.
@@ -327,7 +338,7 @@ export function DeviceListView({
       }
       return items
     },
-    [devices, groups, linksAvailable, mergesAvailable, linkActions, mergeActions, onViewHistory],
+    [devices, groups, linksAvailable, mergesAvailable, linkActions, mergeActions, onViewHistory, onSsh],
   )
   // Computed once per open row menu so an empty menu (e.g. 本机 with no merge
   // entries on an old backend) never renders an empty popup.
@@ -490,6 +501,7 @@ export function DeviceListView({
                   }}
                   onCopy={onCopy}
                   onSetType={(t) => onSetType(g.device, t)}
+                  onSsh={onSsh ? () => onSsh(g.device) : undefined}
                   onMenu={(e) => openRowMenuAtEvent(e, g.device, g)}
                   onInfoToggle={(el) => {
                     if (infoDevice?.id === g.device.id) closeInfo()
@@ -897,6 +909,11 @@ export function DeviceListView({
                               <IconBtn title="查看在线历史" onClick={() => onViewHistory(d)}>
                                 <History size={13} />
                               </IconBtn>
+                              {onSsh && (
+                                <IconBtn title="SSH 终端 / 文件" data-testid="row-ssh-action" onClick={() => onSsh(d)}>
+                                  <Terminal size={13} />
+                                </IconBtn>
+                              )}
                               <IconBtn title="复制 IP" onClick={() => onCopy(d.ip, 'IP')}>
                                 <Copy size={13} />
                               </IconBtn>
@@ -1230,6 +1247,7 @@ function DeviceCard({
   onSetType,
   onMenu,
   onInfoToggle,
+  onSsh,
 }: {
   g: DeviceGroup
   lanHostnames: Map<string, string>
@@ -1248,6 +1266,7 @@ function DeviceCard({
   onSetType: (type: DeviceType) => void
   onMenu: (e: React.MouseEvent) => void
   onInfoToggle: (el: HTMLElement) => void
+  onSsh?: () => void
 }) {
   const d = g.device
   const tailnet = isTailnet(d)
@@ -1559,6 +1578,11 @@ function DeviceCard({
         <button type="button" className={btn} onClick={onRename} aria-label="重命名 / 备注 / 类型">
           <Pencil size={13} /> 重命名
         </button>
+        {onSsh && (
+          <button type="button" className={btn} onClick={onSsh} aria-label="SSH 终端 / 文件" data-testid="card-ssh-action">
+            <Terminal size={13} /> SSH
+          </button>
+        )}
         <button
           type="button"
           className={btn}

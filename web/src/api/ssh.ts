@@ -367,7 +367,7 @@ export async function testSshConnection(id: number, opts: TestConnectionOptions 
     method: 'POST',
     body: JSON.stringify(body),
   })
-  return { ok: Boolean(data?.ok), ...(data ?? {}) }
+  return { ...(data ?? {}), ok: Boolean(data?.ok) }
 }
 
 export async function acceptSshHostKey(id: number, fingerprint: string): Promise<void> {

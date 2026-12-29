@@ -14,7 +14,10 @@ import type {
   SecurityEventPayload,
   UpnpEventPayload,
 } from './api/types'
-import { ApiError, downloadDevicesExport, triggerScan, updateDevice, wakeOnLan } from './api/client'
+import { ApiError, downloadDevicesExport, setOnUnauthorized, triggerScan, updateDevice, wakeOnLan } from './api/client'
+import { authLogout, fetchAuthStatus, isNotImplemented } from './api/ssh'
+import { LoginView } from './components/LoginView'
+import { SshView, type SshRequest } from './components/SshView'
 import { DeviceListView } from './components/DeviceListView'
 import { DegradedBanner } from './components/DegradedBanner'
 import { HistoryDrawer } from './components/HistoryDrawer'
@@ -55,13 +58,100 @@ function readBoolSetting(settings: Record<string, string> | undefined, key: stri
 }
 
 export default function App() {
-  return <AppShell />
+  return <AuthGate />
 }
 
-function AppShell() {
+type AuthState = 'loading' | 'setup' | 'login' | 'ok'
+
+function AuthGate() {
+  const [auth, setAuth] = useState<AuthState>('loading')
+  const [authError, setAuthError] = useState<string | null>(null)
+
+  const check = useCallback(async () => {
+    setAuthError(null)
+    try {
+      const st = await fetchAuthStatus()
+      if (st.setup_required) setAuth('setup')
+      else if (!st.authenticated) setAuth('login')
+      else setAuth('ok')
+    } catch (err) {
+      if (isNotImplemented(err)) {
+        // Old backend without /api/auth — keep legacy behaviour.
+        setAuth('ok')
+        return
+      }
+      if (err instanceof ApiError && err.status === 401) {
+        setAuth('login')
+        return
+      }
+      setAuthError(err instanceof Error ? err.message : '无法检查登录状态')
+    }
+  }, [])
+
+  useEffect(() => {
+    void check()
+  }, [check])
+
+  useEffect(() => {
+    setOnUnauthorized(() => setAuth('login'))
+    return () => setOnUnauthorized(null)
+  }, [])
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await authLogout()
+    } catch {
+      /* ignore */
+    }
+    setAuth('login')
+  }, [])
+
+  if (auth === 'loading') {
+    return (
+      <div className="flex h-full items-center justify-center p-6 text-[12.5px] text-slate-400" data-testid="auth-loading">
+        {authError ? (
+          <div className="glass flex flex-col items-center gap-3 rounded-2xl p-5">
+            <div className="text-rose-300">{authError}</div>
+            <button type="button" className="rounded-xl border border-white/10 bg-white/[0.04] px-3 py-1.5 text-slate-200" onClick={() => void check()}>
+              重试
+            </button>
+          </div>
+        ) : (
+          '正在检查登录状态…'
+        )}
+      </div>
+    )
+  }
+  if (auth === 'setup' || auth === 'login') {
+    return (
+      <div className="flex h-full min-h-screen items-center justify-center p-3">
+        <LoginView
+          mode={auth}
+          onDone={() => setAuth('ok')}
+        />
+      </div>
+    )
+  }
+  return <AppShell onLogout={() => void handleLogout()} onAuthLost={() => setAuth('login')} />
+}
+
+function AppShell({ onLogout, onAuthLost }: { onLogout: () => void; onAuthLost: () => void }) {
   const [view, setView] = useState<ViewKey>('topology')
   const [focusRequest, setFocusRequest] = useState<{ deviceId: number; key: number } | null>(null)
+  const [sshRequest, setSshRequest] = useState<SshRequest | null>(null)
+  const sshSeq = useRef(0)
   const focusSeq = useRef(0)
+
+  const openSsh = useCallback(
+    (req: Omit<SshRequest, 'key'>) => {
+      setSshRequest({ ...req, key: ++sshSeq.current })
+      setView('ssh')
+    },
+    [],
+  )
+  const clearSshRequest = useCallback((key: number) => {
+    setSshRequest((cur) => (cur && cur.key === key ? null : cur))
+  }, [])
 
   const openDevice = useCallback((t: NotificationTarget) => {
     if (t.view) {
@@ -89,6 +179,11 @@ function AppShell() {
         setView={changeView}
         focusRequest={focusRequest}
         onFocusHandled={clearFocusRequest}
+        sshRequest={sshRequest}
+        onSshHandled={clearSshRequest}
+        openSsh={openSsh}
+        onLogout={onLogout}
+        onAuthLost={onAuthLost}
       />
     </NavProvider>
   )
@@ -99,11 +194,21 @@ function AppInner({
   setView,
   focusRequest,
   onFocusHandled,
+  sshRequest,
+  onSshHandled,
+  openSsh,
+  onLogout,
+  onAuthLost,
 }: {
   view: ViewKey
   setView: (v: ViewKey) => void
   focusRequest: { deviceId: number; key: number } | null
   onFocusHandled: (key: number) => void
+  sshRequest: SshRequest | null
+  onSshHandled: (key: number) => void
+  openSsh: (req: Omit<SshRequest, 'key'>) => void
+  onLogout: () => void
+  onAuthLost: () => void
 }) {
   const toast = useToast()
   const nav = useNav()
@@ -361,7 +466,7 @@ function AppInner({
     [queryClient, settings, toast],
   )
 
-  useLanternEvents({ onEvent, onStatus: setSseStatus })
+  useLanternEvents({ onEvent, onStatus: setSseStatus, onAuthLost })
 
   // Clear SSE-bumped unread count once the notification query refetches.
   useEffect(() => {
@@ -595,10 +700,21 @@ function AppInner({
         security={demo ? undefined : systemQuery.data?.security}
         onRefreshScan={() => void handleRefreshScan()}
         actions={
-          <NotificationBell
-            liveUnread={liveUnread > 0 ? liveUnread : null}
-            liveItems={liveNotifications}
-          />
+          <>
+            <button
+              type="button"
+              onClick={onLogout}
+              data-testid="auth-logout"
+              title="登出"
+              className="flex h-9 items-center gap-1 rounded-xl border border-white/10 bg-white/[0.04] px-2.5 text-[11.5px] text-slate-300 transition-colors hover:border-rose-300/40 hover:text-rose-200"
+            >
+              登出
+            </button>
+            <NotificationBell
+              liveUnread={liveUnread > 0 ? liveUnread : null}
+              liveItems={liveNotifications}
+            />
+          </>
         }
       />
 
@@ -657,10 +773,27 @@ function AppInner({
               onCopy={(t, l) => void handleCopy(t, l)}
               onSetType={(d, t) => void handleSetType(d, t)}
               onExport={(f) => void handleExport(f)}
+              onSsh={(d) => openSsh({ deviceId: d.id, tab: 'terminal' })}
             />
           )}
 
-          {view === 'services' && <ServicesView devices={devices} demo={demo} />}
+          {view === 'services' && (
+            <ServicesView
+              devices={devices}
+              demo={demo}
+              onSshService={(deviceId, host, port) => openSsh({ deviceId, host, port, tab: 'terminal' })}
+            />
+          )}
+
+          {view === 'ssh' && (
+            <SshView
+              devices={devices}
+              demo={demo}
+              request={sshRequest}
+              onRequestHandled={onSshHandled}
+              onToast={(message, kind) => toast.push(message, kind ?? 'info')}
+            />
+          )}
 
           {view === 'health' && <HealthView devices={devices} demo={demo} />}
 
@@ -691,6 +824,7 @@ function AppInner({
               healthError={healthQuery.isError}
               systemError={systemQuery.isError}
               demo={demo}
+              onLogout={onLogout}
             />
           )}
         </main>

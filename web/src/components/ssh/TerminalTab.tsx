@@ -3,11 +3,10 @@ import { Terminal as XTerm } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { PlugZap, RefreshCw, Terminal as TerminalIcon, Unplug, X } from 'lucide-react'
+import { ApiError } from '../../api/client'
 import type { Device } from '../../api/types'
 import {
-  ApiError,
   acceptSshHostKey,
-  apiErrorCode,
   asHostKeyConflict,
   base64Utf8,
   prepareTerminal,
@@ -368,7 +367,7 @@ export function TerminalTab({
   )
 
   const startConnection = useCallback(
-    async (conn: SshConnection, opts: { fresh?: boolean } = {}) => {
+    async (conn: SshConnection, _opts: { fresh?: boolean } = {}) => {
       const session = ++sessionRef.current
       closeSocket(true)
       openingRef.current = null

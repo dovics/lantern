@@ -14,8 +14,8 @@ import {
   TriangleAlert,
   XCircle,
 } from 'lucide-react'
+import { ApiError } from '../../api/client'
 import {
-  ApiError,
   acceptSshHostKey,
   asHostKeyConflict,
   deleteSshConnection,

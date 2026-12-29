@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Clock,
   Database,
+  Lock,
   Globe,
   Info,
   Network,
@@ -19,7 +20,8 @@ import {
   Wifi,
   XCircle,
 } from 'lucide-react'
-import { saveSetting } from '../api/client'
+import { ApiError, saveSetting } from '../api/client'
+import { changePassword } from '../api/ssh'
 import type { Capabilities, HealthResponse, ScanStatus, SystemResponse } from '../api/types'
 import { queryKeys, useSettingsQuery } from '../hooks/queries'
 import {
@@ -36,6 +38,8 @@ interface SettingsViewProps {
   healthError: boolean
   systemError: boolean
   demo: boolean
+  /** Sign out (clears the session cookie). */
+  onLogout?: () => void
 }
 
 /** Preference keys persisted via PUT /api/settings/{key}. */
@@ -142,7 +146,7 @@ function capState(caps: Capabilities | undefined, key: keyof Capabilities): { av
   return {}
 }
 
-export function SettingsView({ health, system, scan, healthError, systemError, demo }: SettingsViewProps) {
+export function SettingsView({ health, system, scan, healthError, systemError, demo, onLogout }: SettingsViewProps) {
   const queryClient = useQueryClient()
   const { data: settings = {}, isError: settingsError } = useSettingsQuery()
   const [savedKey, setSavedKey] = useState<string | null>(null)
@@ -660,6 +664,9 @@ export function SettingsView({ health, system, scan, healthError, systemError, d
           )}
         </div>
 
+        {/* Account / admin password */}
+        <AccountCard onLogout={onLogout} />
+
         {/* About */}
         <div className="glass rounded-2xl p-5 text-[11.5px] leading-relaxed text-slate-500">
           <div className="mb-1 flex items-center gap-2 text-[12.5px] font-medium text-slate-300">
@@ -674,6 +681,116 @@ export function SettingsView({ health, system, scan, healthError, systemError, d
           </div>
         </div>
       </div>
+    </div>
+  )
+}
+
+function AccountCard({ onLogout }: { onLogout?: () => void }) {
+  const [current, setCurrent] = useState('')
+  const [next, setNext] = useState('')
+  const [confirm, setConfirm] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setMsg(null)
+    if (next.length < 8) {
+      setMsg({ kind: 'err', text: '新密码至少 8 位' })
+      return
+    }
+    if (next !== confirm) {
+      setMsg({ kind: 'err', text: '两次输入的新密码不一致' })
+      return
+    }
+    setBusy(true)
+    try {
+      const res = await changePassword(current, next)
+      setMsg({ kind: 'ok', text: `密码已修改，已重新加密 ${res.reencrypted} 条已保存的 SSH 凭据，其他会话已失效` })
+      setCurrent('')
+      setNext('')
+      setConfirm('')
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 423) {
+        setMsg({ kind: 'err', text: '凭据库已锁定，请先重新登录解锁' })
+      } else {
+        setMsg({ kind: 'err', text: err instanceof Error ? err.message : '修改密码失败' })
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const inputCls =
+    'w-full rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-[12.5px] text-slate-100 outline-none placeholder:text-slate-600 focus:border-cyan-300/50'
+
+  return (
+    <div className="glass rounded-2xl p-5" data-testid="settings-account">
+      <div className="mb-1 flex items-center gap-2 text-[14px] font-semibold text-slate-100">
+        <Lock size={15} className="text-cyan-300" />
+        管理员账号与 SSH 凭据加密
+      </div>
+      <p className="mb-4 text-[11.5px] leading-relaxed text-slate-500">
+        登录密码同时用于派生 SSH 凭据的加密密钥（AES-256-GCM）。修改密码会用新密钥重新加密所有已保存的 SSH 密码/私钥，并吊销其他登录会话。
+        LANtern 使用明文 HTTP，密码在局域网内传输不加密，建议仅在可信局域网 / Tailscale 内使用。
+      </p>
+      <form onSubmit={(e) => void submit(e)} className="grid gap-2.5 sm:grid-cols-3">
+        <input
+          type="password"
+          autoComplete="current-password"
+          placeholder="当前密码"
+          value={current}
+          onChange={(e) => setCurrent(e.target.value)}
+          className={inputCls}
+          data-testid="settings-pw-current"
+        />
+        <input
+          type="password"
+          autoComplete="new-password"
+          placeholder="新密码（至少 8 位）"
+          value={next}
+          onChange={(e) => setNext(e.target.value)}
+          className={inputCls}
+          data-testid="settings-pw-new"
+        />
+        <input
+          type="password"
+          autoComplete="new-password"
+          placeholder="再次输入新密码"
+          value={confirm}
+          onChange={(e) => setConfirm(e.target.value)}
+          className={inputCls}
+          data-testid="settings-pw-confirm"
+        />
+        <div className="flex flex-wrap items-center gap-2 sm:col-span-3">
+          <button
+            type="submit"
+            disabled={busy || !current || !next}
+            data-testid="settings-pw-submit"
+            className="rounded-xl bg-gradient-to-r from-cyan-400 to-blue-500 px-3.5 py-1.5 text-[12px] font-semibold text-slate-950 hover:opacity-90 disabled:opacity-40"
+          >
+            {busy ? '修改中…' : '修改密码'}
+          </button>
+          {onLogout && (
+            <button
+              type="button"
+              onClick={onLogout}
+              data-testid="settings-logout"
+              className="rounded-xl border border-rose-300/25 bg-rose-500/8 px-3.5 py-1.5 text-[12px] text-rose-200 hover:bg-rose-500/15"
+            >
+              登出
+            </button>
+          )}
+          {msg && (
+            <span
+              className={`text-[11.5px] ${msg.kind === 'ok' ? 'text-emerald-300' : 'text-rose-300'}`}
+              data-testid="settings-pw-msg"
+            >
+              {msg.text}
+            </span>
+          )}
+        </div>
+      </form>
     </div>
   )
 }
