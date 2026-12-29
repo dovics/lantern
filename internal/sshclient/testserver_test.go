@@ -163,14 +163,6 @@ func (s *testSSHServer) handleConn(conn net.Conn) {
 
 func (s *testSSHServer) handleSession(sconn *ssh.ServerConn, ch ssh.Channel, requests <-chan *ssh.Request) {
 	defer ch.Close()
-	var (
-		winMu   sync.Mutex
-		winCols int
-		winRows int
-	)
-	_ = winMu
-	_ = winCols
-	_ = winRows
 	for req := range requests {
 		switch req.Type {
 		case "subsystem":
@@ -205,9 +197,7 @@ func (s *testSSHServer) handleSession(sconn *ssh.ServerConn, ch ssh.Channel, req
 				if off+8 <= len(req.Payload) {
 					winWidth := binary.BigEndian.Uint32(req.Payload[off : off+4])
 					winHeight := binary.BigEndian.Uint32(req.Payload[off+4 : off+8])
-					winMu.Lock()
-					winCols, winRows = int(winWidth), int(winHeight)
-					winMu.Unlock()
+					_, _ = int(winWidth), int(winHeight)
 				}
 			}
 			if req.WantReply {
@@ -215,10 +205,7 @@ func (s *testSSHServer) handleSession(sconn *ssh.ServerConn, ch ssh.Channel, req
 			}
 		case "window-change":
 			if len(req.Payload) >= 8 {
-				winMu.Lock()
-				winCols = int(binary.BigEndian.Uint32(req.Payload[0:4]))
-				winRows = int(binary.BigEndian.Uint32(req.Payload[4:8]))
-				winMu.Unlock()
+				_, _ = int(binary.BigEndian.Uint32(req.Payload[0:4])), int(binary.BigEndian.Uint32(req.Payload[4:8]))
 			}
 			if req.WantReply {
 				_ = req.Reply(true, nil)

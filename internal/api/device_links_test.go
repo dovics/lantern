@@ -32,7 +32,7 @@ func newLinkTestServer(t *testing.T) (*Server, *store.Store, *notify.Center) {
 	if err != nil {
 		t.Fatalf("new monitor: %v", err)
 	}
-	srv, err := New(Options{Store: st, Center: center, Monitor: mon})
+	srv, err := New(Options{AuthDisabled: true, Store: st, Center: center, Monitor: mon})
 	if err != nil {
 		t.Fatalf("new server: %v", err)
 	}

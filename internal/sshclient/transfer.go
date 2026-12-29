@@ -186,6 +186,7 @@ type TransferManager struct {
 
 	mu      sync.Mutex
 	active  map[int64]*activeTransfer
+	pending int
 	maxConc int
 }
 
@@ -265,7 +266,7 @@ func (m *TransferManager) StartTransfer(ctx context.Context, req TransferRequest
 		return store.SSHTransfer{}, ErrTransferRunning
 	}
 	m.mu.Lock()
-	if len(m.active) >= m.maxConc {
+	if len(m.active)+m.pending >= m.maxConc {
 		m.mu.Unlock()
 		return store.SSHTransfer{}, ErrTransferTooMany
 	}
@@ -357,7 +358,7 @@ func (m *TransferManager) StartTransfer(ctx context.Context, req TransferRequest
 	// Re-check the duplicate/concurrency window right before inserting to keep
 	// the admission atomic across the synchronous probe.
 	m.mu.Lock()
-	if len(m.active) >= m.maxConc {
+	if len(m.active)+m.pending >= m.maxConc {
 		m.mu.Unlock()
 		return store.SSHTransfer{}, ErrTransferTooMany
 	}
@@ -365,31 +366,24 @@ func (m *TransferManager) StartTransfer(ctx context.Context, req TransferRequest
 		m.mu.Unlock()
 		return store.SSHTransfer{}, ErrTransferRunning
 	}
-	// Reserve the slot while inserting so concurrent requests cannot exceed
-	// the limit.
-	slot := &activeTransfer{done: make(chan struct{})}
-	m.active[-1] = slot // temporary reservation key, replaced below
+	// Reserve a slot while inserting so concurrent requests cannot exceed the
+	// limit. Reservations are tracked in pendingCount.
+	m.pending++
 	m.mu.Unlock()
 
 	created, err := m.store.CreateSSHTransfer(ctx, t)
 	if err != nil {
 		m.mu.Lock()
-		if m.active[-1] == slot {
-			delete(m.active, -1)
-		}
+		m.pending--
 		m.mu.Unlock()
 		return store.SSHTransfer{}, err
 	}
 	tctx, cancel := context.WithCancel(context.Background())
-	slot.id = created.ID
-	slot.cancel = cancel
+	slot := &activeTransfer{id: created.ID, cancel: cancel, done: make(chan struct{})}
 	slot.closers = append(slot.closers, srcSess.Close, dstSess.Close)
 
 	m.mu.Lock()
-	// Move reservation to the real id unless another reservation exists.
-	if m.active[-1] == slot {
-		delete(m.active, -1)
-	}
+	m.pending--
 	m.active[created.ID] = slot
 	m.mu.Unlock()
 

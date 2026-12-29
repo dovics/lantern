@@ -3,6 +3,7 @@ module github.com/dovics/lantern
 go 1.25.0
 
 require (
+	github.com/gorilla/websocket v1.5.3
 	github.com/huin/goupnp v1.3.1
 	github.com/mdlayher/arp v0.0.0-20260923112748-e9ee4960293e
 	github.com/pkg/sftp v1.13.13
