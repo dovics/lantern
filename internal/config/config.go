@@ -28,6 +28,21 @@ const (
 	// MinScanInterval / MaxScanInterval clamp LANTERN_SCAN_INTERVAL.
 	MinScanInterval = time.Minute
 	MaxScanInterval = 24 * time.Hour
+	// DefaultFastProbeInterval is the adaptive fast probe tick for recently
+	// offline devices (LANTERN_FAST_PROBE_INTERVAL; default 5s; "0"/"off"
+	// disables).
+	DefaultFastProbeInterval = 5 * time.Second
+	// MinFastProbeInterval / MaxFastProbeInterval clamp LANTERN_FAST_PROBE_INTERVAL.
+	MinFastProbeInterval = time.Second
+	MaxFastProbeInterval = 60 * time.Second
+	// DefaultRecentOfflineWindow is how long after going offline a device
+	// stays eligible for fast probing (LANTERN_RECENT_OFFLINE_WINDOW; default
+	// 5m; "0"/"off" disables fast probing).
+	DefaultRecentOfflineWindow = 5 * time.Minute
+	// MinRecentOfflineWindow / MaxRecentOfflineWindow clamp
+	// LANTERN_RECENT_OFFLINE_WINDOW.
+	MinRecentOfflineWindow = 10 * time.Second
+	MaxRecentOfflineWindow = time.Hour
 	// DefaultTailscaleSocket is tailscaled's LocalAPI Unix socket.
 	DefaultTailscaleSocket = "/var/run/tailscale/tailscaled.sock"
 	// DefaultTailscaleRefresh is the tailnet status sync period.
@@ -92,6 +107,14 @@ type Config struct {
 	// (LANTERN_SCAN_INTERVAL). Default 1h; "0"/"off" disables the periodic
 	// scan; clamped to 1m..24h.
 	ScanInterval time.Duration
+	// FastProbeInterval is the short probe interval for devices that went
+	// offline within RecentOfflineWindow (LANTERN_FAST_PROBE_INTERVAL).
+	// Default 5s; "0"/"off" disables fast probing; clamped to 1s..60s.
+	FastProbeInterval time.Duration
+	// RecentOfflineWindow is how long after going offline a device is still
+	// probed by the fast loop (LANTERN_RECENT_OFFLINE_WINDOW). Default 5m;
+	// "0"/"off" disables fast probing; clamped to 10s..1h.
+	RecentOfflineWindow time.Duration
 	// UPnPInterval is the UPnP reconcile / keep-alive / rebuild period
 	// (LANTERN_UPNP_INTERVAL). Default 60s, clamped to 15s..10m.
 	UPnPInterval time.Duration
@@ -199,6 +222,8 @@ func Load() Config {
 		ProbeTimeout:         DefaultProbeTimeout,
 		ScanWindow:           DefaultScanWindow,
 		ScanInterval:         DefaultScanInterval,
+		FastProbeInterval:    DefaultFastProbeInterval,
+		RecentOfflineWindow:  DefaultRecentOfflineWindow,
 		UPnPInterval:         DefaultUPnPInterval,
 		PublicIPInterval:     DefaultPublicIPInterval,
 		UPnPOnlyLocalTargets: true,
@@ -269,6 +294,47 @@ func Load() Config {
 			cfg.ScanInterval = d
 		} else {
 			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_SCAN_INTERVAL %q; using %s", raw, DefaultScanInterval))
+		}
+	}
+
+	// Fast probe interval for recently offline devices: "0"/"0s"/"off"
+	// disables; clamped to 1s..60s; invalid falls back to default 5s.
+	if raw := strings.TrimSpace(os.Getenv("LANTERN_FAST_PROBE_INTERVAL")); raw != "" {
+		lower := strings.ToLower(raw)
+		if lower == "0" || lower == "0s" || lower == "off" {
+			cfg.FastProbeInterval = 0
+		} else if d, err := ParseDuration(raw); err == nil && d > 0 {
+			if d < MinFastProbeInterval {
+				cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("LANTERN_FAST_PROBE_INTERVAL %s too small; clamping to %s", d, MinFastProbeInterval))
+				d = MinFastProbeInterval
+			}
+			if d > MaxFastProbeInterval {
+				cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("LANTERN_FAST_PROBE_INTERVAL %s too large; clamping to %s", d, MaxFastProbeInterval))
+				d = MaxFastProbeInterval
+			}
+			cfg.FastProbeInterval = d
+		} else {
+			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_FAST_PROBE_INTERVAL %q; using %s", raw, DefaultFastProbeInterval))
+		}
+	}
+	// Recent offline window: "0"/"0s"/"off" disables fast probing; clamped
+	// to 10s..1h; invalid falls back to default 5m.
+	if raw := strings.TrimSpace(os.Getenv("LANTERN_RECENT_OFFLINE_WINDOW")); raw != "" {
+		lower := strings.ToLower(raw)
+		if lower == "0" || lower == "0s" || lower == "off" {
+			cfg.RecentOfflineWindow = 0
+		} else if d, err := ParseDuration(raw); err == nil && d > 0 {
+			if d < MinRecentOfflineWindow {
+				cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("LANTERN_RECENT_OFFLINE_WINDOW %s too small; clamping to %s", d, MinRecentOfflineWindow))
+				d = MinRecentOfflineWindow
+			}
+			if d > MaxRecentOfflineWindow {
+				cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("LANTERN_RECENT_OFFLINE_WINDOW %s too large; clamping to %s", d, MaxRecentOfflineWindow))
+				d = MaxRecentOfflineWindow
+			}
+			cfg.RecentOfflineWindow = d
+		} else {
+			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_RECENT_OFFLINE_WINDOW %q; using %s", raw, DefaultRecentOfflineWindow))
 		}
 	}
 

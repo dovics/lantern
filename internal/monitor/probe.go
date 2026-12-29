@@ -155,6 +155,18 @@ func (s *Service) runProbeRound(ctx context.Context) {
 		s.applyConfirm(ctx, d, reason, now)
 	}
 
+	// Skip devices currently being probed by the fast loop so the two loops
+	// never send duplicate packets or race on the tracker.
+	if len(toProbe) > 0 {
+		filtered := toProbe[:0]
+		for _, d := range toProbe {
+			if s.tryBeginProbe(d.ID) {
+				filtered = append(filtered, d)
+			}
+		}
+		toProbe = filtered
+	}
+
 	// Probe the rest concurrently (bounded concurrency).
 	results := make([]scanner.ProbeResult, len(toProbe))
 	if len(toProbe) > 0 {

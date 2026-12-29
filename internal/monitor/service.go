@@ -62,6 +62,14 @@ type Options struct {
 	// disables the periodic scan. The first tick fires one interval after the
 	// startup scan/baseline finishes.
 	ScanInterval time.Duration
+	// FastProbeInterval is the adaptive short-interval probe period for
+	// devices that recently went offline (LANTERN_FAST_PROBE_INTERVAL,
+	// default 5s). Zero disables the fast probe loop.
+	FastProbeInterval time.Duration
+	// RecentOfflineWindow is how long after going offline a device stays
+	// eligible for fast probing (LANTERN_RECENT_OFFLINE_WINDOW, default 5m).
+	// Zero disables fast probing.
+	RecentOfflineWindow time.Duration
 	// BaselineHold keeps the new-device alert baseline active for this long
 	// after the startup scan finishes, so late replies to the first discovery
 	// round after a restart do not raise false "new device" alerts. Default 15s.
@@ -126,6 +134,14 @@ type ScanStatus struct {
 	ProbeIntervalSec int64      `json:"probe_interval_sec"`
 	// ScanIntervalSec is the periodic full scan period in seconds (0 = off).
 	ScanIntervalSec int64 `json:"scan_interval_sec"`
+	// FastProbeIntervalSec is the short probe interval for recently offline
+	// devices in seconds (0 = disabled).
+	FastProbeIntervalSec int64 `json:"fast_probe_interval_sec"`
+	// RecentOfflineWindowSec is how long a just-offline device stays eligible
+	// for fast probing, in seconds (0 = fast probing disabled).
+	RecentOfflineWindowSec int64 `json:"recent_offline_window_sec"`
+	// FastProbeEnabled is true when both fast probe knobs are non-zero.
+	FastProbeEnabled bool `json:"fast_probe_enabled"`
 	// NextScanAt is the next scheduled periodic scan time, when enabled and
 	// the startup scan/baseline has finished.
 	NextScanAt *time.Time `json:"next_scan_at,omitempty"`
@@ -225,6 +241,19 @@ type Service struct {
 	// rescan tracks the single in-flight manual service rescan
 	// (POST /api/services/rescan).
 	rescan rescanState
+
+	// Real-time presence detection: neighbor event watch + passive ARP
+	// sniffer feed a bounded queue processed off the watcher goroutines.
+	realtimeCh   chan realtimeEvidence
+	sniffLimiter *scanner.PresenceRateLimiter
+	neighLimiter *scanner.PresenceRateLimiter
+	inflightMu   sync.Mutex
+	inflight     map[int64]bool
+	hintMu       sync.Mutex
+	hintKeys     map[string]time.Time
+	// fastProbeFn overrides the per-device probe used by the fast probe loop
+	// (tests). Nil uses the real MultiProber + ARP fallback.
+	fastProbeFn func(ctx context.Context, d scanner.Device) scanner.ProbeResult
 }
 
 // New constructs the monitor and runs the capability self-check. It does not
@@ -255,19 +284,23 @@ func New(opts Options) (*Service, error) {
 		opts.TailnetRefresh = defaultTailnetRefresh
 	}
 	s := &Service{
-		opts:     opts,
-		log:      opts.Logger,
-		neighbor: scanner.NewNeighborTable(),
-		arp:      scanner.NewARPScanner(opts.Iface),
-		icmp:     scanner.NewICMPProber(),
-		tcp:      scanner.NewTCPProber(opts.TCPProbePorts),
-		mdns:     scanner.NewMDNS(opts.Iface),
-		ssdp:     scanner.NewSSDP(opts.Iface),
-		wol:      scanner.NewWOLSender(opts.Iface),
-		fp:       scanner.NewFingerprinter(),
-		tracker:  NewTracker(TrackerConfig{OfflineThreshold: 2, Grace: 3 * opts.ProbeInterval}),
-		policy:   NewAlertPolicy(),
-		scanCh:   make(chan struct{}, 1),
+		opts:         opts,
+		log:          opts.Logger,
+		neighbor:     scanner.NewNeighborTable(),
+		arp:          scanner.NewARPScanner(opts.Iface),
+		icmp:         scanner.NewICMPProber(),
+		tcp:          scanner.NewTCPProber(opts.TCPProbePorts),
+		mdns:         scanner.NewMDNS(opts.Iface),
+		ssdp:         scanner.NewSSDP(opts.Iface),
+		wol:          scanner.NewWOLSender(opts.Iface),
+		fp:           scanner.NewFingerprinter(),
+		tracker:      NewTracker(TrackerConfig{OfflineThreshold: 2, Grace: 3 * opts.ProbeInterval}),
+		policy:       NewAlertPolicy(),
+		scanCh:       make(chan struct{}, 1),
+		realtimeCh:   make(chan realtimeEvidence, 256),
+		sniffLimiter: scanner.NewPresenceRateLimiter(5 * time.Second),
+		neighLimiter: scanner.NewPresenceRateLimiter(5 * time.Second),
+		inflight:     map[int64]bool{},
 	}
 	s.scanFn = s.runScan
 	done := make(chan struct{})
@@ -519,6 +552,23 @@ func (s *Service) Start(ctx context.Context) error {
 		s.probeLoop(runCtx)
 	}()
 
+	// Real-time presence detection: netlink neighbor events + passive ARP
+	// sniffing. Both degrade silently when unavailable.
+	if s.opts.Iface.Name != "" {
+		s.startRealtime(runCtx)
+	}
+
+	// Adaptive short-interval probing for recently offline devices.
+	if s.opts.FastProbeInterval > 0 && s.opts.RecentOfflineWindow > 0 {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.fastProbeLoop(runCtx)
+		}()
+	} else {
+		s.log.Info("fast probe disabled")
+	}
+
 	// Tailscale tailnet sync (local LocalAPI only, no packets). Runs right
 	// away while the startup baseline is still active so the first sync
 	// never alerts, then periodically.
@@ -679,6 +729,7 @@ func (s *Service) ScanStatus() ScanStatus {
 		LastError: st.LastError, ProbeIntervalSec: int64(s.opts.ProbeInterval.Seconds()),
 		ScanIntervalSec: int64(s.opts.ScanInterval / time.Second),
 	}
+	out.FastProbeIntervalSec, out.RecentOfflineWindowSec, out.FastProbeEnabled = s.fastProbeStatus()
 	if !next.IsZero() {
 		n := next
 		out.NextProbeAt = &n

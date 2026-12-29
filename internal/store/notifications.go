@@ -45,6 +45,27 @@ func (s *Store) AddDeviceEventAt(ctx context.Context, deviceID int64, kind, deta
 	return DeviceEvent{ID: id, DeviceID: deviceID, Kind: kind, Detail: detail, Meta: metaJSON, OccurredAt: at}, nil
 }
 
+// OfflineSinceByDevice returns, for every device that has an "offline" event,
+// the unix time of its most recent offline transition (device_id -> occurred_at).
+// It powers adaptive short-interval probing of recently offline devices.
+func (s *Store) OfflineSinceByDevice(ctx context.Context) (map[int64]int64, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT device_id, MAX(occurred_at) FROM device_events WHERE kind = 'offline' GROUP BY device_id`)
+	if err != nil {
+		return nil, fmt.Errorf("store: offline since by device: %w", err)
+	}
+	defer rows.Close()
+	out := map[int64]int64{}
+	for rows.Next() {
+		var id, at int64
+		if err := rows.Scan(&id, &at); err != nil {
+			return nil, fmt.Errorf("store: scan offline since: %w", err)
+		}
+		out[id] = at
+	}
+	return out, rows.Err()
+}
+
 // ListDeviceEvents returns the most recent events for a device (newest first).
 func (s *Store) ListDeviceEvents(ctx context.Context, deviceID int64, limit int) ([]DeviceEvent, error) {
 	return s.ListDeviceEventsPage(ctx, deviceID, limit, 0, 0)
