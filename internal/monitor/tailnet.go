@@ -18,6 +18,12 @@ type TailnetStatuser interface {
 	Status(ctx context.Context) (*tailnet.Status, error)
 }
 
+// TailnetWatcher streams tailscaled IPN bus notifications (watch-ipn-bus).
+// *tailnet.Client satisfies it; tests use a fake.
+type TailnetWatcher interface {
+	Watch(ctx context.Context, onEvent func(tailnet.WatchEvent) error) error
+}
+
 // TailscaleStatus is the tailnet sync summary exposed under "tailscale" in
 // /api/system. LastSyncAt is unix seconds of the last successful sync.
 type TailscaleStatus struct {
@@ -39,6 +45,12 @@ type TailscaleStatus struct {
 
 // defaultTailnetRefresh is used when Options.TailnetRefresh is zero.
 const defaultTailnetRefresh = 60 * time.Second
+
+// Reconnect backoff for the watch-ipn-bus stream (1s → 2s → 4s … capped 30s).
+const (
+	defaultTailnetWatchBackoffMin = time.Second
+	defaultTailnetWatchBackoffMax = 30 * time.Second
+)
 
 // SetTailnetUnavailable marks tailnet discovery unavailable (for example when
 // disabled by configuration). It never affects Capabilities.Degraded.
@@ -92,6 +104,125 @@ func tailnetLabel(st *tailnet.Status) string {
 	return st.TailnetStableID
 }
 
+// tailnetWatchLoop keeps a long-lived watch-ipn-bus stream to tailscaled and
+// applies every push as soon as it arrives (online/offline latency ~1s
+// instead of one poll interval). On disconnect/error it reconnects with
+// exponential backoff (1s → 2s → … capped at 30s) and logs once per failure
+// transition. The periodic tailnetLoop keeps running as a fallback/reconcile.
+func (s *Service) tailnetWatchLoop(ctx context.Context) {
+	if s.tailnetWatcher == nil {
+		return
+	}
+	backoffMin, backoffMax := s.tailnetWatchBackoff()
+	delay := backoffMin
+	failing := false
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		healthy := false
+		err := s.tailnetWatcher.Watch(ctx, func(ev tailnet.WatchEvent) error {
+			if !healthy {
+				healthy = true
+				delay = backoffMin
+				if failing {
+					s.log.Info("tailscale watch-ipn-bus reconnected")
+				}
+				failing = false
+			}
+			s.setTailnetWatchHealthy(true)
+			return s.applyTailnetWatchEvent(ctx, ev)
+		})
+		if ctx.Err() != nil {
+			s.setTailnetWatchHealthy(false)
+			return
+		}
+		s.setTailnetWatchHealthy(false)
+		if healthy {
+			// The stream was healthy and then ended: start a new failure
+			// transition right away.
+			failing = false
+			delay = backoffMin
+		}
+		if !failing {
+			failing = true
+			if err != nil {
+				s.log.Warn("tailscale watch-ipn-bus disconnected; reconnecting",
+					"err", err, "backoff", delay)
+			}
+		} else {
+			s.log.Debug("tailscale watch-ipn-bus reconnect failed", "err", err, "backoff", delay)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		if delay < backoffMax {
+			delay *= 2
+			if delay > backoffMax {
+				delay = backoffMax
+			}
+		}
+	}
+}
+
+// tailnetWatchBackoff returns the reconnect backoff bounds (overridable in
+// tests through Options).
+func (s *Service) tailnetWatchBackoff() (time.Duration, time.Duration) {
+	min := s.opts.TailnetWatchBackoffMin
+	if min <= 0 {
+		min = defaultTailnetWatchBackoffMin
+	}
+	max := s.opts.TailnetWatchBackoffMax
+	if max <= 0 {
+		max = defaultTailnetWatchBackoffMax
+	}
+	if max < min {
+		max = min
+	}
+	return min, max
+}
+
+// setTailnetWatchHealthy records whether the watch-ipn-bus stream is
+// currently connected (for diagnostics / tests; the periodic poll is
+// unaffected).
+func (s *Service) setTailnetWatchHealthy(ok bool) {
+	s.tailnetMu.Lock()
+	s.tailnetWatchHealthy = ok
+	s.tailnetMu.Unlock()
+}
+
+// TailnetWatchHealthy reports whether the watch-ipn-bus stream is currently
+// connected. It is false when watching is disabled or the stream is down
+// (the periodic poll still covers that case).
+func (s *Service) TailnetWatchHealthy() bool {
+	s.tailnetMu.RLock()
+	defer s.tailnetMu.RUnlock()
+	return s.tailnetWatchHealthy
+}
+
+// applyTailnetWatchEvent reconciles one watch-ipn-bus event through the same
+// apply path as the periodic /status poll (under tailnetSyncMu). Events whose
+// snapshot matches the current state are no-ops (SetOnline/UpdateDeviceIdentity
+// are idempotent and only changed rows write events / broadcast SSE).
+func (s *Service) applyTailnetWatchEvent(ctx context.Context, ev tailnet.WatchEvent) error {
+	if s.tailnet == nil || ev.Snapshot == nil {
+		return nil
+	}
+	if ev.Kind == tailnet.EventError {
+		s.log.Warn("tailscale watch-ipn-bus error message", "err", ev.ErrMessage)
+		return nil
+	}
+	s.tailnetSyncMu.Lock()
+	defer s.tailnetSyncMu.Unlock()
+	if err := s.applyTailnetStatusLocked(ctx, ev.Snapshot, time.Now()); err != nil {
+		s.log.Warn("tailscale watch apply failed", "kind", string(ev.Kind), "err", err)
+		return nil
+	}
+	return nil
+}
+
 // tailnetLoop runs the periodic tailnet status sync until ctx is canceled.
 func (s *Service) tailnetLoop(ctx context.Context) {
 	// Initial sync right away (still inside the startup baseline window, so
@@ -143,8 +274,28 @@ func (s *Service) syncTailnet(ctx context.Context) error {
 		return nil
 	}
 
+	return s.applyTailnetStatusLocked(ctx, st, time.Now())
+}
+
+// applyTailnetStatusLocked reconciles one complete tailnet snapshot into the
+// store. It is shared by the periodic /status poll (syncTailnet) and the
+// watch-ipn-bus stream (applyTailnetWatchEvent). The caller holds
+// tailnetSyncMu.
+//
+// The first successful apply in this process is the baseline: nodes
+// discovered then are created without new_device alerts.
+func (s *Service) applyTailnetStatusLocked(ctx context.Context, st *tailnet.Status, now time.Time) error {
+	if s.tailnet == nil {
+		return nil
+	}
+	if !st.Running() {
+		reason := fmt.Sprintf("Tailscale 未连接（BackendState=%s）", st.BackendState)
+		s.setTailnetFailure(reason, "")
+		s.markSelfTailnetOffline(ctx, reason, now)
+		return nil
+	}
+
 	baseline := !s.tailnetBaselineDone
-	now := time.Now()
 	peers := st.PeerNodes()
 
 	s.ingestMu.Lock()

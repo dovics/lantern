@@ -83,6 +83,7 @@ func run() error {
 	// marks capabilities.tailscale unavailable with a reason.
 	var tsOpts struct {
 		client   monitor.TailnetStatuser
+		watcher  monitor.TailnetWatcher
 		disabled bool
 		reason   string
 	}
@@ -102,6 +103,9 @@ func run() error {
 				"socket", cfg.TailscaleSocket, "refresh", cfg.TailscaleRefresh)
 		}
 		tsOpts.client = tsClient
+		if cfg.TailscaleWatch {
+			tsOpts.watcher = tsClient
+		}
 	}
 
 	// Phase 3 passive security: ARP/IP conflict + gateway-MAC observation and
@@ -135,6 +139,7 @@ func run() error {
 		RecentOfflineWindow:   cfg.RecentOfflineWindow,
 		DisableActive:         disableActive,
 		Tailnet:               tsOpts.client,
+		TailnetWatch:          tsOpts.watcher,
 		TailnetRefresh:        cfg.TailscaleRefresh,
 		TailnetDisabled:       tsOpts.disabled,
 		TailnetDisabledReason: tsOpts.reason,

@@ -185,3 +185,10 @@
 - netlink `RTM_NEWNEIGH`/`RTM_DELNEIGH` 订阅 + AF_PACKET `ETH_P_ARP` 被动嗅探（仅 ARP 帧进用户态、固定 42 字节解析、按设备 5s 限流），正向证据走原有 `Tracker.Confirm`/`ingest`（已在线不刷 SSE，新设备可被动发现，冲突 IP 不确认也不建行）；DEL/FAILED/INCOMPLETE 仅作离线提示；不可用时静默降级、错误 1s–30s 退避重连。
 - 新增 `LANTERN_FAST_PROBE_INTERVAL`（默认 `5s`，1s–60s，`0`/`off` 关闭）与 `LANTERN_RECENT_OFFLINE_WINDOW`（默认 `5m`，10s–1h，`0`/`off` 关闭）：只对窗口内离线的设备以 5s 短周期探活，成功即上线，失败不计 miss、不翻转离线；与 45s 基础轮共享 in-flight 互斥。
 - `GET /api/scan/status` / `/api/system` 新增 `fast_probe_interval_sec`、`recent_offline_window_sec`、`fast_probe_enabled`；SettingsView「扫描与探活」只读展示；无新增迁移（schema 仍 14）。
+
+---
+
+## 2026-12-29 增量：Tailscale 实时节点上下线（watch-ipn-bus）
+
+- 新增 tailscaled LocalAPI `watch-ipn-bus` 长连接（`internal/tailnet/watch.go`）：订阅 `NotifyPeerChanges|NotifyInitialStatus|NotifyNoPrivateKeys`，解析 InitialStatus 与 PeersChanged/PeersRemoved/State/SelfChange（兼容旧版 NetMap），与周期 `/status` 轮询共用 `applyTailnetStatusLocked`（`internal/monitor/tailnet.go`），tailnet 节点上下线延迟从 ≤60s 降到 ~1s；写入设备事件与 SSE `device` 广播语义不变（首快照基线不告警、空 peer 表不批量离线、幂等）。
+- 断流/错误指数退避重连（1s→30s 上限，按失败转换只记一次 Warn），周期轮询（默认 60s）保留为兜底/对账；`LANTERN_TAILSCALE_WATCH` 默认 `on`（`off` 仅轮询），复用现有只读 socket 挂载无额外权限。详见 `docs/phase1-tailnet-notes.md` §7。

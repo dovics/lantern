@@ -57,7 +57,12 @@ services:
       LANTERN_TAILSCALE: "auto"
       LANTERN_TAILSCALE_SOCKET: "/var/run/tailscale/tailscaled.sock"
       # Tailnet status refresh period (10s-10m; only reads the local socket).
+      # Kept as a fallback/reconcile poll when the real-time watch is enabled.
       LANTERN_TAILSCALE_REFRESH: "60s"
+      # Real-time tailnet node online/offline: long-lived LocalAPI
+      # watch-ipn-bus stream (same read-only socket mount, no extra perms).
+      # "on" (default) / "off" (polling only).
+      LANTERN_TAILSCALE_WATCH: "on"
       # --- Phase 2 observability (defaults are fine; "0" disables a loop) ---
       # Network health probe period (gateway + key LAN devices; low frequency):
       LANTERN_HEALTH_INTERVAL: "60s"

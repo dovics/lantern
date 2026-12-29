@@ -7,7 +7,7 @@
 - `tailscale0` 是点对点接口（/32），每个 peer 的路由由 tailscaled 放在策略路由表里，不在常规 `ip route` 表中；对 `100.64.0.0/10` 做 ARP/邻居扫描或网段探测行不通。
 - 正确来源是 tailscaled 的本地 LocalAPI：Unix socket `GET /localapi/v0/status`（HTTP over unix socket，Host 头必须是 `local-tailscaled.sock`，不需要镜像里有 tailscale 二进制，不发任何网络包）。
 - 在线状态直接使用 status 里的 `Online`（Tailscale 自己维护），**不**把 tailnet 节点放进 ARP/ICMP 探活循环，也不对 `100.64.0.0/10` 发任何探测/扫描包。
-- 配置：默认 socket `/var/run/tailscale/tailscaled.sock`，可用 `LANTERN_TAILSCALE_SOCKET` 覆盖；`LANTERN_TAILSCALE=auto`（默认）/`off` 关闭；`LANTERN_TAILSCALE_REFRESH` 默认 60s（钳制 10s–10m）。socket 不存在/无权限时静默跳过同步，并在 capabilities 中给出原因；`degraded` 不因 Tailscale 不可用而变 true。`LANTERN_TAILSCALE=off` 或 invalid 值回退 auto 并写 config warning。
+- 配置：默认 socket `/var/run/tailscale/tailscaled.sock`，可用 `LANTERN_TAILSCALE_SOCKET` 覆盖；`LANTERN_TAILSCALE=auto`（默认）/`off` 关闭；`LANTERN_TAILSCALE_REFRESH` 默认 60s（钳制 10s–10m）；`LANTERN_TAILSCALE_WATCH` 默认 `on`（实时 watch-ipn-bus，见 §7）。socket 不存在/无权限时静默跳过同步，并在 capabilities 中给出原因；`degraded` 不因 Tailscale 不可用而变 true。`LANTERN_TAILSCALE=off` 或 invalid 值回退 auto 并写 config warning。
 
 ## 2. 代码结构
 
@@ -168,3 +168,19 @@
 - 若 tailscaled 重连瞬间返回空 `Peer` 表，已同步节点不会被批量标离线（只在非空 peer 表中缺失才判离线），等下一轮状态恢复。
 - 节点从 tailnet 被移除时仅标离线并保留记录（不自动删除，保留历史与人工命名）。
 - Tailscale socket 权限：容器以 root 运行，x99 上 socket 为 `srw-rw-rw-`，可读；若宿主机 socket 权限收紧需自行放开或调整容器用户。
+
+## 7. 实时上下线：watch-ipn-bus 长连接（2026-12-29）
+
+- **行为**：`internal/tailnet/watch.go` 通过同一个 Unix socket（`Host: local-tailscaled.sock`，无代理）`GET /localapi/v0/watch-ipn-bus?mask=20496`（bit：`NotifyNoPrivateKeys(1<<4) | NotifyPeerChanges(1<<12) | NotifyInitialStatus(1<<14)`；State 变化 tailscaled 始终广播，不受 mask 门控）。按 JSON 对象流逐个 `json.Decoder.Decode` 解析（tailscaled 侧每行一个对象 + Flush），逐条归一化成与 `/localapi/v0/status` 相同的 `Status` 快照：
+  - 首条 `InitialStatus`（ipnstate.Status 形状，PascalCase；因同时请求 `NotifyPeerChanges`，`Peer` map 完整）作为完整基线快照。
+  - 后续 `PeersChanged`（`tailcfg.Node` 完整节点：`ID`(数值 NodeID)/`StableID`/`Name`/`Addresses`/`Hostinfo{OS,Hostname}`/`Online`/`LastSeen`/`Tags`）按 `StableID` upsert（无 StableID 时用 Key/NodeID 兜底），`PeersRemoved` 按数值 `NodeID` 映射回已存 peer 的 StableID 删除；`PeerChangedPatch`/旧 `PeerChanges` 仅防御性应用 `Online`/`LastSeen`。
+  - `State`（数值 ipn.State：6=Running、4=Stopped…）变化更新 BackendState；离开 Running 时清空 peer 表避免陈旧在线态被重放。
+  - `SelfChange`（`tailcfg.Node`）更新 Self；`ErrMessage` 记日志不致命。
+  - 兼容旧版 tailscaled（≤v1.98 的 `NetMap` 完整 netmap：`SelfNode`/`Peers` 为 `tailcfg.Node`、`Domain`）与更老的只读 LocalAPI（要求 `NotifyNoPrivateKeys` 位，已带上）。未知字段忽略、缺失字段容忍；格式错误的一行结束本次流并重连重新 seed。
+- **共享 apply**：`monitor` 把原 `syncTailnet` 后半段拆成 `applyTailnetStatusLocked(ctx, st, now)`（`internal/monitor/tailnet.go`），轮询 `syncTailnet` 与 watch 的 `applyTailnetWatchEvent` 走同一函数（同一把 `tailnetSyncMu` + `ingestMu`）：设备身份/tailnet_id/`source=tailscale`、`seen`/`online`/`offline`/`ip_change` 设备事件、SSE `device` 广播、`new_device` 告警（首快照=基线不告警、空 peer 表不批量离线、non-empty 缺 peer 才离线）、`recomputeLinksMerges`、`TailscaleStatus`/capabilities 更新全部一致；重复/无变化快照是幂等的（`SetOnline` only changed 才写事件/广播）。因此 watch 事件带来的上下线延迟 ~1s（之前 ≤60s）。
+- **兜底轮询**：`tailnetLoop` 的周期 `TailnetRefresh`（默认 60s）原样保留，与 watch 并行；watch 断流/缺失时轮询仍工作，并可纠正事件丢失后的状态漂移（如 Running→Stopped 时 watch 只置 unavailable，不批量离线 peer，由轮询恢复）。
+- **重连/退避**：`tailnetWatchLoop`（`internal/monitor/tailnet.go`）在 socket 缺失、tailscaled 重启、HTTP 非 200、流 EOF、解码错误时重连，退避 1s→2s→4s…上限 30s；每次失败转换只 Warn 一次（连续失败降为 Debug，恢复时 Info 一次）；`ctx` 取消干净退出。`LANTERN_TAILSCALE=off` 不启动 watch（也不轮询）；socket 不可用时与现状一致静默降级，capabilities 原因不变。`LANTERN_TAILSCALE_WATCH=off`/`0`/`false` 只跑轮询。
+- **配置**：`LANTERN_TAILSCALE_WATCH` 默认 `on`（`on`/`auto`/`1`/`true`/`enabled`/`yes` 开启；`off`/`0`/`false`/`no`/`disabled` 关闭；invalid 回退 `on` 并写 config warning）。compose 在 `LANTERN_TAILSCALE_REFRESH` 旁加 `LANTERN_TAILSCALE_WATCH: "on"`，Dockerfile 同步默认值，README 环境变量表已加行。
+- **权限/挂载**：`watch-ipn-bus` 与 `/localapi/v0/status` 走同一个 Unix socket，只读权限（`PermitRead`）即可，容器沿用现有 `/var/run/tailscale:/var/run/tailscale:ro` 挂载，无需额外挂载或权限（在宿主 x99 以 `curl --unix-socket` 验证过 `mask=20496/20498` 可用；旧版只读 LocalAPI 需要 mask 带 `1<<4`，本实现始终带上）。
+- **风险/说明**：1) `watch-ipn-bus` 属 tailscaled 未承诺稳定的内部 API（本实现只解析所需字段、忽略未知字段、兼容新旧两代格式；若未来格式断裂，周期轮询 60s 兜底仍然正确，只是退化为旧延迟）。2) Online 仍无防抖，直接反映 Tailscale 判定（与轮询一致）。3) 事件可能被 tailscaled 合并/丢弃（watcher 落后时服务端会发 `ErrMessage` 并断流），断流后重连以新 `InitialStatus` 全量 seed，差异由同一 apply 幂等对齐。4) 首条 `InitialStatus` 可能在轮询首轮之前到达：同样走 `tailnetBaselineDone`，首个到达的快照即基线，不会告警风暴。5) 未新增前端/API 字段；SSE `device` 事件载荷与现有契约一致。
+- **测试**：`internal/tailnet/watch_test.go`（InitialStatus/PeersChanged 上下线切换/新 peer/PeersRemoved/patch/State/SelfChange/旧 NetMap/空 peer/畸形行/未知字段、`httptest` unix socket 流式与顺序、EOF/HTTP 403/缺 socket/callback 错误、取消前即退出、真实 tailscaled v1.106.4 首条通知夹具 `testdata/watch-initial.json`）；`internal/monitor/tailnet_watch_test.go`（watch 事件即时上线/下线 + 设备事件 + SSE + 幂等、首快照基线不告警、后续新 peer 只告警一次、空 peer 保护 vs 非空缺失离线、Stopped 事件、退避重连/恢复/ctx 取消、无 watcher 时仅轮询）；`internal/config/config_test.go`（`LANTERN_TAILSCALE_WATCH` 默认/各取值/非法回退告警）。

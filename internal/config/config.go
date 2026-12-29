@@ -137,6 +137,10 @@ type Config struct {
 	// TailscaleRefresh is the tailnet node sync period
 	// (LANTERN_TAILSCALE_REFRESH; default 60s, clamped 10s..10m).
 	TailscaleRefresh time.Duration
+	// TailscaleWatch enables the real-time watch-ipn-bus stream
+	// (LANTERN_TAILSCALE_WATCH; default true; polling still runs as a
+	// fallback/reconcile).
+	TailscaleWatch bool
 
 	// --- Phase 2 metrics ---
 	// HealthInterval is the network-health probe period (LANTERN_HEALTH_INTERVAL;
@@ -396,6 +400,7 @@ func Load() Config {
 	cfg.TailscaleMode = DefaultTailscaleMode
 	cfg.TailscaleSocket = DefaultTailscaleSocket
 	cfg.TailscaleRefresh = DefaultTailscaleRefresh
+	cfg.TailscaleWatch = true
 	if raw := strings.ToLower(strings.TrimSpace(os.Getenv("LANTERN_TAILSCALE"))); raw != "" {
 		switch raw {
 		case "off", "0", "false", "disabled", "no":
@@ -421,6 +426,16 @@ func Load() Config {
 			cfg.TailscaleRefresh = d
 		} else {
 			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_TAILSCALE_REFRESH %q; using %s", raw, DefaultTailscaleRefresh))
+		}
+	}
+	if raw := strings.ToLower(strings.TrimSpace(os.Getenv("LANTERN_TAILSCALE_WATCH"))); raw != "" {
+		switch raw {
+		case "0", "false", "off", "no", "disabled":
+			cfg.TailscaleWatch = false
+		case "auto", "on", "1", "true", "enabled", "yes":
+			cfg.TailscaleWatch = true
+		default:
+			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_TAILSCALE_WATCH %q; using true", raw))
 		}
 	}
 	cfg.loadMetrics()

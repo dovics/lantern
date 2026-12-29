@@ -69,6 +69,10 @@ type Node struct {
 	// ID is the stable node id (Peer.ID, e.g. "nPeer00000000001"). Used as
 	// the device key inside LANtern (tailnet_id).
 	ID string `json:"id"`
+	// NodeID is Tailscale's numeric per-tailnet node ID (tailcfg.NodeID). It
+	// is only used to map watch-ipn-bus PeersRemoved entries back to StableID;
+	// device identity stays keyed on ID.
+	NodeID int64 `json:"node_id,omitempty"`
 	// PublicKey is the node's public key ("nodekey:...").
 	PublicKey string `json:"public_key,omitempty"`
 	// HostName is the display hostname. Tailscale reports "localhost" for
@@ -180,6 +184,7 @@ type rawTailnet struct {
 
 type rawNode struct {
 	ID             string    `json:"ID"`
+	NodeID         int64     `json:"NodeID"`
 	PublicKey      string    `json:"PublicKey"`
 	HostName       string    `json:"HostName"`
 	DNSName        string    `json:"DNSName"`
@@ -300,6 +305,13 @@ func normalizeStatus(raw *rawStatus) *Status {
 		seenID[n.ID] = true
 		peers = append(peers, n)
 	}
+	sortNodes(peers)
+	st.Peers = peers
+	return st
+}
+
+// sortNodes orders peers deterministically by primary IP, hostname, then ID.
+func sortNodes(peers []Node) {
 	sort.SliceStable(peers, func(i, j int) bool {
 		a, b := peers[i], peers[j]
 		ai, bi := a.PrimaryIP(), b.PrimaryIP()
@@ -316,8 +328,6 @@ func normalizeStatus(raw *rawStatus) *Status {
 		}
 		return a.ID < b.ID
 	})
-	st.Peers = peers
-	return st
 }
 
 func hasNodeData(n rawNode) bool {
@@ -353,6 +363,7 @@ func normalizeNode(rn rawNode, mapKey string, isSelf bool, backendState string) 
 	}
 	n := Node{
 		ID:             id,
+		NodeID:         rn.NodeID,
 		PublicKey:      strings.TrimSpace(rn.PublicKey),
 		HostName:       hostname,
 		DNSName:        dnsName,
