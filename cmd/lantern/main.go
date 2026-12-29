@@ -41,7 +41,7 @@ func run() error {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
 
-	logger.Info("starting lantern", "addr", cfg.Addr, "db", cfg.DBPath)
+	logger.Info("starting lantern", "addr", cfg.Addr, "db", cfg.DBPath, "scan_interval", cfg.ScanInterval.String())
 	for _, w := range cfg.Warnings {
 		logger.Warn("config warning", "msg", w)
 	}
@@ -130,6 +130,7 @@ func run() error {
 		ProbeTimeout:          cfg.ProbeTimeout,
 		TCPProbePorts:         cfg.TCPProbePorts,
 		ScanWindow:            cfg.ScanWindow,
+		ScanInterval:          cfg.ScanInterval,
 		DisableActive:         disableActive,
 		Tailnet:               tsOpts.client,
 		TailnetRefresh:        cfg.TailscaleRefresh,

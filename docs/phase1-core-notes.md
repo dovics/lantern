@@ -90,10 +90,11 @@
   - 新建设备、IP 变更、上线翻转、名称/服务变化时广播 SSE `device` 事件。
 - 被动 mDNS/SSDP 收到即触发同样路径（`onMulticastSighting`）：先按 IP 找已有设备；找不到则查邻居表，仍不行则暂存内存 hint，等 MAC 出现时合并。
 - `scanCh` 缓冲 1 的手动扫描请求由探活协程异步执行（若正在扫描则等待其结束后执行）。扫描各阶段通过 SSE `scan` 事件推送。
+- 定时全量扫描（`LANTERN_SCAN_INTERVAL`，默认 `1h`，`0`/`off` 关闭，钳制 1m–24h）：启动扫描与 `BaselineHold` 结束后开始计时，到点走同一 `runScan` 路径（`trigger="scheduled"`），不受启动基线抑制、新设备正常告警（`BeginBaseline` 仅启动扫描触发）；若到点时已有扫描在运行则跳过该轮并记日志。详见 `docs/periodic-scan-notes.md`。
 
 ### 1.10 新设备告警与基线（`monitor/alert.go`）
 
-- `AlertPolicy`: 启动时 `BeginBaseline()` → 首轮扫描 → 扫描完成后再保持 `BaselineHold=15s`（吸收首轮晚到的 ARP/mDNS/SSDP 回复）→ `EndBaseline()`。基线期间发现的 MAC 仍创建设备（写 DB，成为“已知”），但不告警。手动扫描立即 `EndBaseline()`。
+- `AlertPolicy`: 启动时 `BeginBaseline()` → 首轮扫描 → 扫描完成后再保持 `BaselineHold=15s`（吸收首轮晚到的 ARP/mDNS/SSDP 回复）→ `EndBaseline()`。基线期间发现的 MAC 仍创建设备（写 DB，成为“已知”），但不告警。手动扫描与定时扫描立即 `EndBaseline()`。
 - 基线后：只有 **DB 中不存在** 的新 MAC 才触发 `new_device` 通知（`notify.Center.Notify` 落库 + SSE `notification` 事件，带 `device_id`，标题“发现新设备”，正文 `IP · MAC · 厂商`），同一 MAC 进程内最多一次。
 - 重启时：已有 DB 设备在 `ingest` 中按 MAC 命中，不会走创建分支 → 不告警；首轮启动的基线窗口再兜底吸收新发现。实测：删除 DB 中一台在线设备后手动扫描约 20s 内触发 `new_device`；重启后 `found=19 new=0`，无任何新告警。
 
@@ -125,7 +126,7 @@
 | GET | `/api/devices/{id}/ips` | 新增：`{ips:[{ip,first_seen,last_seen}],count}`，最近优先 |
 | GET | `/api/devices/export?format=csv\|json` | 新增。CSV 列：`mac,ip,hostname,name,note,vendor,type,online,is_gateway,services,first_seen,last_seen,online_since,disconnects,uptime_seconds,current_uptime_seconds,type_source`；JSON：`{exported_at,count,devices:[Device + ip_history]}`；非法 format 400 |
 | POST | `/api/scan` | 新增：202 `{accepted,scan_id,status}`；monitor 未运行 503 |
-| GET | `/api/scan/status` | 新增：扁平字段 `running,scan_id,phase(neighbor/arp/mdns/ssdp/done),trigger(startup/manual),started_at,finished_at,last_scan_at,last_duration_ms,last_found,last_new,last_error,next_probe_at,probe_interval_sec` + 嵌套 `status` |
+| GET | `/api/scan/status` | 新增：扁平字段 `running,scan_id,phase(neighbor/arp/mdns/ssdp/done),trigger(startup/manual/scheduled),started_at,finished_at,last_scan_at,last_duration_ms,last_found,last_new,last_error,next_probe_at,probe_interval_sec,scan_interval_sec,next_scan_at` + 嵌套 `status` |
 | POST | `/api/devices/{id}/wol` | 改为真实发送；200 `{ok,mac,broadcast,targets}`；不再有 `placeholder` 字段 |
 | POST | `/api/wol` | 新增：任意 MAC 发送（`{"mac":"..."}`） |
 

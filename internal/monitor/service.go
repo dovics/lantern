@@ -23,6 +23,24 @@ import (
 // ICMP) is attempted while LANtern runs in degraded mode.
 var ErrDegraded = errors.New("monitor: running in degraded mode (missing raw socket capability)")
 
+// ErrScanRunning is returned when a scan is requested while another scan is
+// already in progress.
+var ErrScanRunning = errors.New("monitor: scan already running")
+
+// Scan trigger values reported in ScanState.Trigger / /api/scan/status and
+// in the SSE scan event payload.
+const (
+	// ScanTriggerStartup is the first full scan after process start; it runs
+	// under the new-device alert baseline.
+	ScanTriggerStartup = "startup"
+	// ScanTriggerManual is a scan requested through POST /api/scan.
+	ScanTriggerManual = "manual"
+	// ScanTriggerScheduled is a periodic full scan started by the scheduler
+	// (LANTERN_SCAN_INTERVAL). It is never suppressed by the startup baseline
+	// and new devices alert normally.
+	ScanTriggerScheduled = "scheduled"
+)
+
 // Options configures the monitor.
 type Options struct {
 	Store         *store.Store
@@ -38,6 +56,11 @@ type Options struct {
 	DisableActive bool
 	// SkipFirstScan makes the monitor skip the automatic startup scan (tests).
 	SkipFirstScan bool
+	// ScanInterval is the periodic full discovery scan period
+	// (LANTERN_SCAN_INTERVAL, default 1h set by config). Zero (or negative)
+	// disables the periodic scan. The first tick fires one interval after the
+	// startup scan/baseline finishes.
+	ScanInterval time.Duration
 	// BaselineHold keeps the new-device alert baseline active for this long
 	// after the startup scan finishes, so late replies to the first discovery
 	// round after a restart do not raise false "new device" alerts. Default 15s.
@@ -64,7 +87,7 @@ type ScanState struct {
 	Running        bool       `json:"running"`
 	ScanID         int64      `json:"scan_id"`
 	Phase          string     `json:"phase,omitempty"` // neighbor|arp|mdns|ssdp|tailscale|classify|done
-	Trigger        string     `json:"trigger"`         // startup|manual
+	Trigger        string     `json:"trigger"`         // startup|manual|scheduled
 	StartedAt      *time.Time `json:"started_at,omitempty"`
 	FinishedAt     *time.Time `json:"finished_at,omitempty"`
 	LastScanAt     *time.Time `json:"last_scan_at,omitempty"`
@@ -89,6 +112,11 @@ type ScanStatus struct {
 	LastError        string     `json:"last_error,omitempty"`
 	NextProbeAt      *time.Time `json:"next_probe_at,omitempty"`
 	ProbeIntervalSec int64      `json:"probe_interval_sec"`
+	// ScanIntervalSec is the periodic full scan period in seconds (0 = off).
+	ScanIntervalSec int64 `json:"scan_interval_sec"`
+	// NextScanAt is the next scheduled periodic scan time, when enabled and
+	// the startup scan/baseline has finished.
+	NextScanAt *time.Time `json:"next_scan_at,omitempty"`
 }
 
 // NetworkStatus is the public-facing summary shown in the top bar. PublicIP
@@ -145,6 +173,15 @@ type Service struct {
 	scan    ScanState
 	scanSeq int64
 	scanCh  chan struct{} // buffered(1): pending manual scan request
+	// scanFn runs one discovery scan; overridable in tests. Defaults to runScan.
+	scanFn func(ctx context.Context, trigger string) (scanResult, error)
+	// startupDone is closed once the startup scan and its baseline hold have
+	// finished (or immediately when SkipFirstScan is set). The periodic scan
+	// loop waits on it before starting its ticker.
+	startupDone chan struct{}
+
+	nextScanMu sync.Mutex
+	nextScanAt time.Time
 
 	// probeLoop bookkeeping
 	nextProbeMu sync.Mutex
@@ -216,6 +253,10 @@ func New(opts Options) (*Service, error) {
 		policy:   NewAlertPolicy(),
 		scanCh:   make(chan struct{}, 1),
 	}
+	s.scanFn = s.runScan
+	done := make(chan struct{})
+	close(done)
+	s.startupDone = done
 	s.tailnetRefresh = opts.TailnetRefresh
 	if opts.TailnetDisabled {
 		s.tailnet = nil
@@ -469,16 +510,40 @@ func (s *Service) Start(ctx context.Context) error {
 	// Startup scan: enters the alert baseline first so nothing found during
 	// it raises a new_device notification.
 	if !s.opts.SkipFirstScan {
+		s.startupDone = make(chan struct{})
 		s.policy.BeginBaseline()
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
+			defer s.markStartupDone()
 			s.runStartupScan(runCtx)
 		}()
 	} else {
 		s.policy.EndBaseline()
+		s.markStartupDone()
+	}
+
+	// Periodic full discovery scan (LANTERN_SCAN_INTERVAL). Waits for the
+	// startup scan/baseline to finish, then fires every ScanInterval.
+	if s.opts.ScanInterval > 0 {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.periodicScanLoop(runCtx)
+		}()
+	} else {
+		s.log.Info("periodic discovery scan disabled")
 	}
 	return nil
+}
+
+// markStartupDone closes startupDone exactly once.
+func (s *Service) markStartupDone() {
+	select {
+	case <-s.startupDone:
+	default:
+		close(s.startupDone)
+	}
 }
 
 // Stop cancels background work and waits for it to finish, then closes the
@@ -500,7 +565,7 @@ func (s *Service) Stop() {
 }
 
 func (s *Service) runStartupScan(ctx context.Context) {
-	res, err := s.runScan(ctx, "startup")
+	res, err := s.runScan(ctx, ScanTriggerStartup)
 	// Hold the baseline briefly after the scan so late replies to the first
 	// discovery round (slow Wi-Fi devices answering ARP/mDNS/SSDP slightly
 	// after the scan window) are also treated as known. An explicit manual
@@ -565,15 +630,23 @@ func (s *Service) ScanStatus() ScanStatus {
 	s.nextProbeMu.Lock()
 	next := s.nextProbeAt
 	s.nextProbeMu.Unlock()
+	s.nextScanMu.Lock()
+	nextScan := s.nextScanAt
+	s.nextScanMu.Unlock()
 	out := ScanStatus{
 		Running: st.Running, ScanID: st.ScanID, Phase: st.Phase, Trigger: st.Trigger,
 		StartedAt: st.StartedAt, FinishedAt: st.FinishedAt, LastScanAt: st.LastScanAt,
 		LastDurationMS: st.LastDurationMS, LastFound: st.LastFound, LastNew: st.LastNew,
 		LastError: st.LastError, ProbeIntervalSec: int64(s.opts.ProbeInterval.Seconds()),
+		ScanIntervalSec: int64(s.opts.ScanInterval / time.Second),
 	}
 	if !next.IsZero() {
 		n := next
 		out.NextProbeAt = &n
+	}
+	if !nextScan.IsZero() {
+		n := nextScan
+		out.NextScanAt = &n
 	}
 	return out
 }
@@ -593,14 +666,14 @@ func (s *Service) setScanPhase(phase string) {
 // /24 sweep (when raw sockets work and not in degraded mode), then an active
 // mDNS/SSDP query window. It ingests every sighting.
 func (s *Service) runScan(ctx context.Context, trigger string) (scanResult, error) {
-	if trigger != "startup" {
-		// Manual scans are never baseline: new MACs alert.
+	if trigger != ScanTriggerStartup {
+		// Manual and scheduled scans are never baseline: new MACs alert.
 		s.policy.EndBaseline()
 	}
 	s.scanMu.Lock()
 	if s.scan.Running {
 		s.scanMu.Unlock()
-		return scanResult{}, errors.New("scan already running")
+		return scanResult{}, ErrScanRunning
 	}
 	s.scanSeq++
 	id := s.scanSeq

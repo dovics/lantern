@@ -243,6 +243,10 @@ export interface ScanStatus {
   last_error?: string
   next_probe_at?: string | null
   probe_interval_sec: number
+  /** Periodic full scan interval in seconds (0 = disabled). */
+  scan_interval_sec?: number
+  /** Next scheduled periodic scan time. */
+  next_scan_at?: string | null
 }
 
 export interface NetworkStatus {

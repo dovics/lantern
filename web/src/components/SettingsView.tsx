@@ -193,7 +193,8 @@ export function SettingsView({ health, system, scan, healthError, systemError, d
             扫描与探活
           </div>
           <p className="mb-4 text-[11.5px] text-slate-500">
-            探活周期与扫描窗口由后端环境变量（<span className="font-mono text-slate-400">LANTERN_PROBE_INTERVAL</span> 等）在启动时决定，页面只读展示后台实际生效值，不支持热修改。
+            探活周期、扫描窗口与定时全量扫描周期由后端环境变量（<span className="font-mono text-slate-400">LANTERN_PROBE_INTERVAL</span> /{' '}
+            <span className="font-mono text-slate-400">LANTERN_SCAN_INTERVAL</span> 等）在启动时决定，页面只读展示后台实际生效值，不支持热修改。
           </p>
           <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
             <KeyVal label="探活间隔（后台实际值）" value={scanInfo?.probe_interval_sec ? `${scanInfo.probe_interval_sec} 秒` : '—'} mono />
@@ -215,6 +216,25 @@ export function SettingsView({ health, system, scan, healthError, systemError, d
               value={
                 scanInfo?.last_scan_at
                   ? `发现 ${scanInfo.last_found} · 新 ${scanInfo.last_new}${scanInfo.last_duration_ms ? ` · ${(scanInfo.last_duration_ms / 1000).toFixed(1)}s` : ''}`
+                  : '—'
+              }
+            />
+            <KeyVal
+              label="定时全量扫描"
+              value={
+                scanInfo?.scan_interval_sec
+                  ? `每 ${formatInterval(scanInfo.scan_interval_sec)}`
+                  : scanInfo?.scan_interval_sec === 0
+                    ? '已关闭'
+                    : '—'
+              }
+              mono
+            />
+            <KeyVal
+              label="下次定时扫描"
+              value={
+                scanInfo?.next_scan_at
+                  ? `${parseServerTime(scanInfo.next_scan_at)?.toLocaleTimeString('zh-CN', { hour12: false }) ?? '—'}（${relativeFromDate(parseServerTime(scanInfo.next_scan_at))}）`
                   : '—'
               }
             />
@@ -480,6 +500,12 @@ export function SettingsView({ health, system, scan, healthError, systemError, d
       </div>
     </div>
   )
+}
+
+function formatInterval(sec: number): string {
+  if (sec >= 3600) return sec % 3600 === 0 ? `${sec / 3600} 小时` : `${(sec / 3600).toFixed(1)} 小时`
+  if (sec >= 60) return sec % 60 === 0 ? `${sec / 60} 分钟` : `${(sec / 60).toFixed(1)} 分钟`
+  return `${sec} 秒`
 }
 
 function KeyVal({

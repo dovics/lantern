@@ -20,6 +20,12 @@ const (
 	DefaultUPnPInterval     = 60 * time.Second
 	DefaultPublicIPInterval = 60 * time.Second
 	MinPublicIPInterval     = 15 * time.Second
+	// DefaultScanInterval is the periodic full discovery scan period
+	// (LANTERN_SCAN_INTERVAL; default 1h; "0"/"off" disables).
+	DefaultScanInterval = time.Hour
+	// MinScanInterval / MaxScanInterval clamp LANTERN_SCAN_INTERVAL.
+	MinScanInterval = time.Minute
+	MaxScanInterval = 24 * time.Hour
 	// DefaultTailscaleSocket is tailscaled's LocalAPI Unix socket.
 	DefaultTailscaleSocket = "/var/run/tailscale/tailscaled.sock"
 	// DefaultTailscaleRefresh is the tailnet status sync period.
@@ -77,6 +83,10 @@ type Config struct {
 	// ScanWindow is how long active mDNS/SSDP queries listen for replies
 	// (LANTERN_SCAN_WINDOW). Default 3s.
 	ScanWindow time.Duration
+	// ScanInterval is the periodic full discovery scan period
+	// (LANTERN_SCAN_INTERVAL). Default 1h; "0"/"off" disables the periodic
+	// scan; clamped to 1m..24h.
+	ScanInterval time.Duration
 	// UPnPInterval is the UPnP reconcile / keep-alive / rebuild period
 	// (LANTERN_UPNP_INTERVAL). Default 60s, clamped to 15s..10m.
 	UPnPInterval time.Duration
@@ -167,6 +177,7 @@ func Load() Config {
 		ProbeInterval:        DefaultProbeInterval,
 		ProbeTimeout:         DefaultProbeTimeout,
 		ScanWindow:           DefaultScanWindow,
+		ScanInterval:         DefaultScanInterval,
 		UPnPInterval:         DefaultUPnPInterval,
 		PublicIPInterval:     DefaultPublicIPInterval,
 		UPnPOnlyLocalTargets: true,
@@ -217,6 +228,27 @@ func Load() Config {
 	}
 	if cfg.ScanWindow > 30*time.Second {
 		cfg.ScanWindow = 30 * time.Second
+	}
+
+	// Periodic full scan interval: "0"/"0s"/"off" disables; otherwise
+	// clamped to 1m..24h; invalid values fall back to the 1h default.
+	if raw := strings.TrimSpace(os.Getenv("LANTERN_SCAN_INTERVAL")); raw != "" {
+		lower := strings.ToLower(raw)
+		if lower == "0" || lower == "0s" || lower == "off" {
+			cfg.ScanInterval = 0
+		} else if d, err := ParseDuration(raw); err == nil && d > 0 {
+			if d < MinScanInterval {
+				cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("LANTERN_SCAN_INTERVAL %s too small; clamping to %s", d, MinScanInterval))
+				d = MinScanInterval
+			}
+			if d > MaxScanInterval {
+				cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("LANTERN_SCAN_INTERVAL %s too large; clamping to %s", d, MaxScanInterval))
+				d = MaxScanInterval
+			}
+			cfg.ScanInterval = d
+		} else {
+			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_SCAN_INTERVAL %q; using %s", raw, DefaultScanInterval))
+		}
 	}
 
 	portsRaw := envOr("LANTERN_PROBE_PORTS", DefaultProbePorts)

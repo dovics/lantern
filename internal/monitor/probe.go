@@ -54,7 +54,7 @@ func (s *Service) probeLoop(ctx context.Context) {
 					case <-time.After(250 * time.Millisecond):
 					}
 				}
-				if _, err := s.runScan(ctx, "manual"); err != nil && ctx.Err() == nil {
+				if _, err := s.runScan(ctx, ScanTriggerManual); err != nil && ctx.Err() == nil {
 					s.log.Debug("manual scan skipped", "err", err)
 				}
 			}()

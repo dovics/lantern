@@ -36,6 +36,8 @@ services:
       LANTERN_PROBE_PORTS: "80,443,22,445,62078"
       # Active mDNS/SSDP query window during startup / manual scans:
       LANTERN_SCAN_WINDOW: "3s"
+      # Periodic full discovery scan period (1m-24h; "0"/"off" disables):
+      LANTERN_SCAN_INTERVAL: "1h"
       # UPnP reconcile / keep-alive / rebuild period (15s-10m):
       LANTERN_UPNP_INTERVAL: "60s"
       # Public IP poll period; "0" disables. Reminder only -- no DDNS update.

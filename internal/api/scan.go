@@ -48,6 +48,8 @@ func (s *Server) handleScanStatus(w http.ResponseWriter, r *http.Request) {
 		"last_error":         st.LastError,
 		"next_probe_at":      st.NextProbeAt,
 		"probe_interval_sec": st.ProbeIntervalSec,
+		"scan_interval_sec":  st.ScanIntervalSec,
+		"next_scan_at":       st.NextScanAt,
 		"status":             st,
 	})
 }

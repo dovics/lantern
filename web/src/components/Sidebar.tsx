@@ -121,7 +121,11 @@ export function Sidebar({ active, onChange, deviceCount, unread, scan, degraded,
           <div className="flex items-center justify-between text-[10px] text-slate-600">
             <span>发现 {scan.last_found}</span>
             {scan.last_new > 0 && <span className="text-emerald-300/80">新 {scan.last_new}</span>}
-            <span>探活 {scan.probe_interval_sec}s</span>
+            <span>
+              {scan.scan_interval_sec
+                ? `定时 ${scan.scan_interval_sec >= 3600 ? `${Math.round(scan.scan_interval_sec / 3600)}h` : `${Math.round(scan.scan_interval_sec / 60)}m`}`
+                : `探活 ${scan.probe_interval_sec}s`}
+            </span>
           </div>
         )}
         {degraded && (
