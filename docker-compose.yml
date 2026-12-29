@@ -38,6 +38,13 @@ services:
       LANTERN_SCAN_WINDOW: "3s"
       # Periodic full discovery scan period (1m-24h; "0"/"off" disables):
       LANTERN_SCAN_INTERVAL: "1h"
+      # Adaptive fast probe for devices that just went offline (1s-60s;
+      # "0"/"off" disables): only recently offline devices are probed this
+      # often, so a returning device is detected within seconds.
+      LANTERN_FAST_PROBE_INTERVAL: "5s"
+      # How long after going offline a device stays eligible for fast probing
+      # (10s-1h; "0"/"off" disables fast probing):
+      LANTERN_RECENT_OFFLINE_WINDOW: "5m"
       # UPnP reconcile / keep-alive / rebuild period (15s-10m):
       LANTERN_UPNP_INTERVAL: "60s"
       # Public IP poll period; "0" disables. Reminder only -- no DDNS update.

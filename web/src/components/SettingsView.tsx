@@ -326,6 +326,17 @@ export function SettingsView({ health, system, scan, healthError, systemError, d
               mono
             />
             <KeyVal
+              label="快速探活（刚离线设备）"
+              value={
+                scanInfo?.fast_probe_enabled
+                  ? `每 ${formatInterval(scanInfo.fast_probe_interval_sec ?? 0)} · 窗口 ${formatInterval(scanInfo.recent_offline_window_sec ?? 0)}`
+                  : scanInfo?.fast_probe_enabled === false
+                    ? '已关闭'
+                    : '—'
+              }
+              mono
+            />
+            <KeyVal
               label="下次定时扫描"
               value={
                 scanInfo?.next_scan_at

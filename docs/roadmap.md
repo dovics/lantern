@@ -176,3 +176,12 @@
 - 主人反馈“新设备发现有点太慢”，新增周期全量扫描：默认每 1 小时一次（`LANTERN_SCAN_INTERVAL`，Go duration 或秒数，`0`/`off` 关闭，钳制 1m–24h），与手动 `POST /api/scan` 共用 `runScan` 路径与 SSE `scan` 进度（`trigger="scheduled"`）。
 - 启动扫描及基线保持结束后才开始计时；到点时若已有扫描在运行则跳过本轮并记日志；不受启动基线抑制，新设备正常告警；服务关闭/ctx 取消时干净退出。详见 `docs/periodic-scan-notes.md`。
 
+---
+
+## 2026-12-29 增量：实时设备感知（netlink 邻居事件 + AF_PACKET ARP 被动嗅探 + 最近离线短周期快速探活）
+
+实现说明见 `docs/realtime-detect-notes.md`（分支 `lantern-dev/realtime-detect`）：
+
+- netlink `RTM_NEWNEIGH`/`RTM_DELNEIGH` 订阅 + AF_PACKET `ETH_P_ARP` 被动嗅探（仅 ARP 帧进用户态、固定 42 字节解析、按设备 5s 限流），正向证据走原有 `Tracker.Confirm`/`ingest`（已在线不刷 SSE，新设备可被动发现，冲突 IP 不确认也不建行）；DEL/FAILED/INCOMPLETE 仅作离线提示；不可用时静默降级、错误 1s–30s 退避重连。
+- 新增 `LANTERN_FAST_PROBE_INTERVAL`（默认 `5s`，1s–60s，`0`/`off` 关闭）与 `LANTERN_RECENT_OFFLINE_WINDOW`（默认 `5m`，10s–1h，`0`/`off` 关闭）：只对窗口内离线的设备以 5s 短周期探活，成功即上线，失败不计 miss、不翻转离线；与 45s 基础轮共享 in-flight 互斥。
+- `GET /api/scan/status` / `/api/system` 新增 `fast_probe_interval_sec`、`recent_offline_window_sec`、`fast_probe_enabled`；SettingsView「扫描与探活」只读展示；无新增迁移（schema 仍 14）。

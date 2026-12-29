@@ -65,6 +65,8 @@ cd web && npm run dev                      # http://localhost:5173
 | `LANTERN_PROBE_PORTS` | `80,443,22,445,62078` | TCP 兜底探测端口（逗号分隔） |
 | `LANTERN_SCAN_WINDOW` | `3s` | 启动/手动/定时扫描时主动 mDNS/SSDP 查询监听窗口 |
 | `LANTERN_SCAN_INTERVAL` | `1h` | 定时全量发现扫描周期（接受 Go duration 或秒数；`0`/`off` 关闭；钳制 1m–24h）。启动扫描与基线窗口结束后开始计时；若到点时已有扫描在运行则跳过该轮 |
+| `LANTERN_FAST_PROBE_INTERVAL` | `5s` | 对**最近离线**设备的快速探活周期（接受 Go duration 或秒数；`0`/`off` 关闭；钳制 1s–60s）。只探测离线时间在窗口内的设备，成功即上线，失败不计 miss |
+| `LANTERN_RECENT_OFFLINE_WINDOW` | `5m` | 设备离线后仍被快速探活的窗口（接受 Go duration 或秒数；`0`/`off` 关闭快速探活；钳制 10s–1h） |
 | `LANTERN_UPNP_INTERVAL` | `60s` | UPnP 映射对账/保活/重建周期（钳制 15s–10m） |
 | `LANTERN_PUBLIC_IP_INTERVAL` | `60s` | 公网 IP 轮询周期；`0` 关闭；最小 15s |
 | `LANTERN_UPNP_DISABLED` | 未设置 | 设为 `1` 完全关闭 UPnP 服务（端口映射接口降级） |

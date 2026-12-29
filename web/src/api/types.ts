@@ -425,6 +425,12 @@ export interface ScanStatus {
   scan_interval_sec?: number
   /** Next scheduled periodic scan time. */
   next_scan_at?: string | null
+  /** Adaptive fast probe interval for recently offline devices (0 = disabled). */
+  fast_probe_interval_sec?: number
+  /** How long a just-offline device stays eligible for fast probing. */
+  recent_offline_window_sec?: number
+  /** True when fast probing is enabled. */
+  fast_probe_enabled?: boolean
 }
 
 export interface NetworkStatus {
