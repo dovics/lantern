@@ -42,6 +42,13 @@ const (
 	KindMedia         = "media"
 	KindIoT           = "iot"
 	KindOther         = "other"
+
+	// Extended kinds (service catalog enhancement, migration 0013).
+	KindVNC    = "vnc"
+	KindSMB    = "smb"
+	KindCamera = "camera"
+	KindOllama = "ollama"
+	KindApple  = "apple"
 )
 
 // CatalogItem IDs are stable strings: "dev-<deviceID>-<kind>-<primary port>"
@@ -101,6 +108,36 @@ func deriveDevice(d scanner.Device, gatewayIP string) []ServiceItem {
 			svcList = append(svcList, s)
 		}
 	}
+	// mDNS service instances (SRV service label + port + instance name).
+	mdnsSvcPorts := map[string][]int{}
+	mdnsPortOpen := map[int]bool{}
+	for _, inst := range d.MDNSServices {
+		label := strings.ToLower(strings.TrimSpace(inst.Service))
+		if label == "" {
+			continue
+		}
+		if inst.Port > 0 && inst.Port <= 65535 {
+			mdnsSvcPorts[label] = append(mdnsSvcPorts[label], inst.Port)
+			mdnsPortOpen[inst.Port] = true
+		} else if _, ok := mdnsSvcPorts[label]; !ok {
+			mdnsSvcPorts[label] = []int{}
+		}
+	}
+	mdnsPortsFor := func(names ...string) []int {
+		var out []int
+		for _, n := range names {
+			out = mergePorts(out, mdnsSvcPorts[n]...)
+		}
+		return out
+	}
+	hasMDNS := func(names ...string) bool {
+		for _, n := range names {
+			if _, ok := mdnsSvcPorts[n]; ok {
+				return true
+			}
+		}
+		return false
+	}
 	hasSvc := func(names ...string) bool {
 		for _, n := range names {
 			if svcs[n] {
@@ -112,6 +149,22 @@ func deriveDevice(d scanner.Device, gatewayIP string) []ServiceItem {
 	firstSvc := func(names ...string) string {
 		for _, n := range names {
 			if svcs[n] {
+				return n
+			}
+		}
+		return ""
+	}
+	// svcOrMDNS reports whether any name is present as an mDNS/SSDP service
+	// label (d.Services) or as an mDNS SRV instance (d.MDNSServices).
+	svcOrMDNS := func(names ...string) bool {
+		return hasSvc(names...) || hasMDNS(names...)
+	}
+	firstSvcOrMDNS := func(names ...string) string {
+		if n := firstSvc(names...); n != "" {
+			return n
+		}
+		for _, n := range names {
+			if _, ok := mdnsSvcPorts[n]; ok {
 				return n
 			}
 		}
@@ -158,13 +211,41 @@ func deriveDevice(d scanner.Device, gatewayIP string) []ServiceItem {
 	}
 
 	// --- per-port http(s) web services ---
-	webPorts := map[int]bool{80: false, 443: true, 8080: false, 8000: false, 8443: true, 8008: false, 8888: false, 5000: false, 5001: true}
+	webSvcSignalMDNS := false
+	webPorts := map[int]bool{
+		80: false, 443: true, 8080: false, 8000: false, 8443: true, 8008: false,
+		8888: false, 5000: false, 5001: true,
+		// Common plain-HTTP admin/dev dashboards added with the extended
+		// fingerprint ports.
+		3000: false, 3001: false, 8006: true, 8081: false, 8088: false, 8090: false,
+		8880: false, 9000: false, 9001: false, 9090: false, 9091: false, 9443: true,
+		10000: false, 18080: false, 30000: false,
+	}
 	if d.HTTPPort > 0 {
 		if _, known := webPorts[d.HTTPPort]; !known {
 			webPorts[d.HTTPPort] = false
 		}
 	}
-	isOpen := func(p int) bool { return portSet[p] || (d.HTTPPort == p && (d.HTTPTitle != "" || d.HTTPServer != "")) }
+	// mDNS http/https instances contribute web ports even when not in open_ports.
+	for _, p := range mdnsPortsFor("http", "web", "www") {
+		if _, known := webPorts[p]; !known {
+			webPorts[p] = false
+		}
+	}
+	for _, p := range mdnsPortsFor("https") {
+		webPorts[p] = true
+	}
+	if hasMDNS("http", "web", "www") {
+		// Instance without a port: still counts as a web service signal.
+		webSvcSignalMDNS = true
+	}
+	isOpen := func(p int) bool {
+		return portSet[p] || mdnsPortOpen[p] || (d.HTTPPort == p && (d.HTTPTitle != "" || d.HTTPServer != ""))
+	}
+
+	if hasMDNS("https") {
+		webSvcSignalMDNS = true
+	}
 
 	modelText := strings.ToLower(d.Model + " " + d.Hostname + " " + d.Vendor)
 	// Known app services by port first (higher specificity than generic web).
@@ -186,12 +267,100 @@ func deriveDevice(d scanner.Device, gatewayIP string) []ServiceItem {
 			"8096 端口或 Jellyfin 特征", portSet[8096])
 		add(it)
 	}
+	// --- VNC remote desktop ---
+	vncPorts := mergePorts(portsPresent(portSet, 5900, 5901), mdnsPortsFor("vnc", "rfb")...)
+	vncSvc := svcOrMDNS("vnc", "rfb")
+	if len(vncPorts) > 0 || vncSvc {
+		primary := 5900
+		if len(vncPorts) > 0 {
+			primary = vncPorts[0]
+		}
+		var u *string
+		if d.IP != "" {
+			sv := "vnc://" + hostForURL(d.IP) + ":" + strconv.Itoa(primary)
+			u = &sv
+		}
+		reason := "VNC 端口或服务"
+		if vncSvc && len(vncPorts) == 0 {
+			reason = "mDNS/SSDP " + firstSvcOrMDNS("vnc", "rfb") + " 服务"
+		}
+		it := newItem(base(), d, KindVNC, "VNC 远程桌面", "vnc",
+			pickSource(len(vncPorts) > 0, vncSvc, false),
+			vncPorts, u, 0.9, reason, len(vncPorts) > 0)
+		add(it)
+	}
+	// --- SMB / file sharing (independent from the device-level nas item) ---
+	smbPorts := mergePorts(portsPresent(portSet, 445, 139), mdnsPortsFor("smb", "cifs", "afp", "timemachine", "nfs", "afpovertcp")...)
+	smbSvc := svcOrMDNS("smb", "cifs", "afp", "timemachine", "nfs", "afpovertcp")
+	if len(smbPorts) > 0 || smbSvc {
+		var u *string
+		if d.IP != "" {
+			sv := "smb://" + hostForURL(d.IP) + "/"
+			u = &sv
+		}
+		reason := "SMB/文件共享端口或服务"
+		if smbSvc {
+			reason = "文件共享服务（" + firstSvcOrMDNS("smb", "cifs", "afp", "timemachine", "nfs", "afpovertcp") + "）"
+		}
+		it := newItem(base(), d, KindSMB, "SMB/文件共享", "smb",
+			pickSource(len(smbPorts) > 0, smbSvc, false),
+			smbPorts, u, 0.85, reason, len(smbPorts) > 0)
+		add(it)
+	}
+	// --- Network cameras (RTSP) ---
+	camPorts := mergePorts(portsPresent(portSet, 554, 8554), mdnsPortsFor("rtsp", "onvif")...)
+	camSvc := svcOrMDNS("rtsp", "onvif", "_rtsp")
+	if len(camPorts) > 0 || camSvc {
+		primary := 554
+		if len(camPorts) > 0 {
+			primary = camPorts[0]
+		}
+		var u *string
+		if d.IP != "" {
+			sv := "rtsp://" + hostForURL(d.IP) + ":" + strconv.Itoa(primary) + "/"
+			u = &sv
+		}
+		reason := "RTSP 摄像头端口或服务"
+		if camSvc {
+			reason = "摄像头/RTSP 服务（" + firstSvcOrMDNS("rtsp", "onvif", "_rtsp") + "）"
+		}
+		it := newItem(base(), d, KindCamera, "摄像头/RTSP 视频流", "rtsp",
+			pickSource(len(camPorts) > 0, camSvc, false),
+			camPorts, u, 0.85, reason, len(camPorts) > 0)
+		add(it)
+	}
+	// --- Ollama (local LLM server) ---
+	httpBlob := strings.ToLower(d.HTTPTitle + " " + d.HTTPServer)
+	ollamaHit := isOpen(11434) || hasSvc("ollama") || strings.Contains(httpBlob, "ollama") || strings.Contains(modelText, "ollama")
+	if ollamaHit {
+		ollamaPorts := portsPresent(portSet, 11434)
+		if len(ollamaPorts) == 0 {
+			ollamaPorts = []int{11434}
+		}
+		reason := "11434 端口或 Ollama 特征"
+		source := "port"
+		if !portSet[11434] && !isOpen(11434) {
+			source = "service"
+			reason = "HTTP 标题/Server 含 Ollama"
+		}
+		it := newItem(base(), d, KindOllama, "Ollama (本地大模型)", "http", source,
+			ollamaPorts, httpURL(11434, false), 0.9, reason, portSet[11434])
+		add(it)
+	}
+
 	// --- NAS: vendor keywords, NAS-only ports, file sharing services ---
-	nasPorts := portsPresent(portSet, 5000, 5001, 445, 548)
+	// 445/139 are SMB ports handled by the dedicated smb kind below; they
+	// only count as NAS evidence for a device that has other NAS traits (5000/
+	// 5001/548, a NAS vendor or a file-sharing service label), so a plain
+	// Windows/SMB host does not become a NAS.
+	nasPorts := portsPresent(portSet, 5000, 5001, 548)
 	nasFileSvc := firstSvc("smb", "cifs", "afp", "timemachine", "nfs", "dsm", "qnap")
 	nasVendor := strings.Contains(modelText, "synology") || strings.Contains(modelText, "diskstation") ||
 		strings.Contains(modelText, "qnap") || strings.Contains(modelText, "truenas") || strings.Contains(modelText, "freenas") ||
 		strings.Contains(modelText, "unraid") || d.Type == scanner.TypeNAS
+	if nasVendor || nasFileSvc != "" {
+		nasPorts = mergePorts(nasPorts, portsPresent(portSet, 445, 139)...)
+	}
 	if len(nasPorts) > 0 || nasFileSvc != "" || nasVendor {
 		label := "NAS 文件服务"
 		if nasVendor && (strings.Contains(modelText, "synology") || strings.Contains(modelText, "diskstation")) {
@@ -229,7 +398,9 @@ func deriveDevice(d scanner.Device, gatewayIP string) []ServiceItem {
 	}
 	// --- printers ---
 	printerPorts := portsPresent(portSet, 631, 9100, 515)
-	if len(printerPorts) > 0 || hasSvc("ipp", "ipps", "printer", "printer-service", "lpd", "pdl-datastream") || d.Type == scanner.TypePrinter {
+	printerPorts = mergePorts(printerPorts, mdnsPortsFor("ipp", "ipps", "printer", "pdl-datastream")...)
+	printerSvcResolved := svcOrMDNS("ipp", "ipps", "printer", "printer-service", "lpd", "pdl-datastream")
+	if len(printerPorts) > 0 || printerSvcResolved || d.Type == scanner.TypePrinter {
 		proto := "ipp"
 		var u *string
 		if isOpen(631) {
@@ -240,15 +411,25 @@ func deriveDevice(d scanner.Device, gatewayIP string) []ServiceItem {
 			u = &sv
 		}
 		it := newItem(base(), d, KindPrinter, "打印机", proto,
-			pickSource(len(printerPorts) > 0, hasSvc("ipp", "ipps", "printer", "printer-service", "lpd", "pdl-datastream"), d.Type == scanner.TypePrinter),
+			pickSource(len(printerPorts) > 0, printerSvcResolved, d.Type == scanner.TypePrinter),
 			printerPorts, u, 0.9, "打印端口/服务或打印机类型", len(printerPorts) > 0)
 		add(it)
 	}
 	// --- airplay (mDNS) ---
-	if hasSvc("airplay", "raop") {
+	if svcOrMDNS("airplay", "raop") {
+		apPorts := mergePorts(portsPresent(portSet, 7000, 5000, 49152), mdnsPortsFor("airplay", "raop")...)
 		it := newItem(base(), d, KindAirPlay, "AirPlay 投屏/音频", "airplay", "mdns",
-			portsPresent(portSet, 7000, 5000, 49152), nil, 0.9,
-			"mDNS "+firstSvc("airplay", "raop")+" 服务", false)
+			apPorts, nil, 0.9,
+			"mDNS "+firstSvcOrMDNS("airplay", "raop")+" 服务", false)
+		add(it)
+	}
+	// --- Apple device services (companion-link / asquic / rdlink / ...) ---
+	appleSvc := firstSvcOrMDNS("companion-link", "asquic", "apple-mobile-device", "rdlink", "sleep-proxy", "touch-able", "appletv-v2", "apple_device")
+	if appleSvc != "" {
+		applePorts := mdnsPortsFor("companion-link", "asquic", "apple-mobile-device", "rdlink", "sleep-proxy", "touch-able", "appletv-v2")
+		applePorts = mergePorts(applePorts, portsPresent(portSet, 49152, 49153, 49154)...)
+		it := newItem(base(), d, KindApple, "Apple 服务 ("+appleSvc+")", "mdns", "mdns",
+			applePorts, nil, 0.85, "Apple 专属 mDNS 服务（"+appleSvc+"）", false)
 		add(it)
 	}
 	// --- router / IGD ---
@@ -286,26 +467,34 @@ func deriveDevice(d scanner.Device, gatewayIP string) []ServiceItem {
 		add(it)
 	}
 	// --- ssh ---
-	if isOpen(22) || hasSvc("ssh", "sftp-ssh") {
+	if isOpen(22) || svcOrMDNS("ssh", "sftp-ssh") {
+		sshPorts := mergePorts(portsPresent(portSet, 22), mdnsPortsFor("ssh", "sftp-ssh")...)
+		if len(sshPorts) == 0 {
+			sshPorts = []int{22}
+		}
+		primary := 22
+		if !portSet[22] && len(sshPorts) > 0 {
+			primary = sshPorts[0]
+		}
 		var u *string
 		if d.IP != "" {
-			sv := "ssh://" + hostForURL(d.IP) + ":22/"
+			sv := "ssh://" + hostForURL(d.IP) + ":" + strconv.Itoa(primary) + "/"
 			u = &sv
 		}
 		it := newItem(base(), d, KindSSH, "SSH 远程登录", "ssh",
-			pickSource(portSet[22], hasSvc("ssh", "sftp-ssh"), false),
-			[]int{22}, u, 0.9, "22 端口或 ssh 服务标签", portSet[22])
+			pickSource(portSet[22], svcOrMDNS("ssh", "sftp-ssh"), false),
+			sshPorts, u, 0.9, "22 端口或 ssh 服务标签", portSet[22])
 		add(it)
 	}
 	// --- rdp ---
-	if isOpen(3389) || hasSvc("rdp", "ms-wbt-server") {
+	if isOpen(3389) || svcOrMDNS("rdp", "ms-wbt-server") {
 		var u *string
 		if d.IP != "" {
 			sv := "rdp://" + hostForURL(d.IP) + ":3389"
 			u = &sv
 		}
 		it := newItem(base(), d, KindRDP, "远程桌面 (RDP)", "rdp",
-			pickSource(portSet[3389], hasSvc("rdp", "ms-wbt-server"), false),
+			pickSource(portSet[3389], svcOrMDNS("rdp", "ms-wbt-server"), false),
 			[]int{3389}, u, 0.9, "3389 端口或 rdp 服务标签", portSet[3389])
 		add(it)
 	}
@@ -329,7 +518,8 @@ func deriveDevice(d scanner.Device, gatewayIP string) []ServiceItem {
 	}
 	sort.Ints(webPortsOpen)
 	webSvc := hasSvc("web", "http", "https", "www", "nginx", "apache", "caddy", "traefik")
-	if len(webPortsOpen) > 0 || webSvc || d.HTTPTitle != "" || d.HTTPServer != "" {
+	mdnsWebSvc := hasMDNS("web", "http", "https", "www")
+	if len(webPortsOpen) > 0 || webSvc || mdnsWebSvc || webSvcSignalMDNS || d.HTTPTitle != "" || d.HTTPServer != "" {
 		label := "Web 服务"
 		if d.HTTPTitle != "" {
 			label = d.HTTPTitle
@@ -362,7 +552,7 @@ func deriveDevice(d scanner.Device, gatewayIP string) []ServiceItem {
 			reason = "HTTP 标题「" + d.HTTPTitle + "」"
 		} else if d.HTTPServer != "" {
 			reason = "HTTP Server " + d.HTTPServer
-		} else if webSvc {
+		} else if webSvc || mdnsWebSvc || webSvcSignalMDNS {
 			source = "service"
 			reason = "mDNS/SSDP web 标签"
 		}
@@ -370,20 +560,33 @@ func deriveDevice(d scanner.Device, gatewayIP string) []ServiceItem {
 			webPortsOpen, u, 0.8, reason, len(webPortsOpen) > 0)
 		add(it)
 	}
-	// --- iot ---
-	iotSvc := firstSvc("homekit", "hap", "hue", "mqtt", "googlecast", "spotify-connect", "companion-link", "asquic", "androidtvremote2", "sleep-proxy", "tailremote")
-	if iotSvc != "" || isOpen(1883) || isOpen(8883) || isOpen(8008) || isOpen(8009) {
+	// --- iot (homekit/hap/hue/mqtt/googlecast/spotify-connect/androidtvremote2/
+	// tailremote; Apple companion-link/asquic/rdlink/sleep-proxy moved to the
+	// dedicated apple kind) ---
+	iotSvc := firstSvcOrMDNS("homekit", "hap", "hue", "mqtt", "googlecast", "spotify-connect", "androidtvremote2", "tailremote")
+	iotPorts := mergePorts(portsPresent(portSet, 1883, 8883, 8008, 8009), mdnsPortsFor("googlecast", "homekit", "hap", "mqtt", "spotify-connect", "androidtvremote2")...)
+	if iotSvc != "" || len(iotPorts) > 0 || isOpen(1883) || isOpen(8883) || isOpen(8008) || isOpen(8009) {
 		label := "智能/物联网设备"
 		if iotSvc != "" {
 			label = "IoT (" + iotSvc + ")"
 		}
-		it := newItem(base(), d, KindIoT, label, "mdns", "mdns",
-			portsPresent(portSet, 1883, 8883, 8008, 8009), nil, 0.7,
-			"mDNS/IoT 服务标签或端口", len(portsPresent(portSet, 1883, 8883, 8008, 8009)) > 0)
+		source := "mdns"
+		reason := "mDNS/IoT 服务标签或端口"
+		if len(iotPorts) > 0 && iotSvc == "" {
+			source = "port"
+		}
+		it := newItem(base(), d, KindIoT, label, "mdns", source,
+			iotPorts, nil, 0.7,
+			reason, len(iotPorts) > 0)
 		add(it)
 	}
 	// --- known open ports not covered above ---
-	covered := map[int]bool{22: true, 3389: true, 631: true, 9100: true, 515: true, 1883: true, 8883: true, 8008: true, 8009: true, 548: true, 445: true}
+	covered := map[int]bool{
+		22: true, 3389: true, 631: true, 9100: true, 515: true, 1883: true, 8883: true,
+		8008: true, 8009: true, 548: true, 445: true, 139: true,
+		5900: true, 5901: true, 554: true, 8554: true, 11434: true, 8123: true, 32400: true, 8096: true,
+		88: true, // Kerberos: macOS/computer evidence, not a user-facing service
+	}
 	for _, p := range ports {
 		if covered[p] {
 			continue

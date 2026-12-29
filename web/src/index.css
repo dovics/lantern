@@ -136,6 +136,88 @@
       0 0 0 1px rgb(103 232 249 / 0.35),
       0 0 28px -6px rgb(103 232 249 / 0.55);
   }
+
+  .no-scrollbar {
+    scrollbar-width: none;
+  }
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* Bottom safe-area helpers (iPhone home indicator). */
+  .pb-safe {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .mb-safe {
+    margin-bottom: env(safe-area-inset-bottom);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Mobile / touch adaptations                                          */
+/* ------------------------------------------------------------------ */
+
+/* Touch-friendly React Flow controls + compact minimap on phones. */
+@media (max-width: 767px) {
+  .react-flow__controls-button {
+    width: 40px !important;
+    height: 40px !important;
+  }
+  .react-flow__minimap {
+    display: none !important;
+  }
+  .react-flow__controls {
+    border-radius: 10px !important;
+  }
+  /* Keep the floating node action bar clear of the bottom navigation. */
+  .react-flow__controls,
+  .react-flow__minimap {
+    margin: 8px !important;
+  }
+}
+
+/* Touch devices have no hover: reveal the node quick-action bar only when
+   the node is selected (tap) or focus is inside it, so every action stays
+   reachable on phones. Desktop hover behaviour is unchanged. */
+@media (hover: none) {
+  .lantern-node-actions {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .react-flow__node.selected .lantern-node-actions,
+  .lantern-node-selected .lantern-node-actions,
+  .lantern-node-actions:focus-within {
+    opacity: 1 !important;
+    pointer-events: auto !important;
+  }
+  .lantern-node-actions {
+    transform: scale(var(--inv-zoom, 1));
+    transform-origin: top center;
+  }
+  .lantern-node-actions button {
+    min-width: 36px;
+    min-height: 36px;
+  }
+}
+
+/* On narrow screens, make horizontal scrollers feel native and avoid
+   accidental text selection while dragging. */
+@media (max-width: 767px) {
+  .touch-scroll {
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+  }
+}
+
+/* Long-press friendly canvas on phones: suppress iOS text selection /
+   callout so the 500ms long-press gesture reliably opens the context menu. */
+.react-flow,
+.react-flow__pane,
+.react-flow__node {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
 }
 
 /* React Flow dark tweaks */

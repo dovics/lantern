@@ -262,8 +262,11 @@ import type {
   HealthSummaryResponse,
   HealthTargetsResponse,
   Ipv6MetricsResponse,
+  ServiceRescanInput,
+  ServiceRescanResponse,
   ServicesResponse,
   SpeedMetricsResponse,
+  SpeedTestMode,
   SpeedTestStartResponse,
 } from './types'
 
@@ -293,6 +296,29 @@ export async function fetchServices(params?: { network?: string; kind?: string }
     devices_scanned: data?.devices_scanned,
     updated_at: data?.updated_at,
   }
+}
+
+/**
+ * Trigger a manual service port scan (POST /api/services/rescan).
+ * `quick` scans the configured fingerprint ports on LAN devices (or a single
+ * device), `full` scans all 1-65535 ports on one LAN device.
+ * Throws ApiError on 400/404/409 (409 = a service scan is already running).
+ * Older backends answer 404/405 (or the SPA HTML fallback) — callers degrade.
+ */
+export async function rescanServices(input: ServiceRescanInput = {}): Promise<ServiceRescanResponse> {
+  const body: Record<string, number | string> = {}
+  if (input.device_id != null) body.device_id = input.device_id
+  if (input.scope) body.scope = input.scope
+  if (input.mode) body.mode = input.mode
+  if (input.ports) body.ports = input.ports
+  const data = await request<ServiceRescanResponse>('/api/services/rescan', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+  if (data == null || typeof data !== 'object') {
+    throw new ApiError(404, '服务扫描接口尚未就绪', undefined)
+  }
+  return data
 }
 
 export async function fetchHealthTargets(): Promise<HealthTargetsResponse> {
@@ -354,8 +380,15 @@ export async function fetchSpeedMetrics(range: string): Promise<SpeedMetricsResp
   return { ...data, series: Array.isArray(data?.series) ? data.series : [] }
 }
 
-export async function startSpeedTest(): Promise<SpeedTestStartResponse> {
-  return request<SpeedTestStartResponse>('/api/metrics/speed/test', { method: 'POST' })
+/**
+ * Trigger a speed test. Without `mode` (or mode 'both') the backend measures
+ * download + upload; `mode: 'down'` runs the legacy download-only test. Older
+ * backends ignore the body and always run download-only.
+ */
+export async function startSpeedTest(mode?: SpeedTestMode): Promise<SpeedTestStartResponse> {
+  const init: RequestInit = { method: 'POST' }
+  if (mode && mode !== 'both') init.body = JSON.stringify({ mode })
+  return request<SpeedTestStartResponse>('/api/metrics/speed/test', init)
 }
 
 export async function fetchIpv6Metrics(): Promise<Ipv6MetricsResponse> {
@@ -507,7 +540,22 @@ function normalizeBoard(raw: TopologyBoard): TopologyBoard {
       if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) positions[k] = { x: p.x, y: p.y }
     }
   }
-  return { ...raw, positions: positions, device_count: raw?.device_count ?? Object.keys(positions).length }
+  const hiddenRaw = Array.isArray(raw?.hidden) ? raw.hidden : []
+  const hiddenSeen = new Set<string>()
+  for (const v of hiddenRaw) {
+    if (v == null) continue
+    const str = String(v).trim()
+    if (/^\d+$/.test(str) && !hiddenSeen.has(str)) hiddenSeen.add(str)
+  }
+  const hidden = [...hiddenSeen].sort((a, b) => Number(a) - Number(b))
+  return {
+    ...raw,
+    positions: positions,
+    hidden: hidden,
+    hidden_count: raw?.hidden_count ?? hidden.length,
+    hidden_supported: Array.isArray(raw?.hidden) || raw?.hidden_count != null,
+    device_count: raw?.device_count ?? Object.keys(positions).length,
+  }
 }
 
 export async function fetchBoards(): Promise<TopologyBoardsResponse> {
@@ -521,6 +569,7 @@ export async function fetchBoards(): Promise<TopologyBoardsResponse> {
 export async function createBoard(input: BoardInput): Promise<TopologyBoard> {
   const body: BoardInput = { name: input.name ?? '' }
   if (input.positions) body.positions = input.positions
+  if (input.hidden) body.hidden = input.hidden
   const data = await request<TopologyBoard>('/api/topology/boards', { method: 'POST', body: JSON.stringify(body) })
   return normalizeBoard(data)
 }
@@ -529,6 +578,7 @@ export async function updateBoard(id: number, patch: BoardInput): Promise<Topolo
   const body: BoardInput = {}
   if (patch.name !== undefined) body.name = patch.name
   if (patch.positions !== undefined) body.positions = patch.positions
+  if (patch.hidden !== undefined) body.hidden = patch.hidden
   const data = await request<TopologyBoard>(`/api/topology/boards/${encodeURIComponent(String(id))}`, {
     method: 'PUT',
     body: JSON.stringify(body),
@@ -538,4 +588,76 @@ export async function updateBoard(id: number, patch: BoardInput): Promise<Topolo
 
 export async function deleteBoard(id: number): Promise<void> {
   await request(`/api/topology/boards/${encodeURIComponent(String(id))}`, { method: 'DELETE' })
+}
+
+// --- Phase 5: LAN ↔ Tailscale device links ---
+
+import type { DeviceLinkUpdateInput, DeviceLinkUpdateResponse, DeviceLinksResponse } from './types'
+
+export type { DeviceLinkUpdateInput }
+
+/**
+ * GET /api/device-links — all links between LAN and tailnet devices.
+ * Optional backend feature: 404/501 (or a non-object payload) means the
+ * endpoint is not implemented yet; callers should treat that as "no links UI"
+ * (p2Request throws an ApiError with status 404 / the backend status).
+ */
+export async function fetchDeviceLinks(): Promise<DeviceLinksResponse> {
+  const data = await p2Request<DeviceLinksResponse>('/api/device-links')
+  const links = Array.isArray(data?.links) ? data.links : []
+  return { links, count: data?.count ?? links.length }
+}
+
+/**
+ * POST /api/device-links — manually link / unlink / restore auto linking.
+ * Throws ApiError on 400/404/503 with the backend `error` message.
+ */
+export async function updateDeviceLink(input: DeviceLinkUpdateInput): Promise<DeviceLinkUpdateResponse> {
+  const body: Record<string, number | string> = { action: input.action }
+  if (input.lan_device_id != null) body.lan_device_id = input.lan_device_id
+  if (input.tailnet_device_id != null) body.tailnet_device_id = input.tailnet_device_id
+  const data = await request<DeviceLinkUpdateResponse>('/api/device-links', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+  if (data == null || typeof data !== 'object') {
+    throw new ApiError(404, '设备关联接口尚未提供', undefined)
+  }
+  return data
+}
+
+// --- Phase 6: duplicate LAN device (random MAC) merging ---
+
+import type { DeviceMergeUpdateInput, DeviceMergeUpdateResponse, DeviceMergesResponse } from './types'
+
+export type { DeviceMergeUpdateInput }
+
+/**
+ * GET /api/device-merges — merge records (active merges + manual split blocks).
+ * Optional backend feature: 404/501 means the endpoint is not implemented; UI
+ * treats that as "no merge controls" and renders the plain device list.
+ */
+export async function fetchDeviceMerges(): Promise<DeviceMergesResponse> {
+  const data = await p2Request<DeviceMergesResponse>('/api/device-merges')
+  const merges = Array.isArray(data?.merges) ? data.merges : []
+  return { merges, count: data?.count ?? merges.length }
+}
+
+/**
+ * POST /api/device-merges — manually merge (`link`) / split (`unlink`) /
+ * restore automatic merging (`auto`). Throws ApiError with the backend
+ * Chinese `error` message on failure.
+ */
+export async function updateDeviceMerge(input: DeviceMergeUpdateInput): Promise<DeviceMergeUpdateResponse> {
+  const body: Record<string, number | string> = { action: input.action }
+  if (input.primary_device_id != null) body.primary_device_id = input.primary_device_id
+  if (input.merged_device_id != null) body.merged_device_id = input.merged_device_id
+  const data = await request<DeviceMergeUpdateResponse>('/api/device-merges', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+  if (data == null || typeof data !== 'object') {
+    throw new ApiError(404, '设备合并接口尚未提供', undefined)
+  }
+  return data
 }

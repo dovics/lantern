@@ -1,15 +1,34 @@
 import type { Position } from '@xyflow/react'
 import type { Device } from '../api/types'
 
-/** Approximate rendered node size (used for layout centring / spacing). */
+/**
+ * Approximate rendered node size (used for layout centring / spacing).
+ * Cards are height-estimated per node by `cardMetrics.ts` and passed via
+ * `heights`; these constants are the conservative fallbacks used when a
+ * caller does not supply per-node heights.
+ */
 export const NODE_W = 224
-export const NODE_H = 152
+export const NODE_H = 160
 
 /** Tailnet hub card size (flow coordinates), used to centre the hub in grid cells. */
 export const TAILNET_HUB_W = 224
 export const TAILNET_HUB_H = 112
-/** Measured height of a rendered tailnet device card (extra DNS / OS line). */
-export const TAILNET_DEVICE_H = 172
+/** Fallback height of a rendered tailnet device card (badge + DNS/OS lines). */
+export const TAILNET_DEVICE_H = 200
+/** Fallback height of a LAN node merged with a linked tailnet device (second IP line). */
+export const COMBINED_MERGED_H = 218
+/** Fallback height of a LAN node representing a merge group (extra member-IP row). */
+export const MERGED_GROUP_H = 216
+/** Fallback height of a LAN node with both merged random-MAC members and a linked tailnet record. */
+export const COMBINED_MERGED_GROUP_H = 238
+
+/**
+ * Extra half-diagonal clearance for cards up to `maxH` tall (224 wide): keeps
+ * ring / fan spacing and bezier clearance in step with taller cards.
+ */
+export function cardClearance(maxH: number, base = 28): number {
+  return Math.ceil(Math.hypot(NODE_W / 2, Math.max(NODE_H, maxH) / 2) + base)
+}
 
 export type LayoutMode = 'radial' | 'ring' | 'grid'
 
@@ -58,12 +77,14 @@ function toResult(
   centres: Record<number, { x: number; y: number }>,
   routes?: Record<number, Point[]>,
   nodeH: number = NODE_H,
+  heights?: Record<number, number>,
 ): LayoutResult {
   const positions: Record<number, { x: number; y: number }> = {}
   for (const key of Object.keys(centres)) {
     const id = Number(key)
     const c = centres[id]
-    positions[id] = { x: Math.round(c.x - NODE_W / 2), y: Math.round(c.y - nodeH / 2) }
+    const h = heights?.[id] ?? nodeH
+    positions[id] = { x: Math.round(c.x - NODE_W / 2), y: Math.round(c.y - h / 2) }
   }
   return routes ? { positions, centres, routes } : { positions, centres }
 }
@@ -219,14 +240,14 @@ function dedupePoints(pts: Point[]): Point[] {
 }
 
 /** Builds a grid spec and assigns cells: hub at the centre cell, satellites fill the rest. */
-function buildGrid(satellites: Device[], hubId: number | null): GridSpec {
+function buildGrid(satellites: Device[], hubId: number | null, maxH: number = NODE_H): GridSpec {
   const total = satellites.length + (hubId != null ? 1 : 0)
   const cols = Math.max(1, Math.ceil(Math.sqrt(Math.max(1, total) * 1.55)))
   const rows = Math.max(1, Math.ceil(total / cols))
   const gapX = NODE_W + 56
-  // Extra vertical room: nodes can grow ~1 line taller (classification hint)
-  // and the hover quick-action bar floats just below each card.
-  const gapY = NODE_H + 86
+  // Extra vertical room: nodes can grow ~1 line taller (classification hint,
+  // merged-member line) and the hover quick-action bar floats just below each card.
+  const gapY = Math.max(NODE_H + 86, maxH + 64)
   const centreCol = Math.floor((cols - 1) / 2)
   // Bias the centre cell to the middle row so the gateway sits visually centred.
   const centreRow = hubId != null ? Math.floor((rows - 1) / 2) : -1
@@ -252,15 +273,21 @@ function buildGrid(satellites: Device[], hubId: number | null): GridSpec {
  * - grid: gateway in the centre cell; other devices fill the remaining cells
  *   and edges are routed orthogonally through the gutters (`routes`).
  */
-export function layoutDevices(devices: Device[], mode: LayoutMode): LayoutResult {
+export function layoutDevices(
+  devices: Device[],
+  mode: LayoutMode,
+  opts: { heights?: Record<number, number> } = {},
+): LayoutResult {
+  const heights = opts.heights ?? {}
+  const maxH = Math.max(NODE_H, ...Object.values(heights))
   const centres: Record<number, { x: number; y: number }> = {}
-  if (devices.length === 0) return toResult(centres)
+  if (devices.length === 0) return toResult(centres, undefined, NODE_H, heights)
 
   const gateway = devices.find((d) => d.is_gateway)
   const satellites = gateway ? devices.filter((d) => d.id !== gateway.id) : devices
 
   if (mode === 'grid') {
-    const spec = buildGrid(satellites, gateway ? gateway.id : null)
+    const spec = buildGrid(satellites, gateway ? gateway.id : null, maxH)
     if (gateway) centres[gateway.id] = gridCellCentre(spec.centre.col, spec.centre.row, spec)
     satellites.forEach((d) => {
       const cell = spec.cellOf.get(d.id)
@@ -273,23 +300,383 @@ export function layoutDevices(devices: Device[], mode: LayoutMode): LayoutResult
         if (r.length >= 2) routes[d.id] = r
       }
     }
-    return toResult(centres, routes)
+    return toResult(centres, routes, NODE_H, heights)
   }
 
   if (!gateway && satellites.length === 1) {
     centres[satellites[0].id] = { x: 0, y: 0 }
-    return toResult(centres)
+    return toResult(centres, undefined, NODE_H, heights)
   }
 
   if (gateway) centres[gateway.id] = { x: 0, y: 0 }
 
   const spacing = mode === 'radial' ? 300 : 290
   const minRadius = mode === 'radial' ? 400 : 340
-  const points = ringPoints(satellites.length, spacing, minRadius)
+  const points = ringPoints(satellites.length, spacing, minRadius, -Math.PI / 2, Math.max(RING_CARD_CLEARANCE, cardClearance(maxH)))
   satellites.forEach((d, i) => {
     centres[d.id] = points[i] ?? { x: 0, y: 0 }
   })
-  return toResult(centres)
+  return toResult(centres, undefined, NODE_H, heights)
+}
+
+/**
+ * Points for a half-circle fan around a hub (combined topology). `direction`
+ * -1 fans toward negative y (above the hub: LAN devices around the gateway),
+ * +1 fans toward positive y (below the hub: tailnet peers around the hub).
+ * Like `ringPoints`, a single arc is used for small counts and two
+ * sector-aligned arcs (outer nodes on the angular midpoints between inner
+ * nodes) for larger ones, so every hub ray threads the gap between cards.
+ */
+function fanPoints(
+  count: number,
+  direction: -1 | 1,
+  spacing: number,
+  minRadius: number,
+  clearance = RING_CARD_CLEARANCE,
+): Point[] {
+  const out: Point[] = []
+  if (count <= 0) return out
+  const start = direction < 0 ? Math.PI : 0
+  if (count <= 5) {
+    const needed = count <= 1 ? 0 : Math.max(spacing, 2 * clearance) / (2 * Math.sin(Math.PI / (2 * count)))
+    const r = Math.max(minRadius, needed)
+    for (let i = 0; i < count; i++) {
+      const angle = start + ((i + 0.5) * Math.PI) / count
+      out.push({ x: Math.round(Math.cos(angle) * r), y: Math.round(Math.sin(angle) * r) })
+    }
+    return out
+  }
+
+  const n1 = Math.ceil(count / 2)
+  const n2 = count - n1
+  const half = Math.PI / (2 * n1)
+  const r1 = Math.max(minRadius, clearance / Math.sin(half), spacing / (2 * Math.sin(half)))
+  const r2 = Math.max(r1 + RING_GAP, spacing / (2 * Math.sin(half)))
+  for (let i = 0; i < n1; i++) {
+    const angle = start + ((i + 0.5) * Math.PI) / n1
+    out.push({ x: Math.round(Math.cos(angle) * r1), y: Math.round(Math.sin(angle) * r1) })
+  }
+  for (let j = 0; j < n2; j++) {
+    // Midpoint slots between consecutive inner nodes (index 0..n1-1).
+    const idx = Math.min(n1 - 1, Math.floor(((j + 0.5) * n1) / n2))
+    const angle = start + ((idx + 1) * Math.PI) / n1
+    out.push({ x: Math.round(Math.cos(angle) * r2), y: Math.round(Math.sin(angle) * r2) })
+  }
+  return out
+}
+
+/** Pseudo cell id used for the Tailscale hub inside the combined grid layout. */
+export const COMBINED_HUB_KEY = -1
+
+export interface CombinedLayoutOptions {
+  /**
+   * Place the Tailscale hub (and route every tailnet node to it). False when
+   * there are no tailnet devices at all → the combined graph is plain LAN.
+   */
+  includeHub?: boolean
+  /** per-device card height (merged cards are taller); defaults to NODE_H */
+  heights?: Record<number, number>
+  /**
+   * LAN device ids of dual-network groups (LAN devices linked to a Tailscale
+   * record). They connect to BOTH the gateway and the hub, so they are placed
+   * in the middle zone between the two cores.
+   */
+  linkedGroupIds?: number[]
+}
+
+export interface CombinedLayoutResult extends TailnetLayoutResult {
+  /** centre of the LAN gateway card (null when the LAN has no gateway) */
+  gatewayCentre: Point | null
+  /**
+   * Grid layout only: hub → dual-network group routes keyed by the group's
+   * (LAN primary) device id. `routes[id]` keeps its meaning as the route from
+   * the LAN gateway (for LAN groups) or from the hub (for tailnet-only peers).
+   */
+  hubRoutes?: Record<number, Point[]>
+}
+
+/**
+ * Combined LAN + Tailscale topology layout.
+ *
+ * With tailnet devices / linked groups present the graph has two cores
+ * arranged vertically: the LAN gateway on top with LAN-only groups fanned
+ * above it, and the Tailscale hub below with tailnet-only devices fanned
+ * below it. Dual-network groups (LAN devices linked to a Tailscale record,
+ * `opts.linkedGroupIds`) sit on the left/right sides of the corridor between
+ * the two cores so they link to BOTH the gateway and the hub without any
+ * gateway↔hub bridge edge. There is deliberately no gateway↔hub edge.
+ * Without any tailnet relation at all it is exactly `layoutDevices`.
+ *
+ * `lanDevices` must include the gateway; `tailnetDevices` are the tailnet
+ * records that are NOT merged into a LAN device (those are represented by
+ * their LAN primary record).
+ */
+export function layoutCombinedDevices(
+  lanDevices: Device[],
+  tailnetDevices: Device[],
+  mode: LayoutMode,
+  opts: CombinedLayoutOptions = {},
+): CombinedLayoutResult {
+  const includeHub = opts.includeHub ?? true
+  const heights = opts.heights ?? {}
+  const linkedSet = new Set(opts.linkedGroupIds ?? [])
+  if (includeHub && tailnetDevices.length === 0 && linkedSet.size === 0) {
+    // LAN-only combined view (Tailscale unavailable): still use the plain LAN
+    // layout, honouring taller merge-group cards and padding the card height.
+    const base = layoutDevices(lanDevices, mode, { heights })
+    return { ...base, hub: { x: 0, y: 0 }, gatewayCentre: null }
+  }
+  if (!includeHub) {
+    const base = layoutDevices(lanDevices, mode, { heights })
+    return { ...base, hub: { x: 0, y: 0 }, gatewayCentre: null }
+  }
+
+  const gateway = lanDevices.find((d) => d.is_gateway) ?? null
+  const lanSatellites = gateway ? lanDevices.filter((d) => d.id !== gateway.id) : lanDevices
+  const centres: Record<number, { x: number; y: number }> = {}
+
+  const makePositions = (): Record<number, { x: number; y: number }> => {
+    const positions: Record<number, { x: number; y: number }> = {}
+    for (const d of [...lanDevices, ...tailnetDevices]) {
+      const c = centres[d.id]
+      if (!c) continue
+      const h = heights[d.id] ?? (tailnetDevices.some((t) => t.id === d.id) ? TAILNET_DEVICE_H : NODE_H)
+      positions[d.id] = { x: Math.round(c.x - NODE_W / 2), y: Math.round(c.y - h / 2) }
+    }
+    return positions
+  }
+
+  if (mode === 'grid') {
+    const linkedLan = lanSatellites.filter((d) => linkedSet.has(d.id))
+    const lanOnly = lanSatellites.filter((d) => !linkedSet.has(d.id))
+    const hasLinked = linkedLan.length > 0
+    const total = lanDevices.length + tailnetDevices.length + 1
+    const cols = Math.max(1, Math.ceil(Math.sqrt(Math.max(1, total) * 1.55)))
+    const baseRows = Math.max(1, Math.ceil(total / cols))
+    // A middle band row is needed between gateway and hub for dual-network
+    // groups when the topology is small (otherwise the regular grid applies).
+    const rows = hasLinked && gateway && baseRows < 3 ? 3 : baseRows
+    const gapX = NODE_W + 56
+    const maxH = Math.max(NODE_H, ...Object.values(heights))
+    // Vertical pitch: fit the tallest card plus room for the hover action bar
+    // below it (the bar floats out-of-node and must not hide the next row).
+    const gapY = Math.max(NODE_H + 86, maxH + 86)
+    const centreRow = Math.floor((rows - 1) / 2)
+    const gwCol = Math.floor((cols - 1) / 2)
+    let gatewayCell: { col: number; row: number } | null = null
+    let hubCell: { col: number; row: number }
+    if (gateway) {
+      if (hasLinked) {
+        // Gateway above, hub below, one row in between for dual-network groups.
+        const gwRow = Math.max(0, centreRow - 1)
+        gatewayCell = { col: gwCol, row: gwRow }
+        hubCell = { col: gwCol, row: Math.min(rows - 1, gwRow + 2) }
+      } else {
+        // No dual-network groups: hub sits next to the gateway (legacy layout).
+        gatewayCell = { col: gwCol, row: centreRow }
+        hubCell = { col: Math.min(cols - 1, gwCol + 1), row: centreRow }
+      }
+    } else {
+      hubCell = { col: gwCol, row: centreRow }
+    }
+
+    const cellKey = (c: { col: number; row: number }) => `${c.col},${c.row}`
+    const used = new Set<string>([cellKey(hubCell)])
+    if (gatewayCell) used.add(cellKey(gatewayCell))
+    const free: { col: number; row: number }[] = []
+    for (let row = 0; row < rows; row++) {
+      for (let col = 0; col < cols; col++) {
+        if (!used.has(`${col},${row}`)) free.push({ col, row })
+      }
+    }
+    const dist2 = (a: { col: number; row: number }, b: { col: number; row: number }) =>
+      (a.col - b.col) * (a.col - b.col) + (a.row - b.row) * (a.row - b.row)
+    const centreCol = Math.floor((cols - 1) / 2)
+
+    const cellOf = new Map<number, { col: number; row: number }>()
+    if (gatewayCell) cellOf.set(gateway?.id as number, gatewayCell)
+    cellOf.set(COMBINED_HUB_KEY, hubCell)
+
+    if (hasLinked) {
+      // Assign cells nearest the corridor midpoint first so dual-network
+      // groups sit between the gateway and the hub / on their sides, then
+      // LAN-only groups near the gateway and tailnet-only peers near the hub.
+      const pick = (pool: { col: number; row: number }[], score: (c: { col: number; row: number }) => number) => {
+        if (pool.length === 0) return undefined
+        let bi = 0
+        let bs = score(pool[0])
+        for (let i = 1; i < pool.length; i++) {
+          const s = score(pool[i])
+          if (
+            s < bs - 1e-9 ||
+            (Math.abs(s - bs) <= 1e-9 &&
+              (pool[i].row < pool[bi].row || (pool[i].row === pool[bi].row && pool[i].col < pool[bi].col)))
+          ) {
+            bi = i
+            bs = s
+          }
+        }
+        return pool.splice(bi, 1)[0]
+      }
+      const rem = free.slice()
+      const lowRow = gatewayCell ? Math.min(gatewayCell.row, hubCell.row) : -1
+      const highRow = gatewayCell ? Math.max(gatewayCell.row, hubCell.row) : -1
+      const scoreLinked = (c: { col: number; row: number }) => {
+        if (!gatewayCell) return dist2(c, hubCell)
+        const between = c.row > lowRow && c.row < highRow
+        return (between ? -1e6 : 0) + dist2(c, gatewayCell) + dist2(c, hubCell)
+      }
+      const scoreGw = gatewayCell
+        ? (c: { col: number; row: number }) => dist2(c, gatewayCell as { col: number; row: number })
+        : (c: { col: number; row: number }) => c.row * 1000 + Math.abs(c.col - centreCol)
+      for (const d of linkedLan) {
+        const cell = pick(rem, scoreLinked)
+        if (cell) cellOf.set(d.id, cell)
+      }
+      for (const d of lanOnly) {
+        const cell = pick(rem, scoreGw)
+        if (cell) cellOf.set(d.id, cell)
+      }
+      for (const d of tailnetDevices) {
+        const cell = pick(rem, (c) => dist2(c, hubCell))
+        if (cell) cellOf.set(d.id, cell)
+      }
+    } else {
+      let gwCells: { col: number; row: number }[]
+      const hubCells: { col: number; row: number }[] = []
+      if (gatewayCell) {
+        gwCells = free.filter((c) => dist2(c, gatewayCell) <= dist2(c, hubCell))
+        for (const c of free) if (dist2(c, gatewayCell) > dist2(c, hubCell)) hubCells.push(c)
+      } else {
+        gwCells = []
+        hubCells.push(...free)
+      }
+      const dcGw = (c: { col: number; row: number }) =>
+        gatewayCell ? dist2(c, gatewayCell) : c.row * 1000 + Math.abs(c.col - centreCol)
+      const dcHub = (c: { col: number; row: number }) => dist2(c, hubCell)
+      gwCells.sort((a, b) => dcGw(a) - dcGw(b) || a.row - b.row || a.col - b.col)
+      hubCells.sort((a, b) => dcHub(a) - dcHub(b) || a.row - b.row || a.col - b.col)
+      // LAN satellites take cells nearest the gateway; overflow borrows the
+      // hub region's cells nearest the gateway so LAN cards stay clustered.
+      const gwPool = gwCells.slice()
+      const hubPool = hubCells.slice()
+      for (const d of lanOnly) {
+        let cell = gwPool.shift()
+        if (!cell && hubPool.length > 0) {
+          hubPool.sort((a, b) => dcGw(a) - dcGw(b) || a.row - b.row || a.col - b.col)
+          cell = hubPool.shift()
+        }
+        if (cell) cellOf.set(d.id, cell)
+      }
+      // Tailnet-only nodes take the hub-side cells; if those ran out (dense LAN
+      // neighbourhood), borrow whatever cells remain on the LAN side.
+      const tailPool = [...hubPool, ...gwPool].sort(
+        (a, b) => dcHub(a) - dcHub(b) || a.row - b.row || a.col - b.col,
+      )
+      for (const d of tailnetDevices) {
+        const cell = tailPool.shift()
+        if (cell) cellOf.set(d.id, cell)
+      }
+    }
+
+    const spec: GridSpec = { cols, rows, gapX, gapY, centre: hubCell, cellOf }
+    const hubC = gridCellCentre(hubCell.col, hubCell.row, spec)
+    const gatewayCentre = gatewayCell ? gridCellCentre(gatewayCell.col, gatewayCell.row, spec) : null
+    if (gateway && gatewayCentre) centres[gateway.id] = gatewayCentre
+    for (const d of [...lanSatellites, ...tailnetDevices]) {
+      const cell = cellOf.get(d.id)
+      if (cell) centres[d.id] = gridCellCentre(cell.col, cell.row, spec)
+    }
+    const routes: Record<number, Point[]> = {}
+    const hubRoutes: Record<number, Point[]> = {}
+    if (gateway && gatewayCentre) {
+      for (const d of lanSatellites) {
+        const r = gridRoute(gateway.id, d.id, spec)
+        if (r.length >= 2) routes[d.id] = r
+      }
+    }
+    for (const d of tailnetDevices) {
+      const r = gridRoute(COMBINED_HUB_KEY, d.id, spec, TAILNET_HUB_W / 2)
+      if (r.length >= 2) routes[d.id] = r
+    }
+    // Hub → dual-network groups (second star edge; no hub↔gateway bridge).
+    for (const d of linkedLan) {
+      const r = gridRoute(COMBINED_HUB_KEY, d.id, spec, TAILNET_HUB_W / 2)
+      if (r.length >= 2) hubRoutes[d.id] = r
+    }
+    return {
+      positions: makePositions(),
+      centres,
+      routes,
+      hub: hubC,
+      gatewayCentre,
+      ...(hasLinked ? { hubRoutes } : {}),
+    }
+  }
+
+  // Radial / ring: gateway top centre, hub bottom centre. LAN-only groups fan
+  // above the gateway and tailnet-only peers fan below the hub. Dual-network
+  // groups sit on left/right wing arcs around the corridor midpoint so each
+  // one has a clear ray to both the gateway (above) and the hub (below).
+  const spacing = mode === 'radial' ? 300 : 290
+  const minRadius = mode === 'radial' ? 400 : 340
+  const gap = mode === 'radial' ? 360 : 330
+  const linkedLan = lanSatellites.filter((d) => linkedSet.has(d.id))
+  const useWings = linkedLan.length > 0 && gateway != null
+  const fanLan = useWings ? lanSatellites.filter((d) => !linkedSet.has(d.id)) : lanSatellites
+
+  const wingPos = new Map<number, Point>()
+  let wingHalfSpan = 0
+  let wingMaxH = NODE_H
+  if (useWings) {
+    const spread = Math.PI / 3
+    const wingSep = 340
+    const left = linkedLan.filter((_, i) => i % 2 === 0)
+    const right = linkedLan.filter((_, i) => i % 2 === 1)
+    const placeWing = (nodes: Device[], side: -1 | 1) => {
+      const m = nodes.length
+      if (m === 0) return
+      const step = m > 1 ? (2 * spread) / (m - 1) : 0
+      const maxNodeH = Math.max(NODE_H, ...nodes.map((d) => heights[d.id] ?? NODE_H))
+      wingMaxH = Math.max(wingMaxH, maxNodeH)
+      const sep = Math.max(wingSep, maxNodeH + 120)
+      const radius = m > 1 ? Math.max(380, sep / (2 * Math.sin(step / 2))) : 380
+      const base = side < 0 ? Math.PI : 0
+      nodes.forEach((d, i) => {
+        const angle = m > 1 ? base - spread + i * step : base
+        const p = { x: Math.round(Math.cos(angle) * radius), y: Math.round(Math.sin(angle) * radius) }
+        wingPos.set(d.id, p)
+        wingHalfSpan = Math.max(wingHalfSpan, Math.abs(p.y))
+      })
+    }
+    placeWing(left, -1)
+    placeWing(right, 1)
+  }
+
+  // Keep the gateway / hub cards clear of the wing cards (half card height +
+  // margin) so the vertical span is large enough for the dual-network groups.
+  const wingPad = useWings ? wingHalfSpan + Math.round(wingMaxH / 2) + 160 : Math.round(gap / 2)
+  const halfGap = Math.max(Math.round(gap / 2), wingPad)
+  const gatewayCentre = gateway ? { x: 0, y: -halfGap } : null
+  const hub = gateway ? { x: 0, y: halfGap } : { x: 0, y: 0 }
+  if (gateway && gatewayCentre) centres[gateway.id] = gatewayCentre
+  for (const [id, p] of wingPos) centres[id] = p
+
+  const lanBase = gatewayCentre ?? { x: 0, y: -halfGap }
+  const lanFanMaxH = Math.max(NODE_H, ...fanLan.map((d) => heights[d.id] ?? NODE_H), gateway ? heights[gateway.id] ?? NODE_H : NODE_H)
+  const lanPoints = fanPoints(fanLan.length, -1, spacing, minRadius, Math.max(210, cardClearance(lanFanMaxH)))
+  fanLan.forEach((d, i) => {
+    const p = lanPoints[i] ?? { x: 0, y: 0 }
+    centres[d.id] = { x: lanBase.x + p.x, y: lanBase.y + p.y }
+  })
+  const tailFanMaxH = Math.max(TAILNET_DEVICE_H, ...tailnetDevices.map((d) => heights[d.id] ?? TAILNET_DEVICE_H))
+  const tailPoints = fanPoints(tailnetDevices.length, 1, spacing, minRadius, Math.max(215, cardClearance(tailFanMaxH)))
+  tailnetDevices.forEach((d, i) => {
+    const p = tailPoints[i] ?? { x: 0, y: 0 }
+    centres[d.id] = { x: hub.x + p.x, y: hub.y + p.y }
+  })
+
+  return { positions: makePositions(), centres, hub, gatewayCentre }
 }
 
 /**
@@ -297,14 +684,20 @@ export function layoutDevices(devices: Device[], mode: LayoutMode): LayoutResult
  * host's self IP) with peer nodes around it (radial / ring) or after it in a
  * grid centred on the hub. Callers pass tailnet devices only.
  */
-export function layoutTailnetDevices(devices: Device[], mode: LayoutMode): TailnetLayoutResult {
+export function layoutTailnetDevices(
+  devices: Device[],
+  mode: LayoutMode,
+  opts: { heights?: Record<number, number> } = {},
+): TailnetLayoutResult {
+  const heights = opts.heights ?? {}
+  const maxH = Math.max(TAILNET_DEVICE_H, ...Object.values(heights))
   const centres: Record<number, { x: number; y: number }> = {}
   const hub = { x: 0, y: 0 }
-  if (devices.length === 0) return { ...toResult(centres, undefined, TAILNET_DEVICE_H), hub }
+  if (devices.length === 0) return { ...toResult(centres, undefined, TAILNET_DEVICE_H, heights), hub }
 
   if (mode === 'grid') {
     const hubKey = -1
-    const spec = buildGrid(devices, hubKey)
+    const spec = buildGrid(devices, hubKey, maxH)
     const hc = gridCellCentre(spec.centre.col, spec.centre.row, spec)
     Object.assign(hub, hc)
     devices.forEach((d) => {
@@ -316,18 +709,18 @@ export function layoutTailnetDevices(devices: Device[], mode: LayoutMode): Tailn
       const r = gridRoute(hubKey, d.id, spec, TAILNET_HUB_W / 2)
       if (r.length >= 2) routes[d.id] = r
     }
-    return { ...toResult(centres, routes, TAILNET_DEVICE_H), hub }
+    return { ...toResult(centres, routes, TAILNET_DEVICE_H, heights), hub }
   }
 
   const spacing = mode === 'radial' ? 300 : 290
   const minRadius = mode === 'radial' ? 400 : 340
-  // Tailnet device cards are taller (DNS / OS lines), so keep extra room so
-  // the bezier from the hub never grazes a neighbouring card's corner.
-  const points = ringPoints(devices.length, spacing, minRadius, -Math.PI / 2, 205)
+  // Tailnet device cards are taller (badge / DNS / OS lines), so keep extra
+  // room so the bezier from the hub never grazes a neighbouring card's corner.
+  const points = ringPoints(devices.length, spacing, minRadius, -Math.PI / 2, Math.max(205, cardClearance(maxH)))
   devices.forEach((d, i) => {
     centres[d.id] = points[i] ?? { x: 0, y: 0 }
   })
-  return { ...toResult(centres, undefined, TAILNET_DEVICE_H), hub }
+  return { ...toResult(centres, undefined, TAILNET_DEVICE_H, heights), hub }
 }
 
 /**
@@ -449,12 +842,21 @@ export interface OverlapEdge {
 export interface OverlapOptions {
   nodeW?: number
   nodeH?: number
+  /**
+   * optional per-node card heights keyed by device id (merged / tailnet cards
+   * are taller than NODE_H). Falls back to `nodeH` per node.
+   */
+  heights?: Record<number, number>
   /** extra clearance around each card (px) */
   padding?: number
   /** points per curve segment when `paths` is used */
   samples?: number
   /** optional explicit edge polylines keyed by `${source}->${target}` (flow coords) */
   paths?: Record<string, Point[]>
+  /** optional radial curves (sampled exactly as rendered) keyed by `${source}->${target}` */
+  curves?: Record<string, RadialCurve>
+  /** optional smooth grid routes (Catmull-Rom, sampled as rendered) keyed by `${source}->${target}` */
+  routes?: Record<string, Point[]>
 }
 
 function segmentsIntersectRect(a: Point, b: Point, rect: { x: number; y: number; w: number; h: number }): boolean {
@@ -501,7 +903,8 @@ export function countEdgeNodeOverlaps(
   for (const key of Object.keys(positions)) {
     const p = positions[Number(key)]
     if (!p) continue
-    rects.set(key, { x: p.x - pad, y: p.y - pad, w: w + 2 * pad, h: h + 2 * pad })
+    const nh = opts.heights?.[Number(key)] ?? h
+    rects.set(key, { x: p.x - pad, y: p.y - pad, w: w + 2 * pad, h: nh + 2 * pad })
   }
   let count = 0
   for (const edge of edges) {
@@ -510,6 +913,8 @@ export function countEdgeNodeOverlaps(
     if (!s || !t) continue
     const key = `${edge.source}->${edge.target}`
     const poly = opts.paths?.[key]
+    const curve = opts.curves?.[key]
+    const route = opts.routes?.[key]
     let pts: Point[]
     if (poly && poly.length >= 2) {
       pts = []
@@ -520,6 +925,10 @@ export function countEdgeNodeOverlaps(
         }
       }
       pts.push(poly[poly.length - 1])
+    } else if (curve) {
+      pts = sampleRadialCurve(curve, Math.max(samples, 64))
+    } else if (route && route.length >= 2) {
+      pts = sampleRoute(route, samples)
     } else {
       pts = [
         { x: s.x + w / 2, y: s.y + h / 2 },
@@ -568,11 +977,14 @@ export function cardBoundaryPoint(
 }
 
 /**
- * Geometry for a hub→device star edge: a cubic bezier that leaves each card
- * along the ray between their centres (so it stays inside the angular sector
- * and passes through the ring gap) with a gentle perpendicular bow capped by
- * the clearance to the nearest other card. `others` are centres of the
- * non-endpoint nodes (defaults to none → max bow).
+ * Geometry for a hub→device star edge: a cubic bezier that leaves both card
+ * edges along the centre-to-centre ray (so it stays inside the angular sector
+ * and passes through the ring gap) with a natural perpendicular arc. The bow
+ * grows with the chord between the two card-edge anchors (capped at 64px) and
+ * is also capped by the clearance to the nearest other card; candidates that
+ * would still pass through a non-endpoint card are rejected and the curve
+ * bows the other way (or farther out) instead.
+ * `others` are centres of the non-endpoint nodes (defaults to none).
  */
 export function radialCurve(
   from: Point,
@@ -593,28 +1005,189 @@ export function radialCurve(
   if (dist < 1e-6) return { source: from, target: to, c1: from, c2: to, bow: 0 }
   const ux = dx / dist
   const uy = dy / dist
-  // Unit normal to the ray.
+  // Unit normal to the centre ray.
   const nx = -uy
   const ny = ux
-  let clearance = Infinity
+  const source = cardBoundaryPoint(from, to, fromSize)
+  const target = cardBoundaryPoint(to, from, toSize)
+  const chord = Math.hypot(target.x - source.x, target.y - source.y)
+  if (chord < 1e-6) return { source, target, c1: source, c2: target, bow: 0 }
+  // Clearance on both sides of the ray so the arc can bend toward the open
+  // side when a neighbour sits directly on the straight line (e.g. custom
+  // boards with auto-placed cards).
+  let clearPos = Infinity
+  let clearNeg = Infinity
   for (const o of opts.others ?? []) {
     const ox = o.x - from.x
     const oy = o.y - from.y
     // Only nodes beside the segment matter (between hub and target, roughly).
     const along = ox * ux + oy * uy
     if (along < 0 || along > dist) continue
-    const perp = Math.abs(ox * nx + oy * ny)
+    const signed = ox * nx + oy * ny
     const extent = (otherSize.w / 2) * Math.abs(nx) + (otherSize.h / 2) * Math.abs(ny)
-    clearance = Math.min(clearance, perp - extent)
+    if (signed >= 0) clearPos = Math.min(clearPos, signed - extent)
+    if (signed <= 0) clearNeg = Math.min(clearNeg, -signed - extent)
   }
-  const pad = 8
-  const bow = Number.isFinite(clearance) ? Math.max(0, Math.min(18, (clearance - pad) * 0.45)) : 18
-  const source = cardBoundaryPoint(from, to, fromSize)
-  const target = cardBoundaryPoint(to, from, toSize)
-  const pull = Math.min(dist * 0.4, 220)
-  const c1 = { x: source.x + ux * pull + nx * bow, y: source.y + uy * pull + ny * bow }
-  const c2 = { x: target.x - ux * pull + nx * bow, y: target.y - uy * pull + ny * bow }
-  return { source, target, c1, c2, bow }
+  const pad = 6
+  // Arc strength scales with the visible chord, not the centre distance, so
+  // large cards never make the control points loop back past the target.
+  const desired = Math.min(chord * 0.24, 64)
+  const pull = Math.min(chord * 0.42, 240)
+  const build = (b: number): RadialCurve => ({
+    source,
+    target,
+    c1: { x: source.x + ux * pull + nx * b, y: source.y + uy * pull + ny * b },
+    c2: { x: target.x - ux * pull + nx * b, y: target.y - uy * pull + ny * b },
+    bow: b,
+  })
+  const others = opts.others ?? []
+  // Clearance-based natural bow for a given side: the curve sags about 0.75·bow
+  // at its midpoint, so cap the bow by the room between the ray and the card.
+  const capFor = (clearance: number) =>
+    Number.isFinite(clearance) ? Math.max(0, Math.min(desired, (clearance - pad) * 0.7)) : desired
+  const bowPos = capFor(clearPos)
+  const bowNeg = capFor(clearNeg)
+  // Prefer the positive normal on ties for consistent arcs around the ring.
+  const preferred = bowPos >= bowNeg ? build(bowPos) : build(-bowNeg)
+  if (!curveHitsCards(preferred, others, otherSize, pad)) return preferred
+  // A neighbour straddles the ray: try the other side, then increasing
+  // magnitudes, picking the smallest arc that clears every card.
+  const otherSign = preferred.bow >= 0 ? -1 : 1
+  const alternatives: number[] = [otherSign * (preferred.bow >= 0 ? bowNeg : bowPos)]
+  const bases = [Math.max(desired, 40), 80, 120, 160, 200, 240]
+  for (const mag of bases) alternatives.push(otherSign * mag, -otherSign * mag)
+  for (const b of alternatives) {
+    const cand = build(b)
+    if (!curveHitsCards(cand, others, otherSize, pad)) return cand
+  }
+  return preferred
+}
+
+/** True when a sampled bezier passes through any of the `others` cards. */
+function curveHitsCards(
+  curve: RadialCurve,
+  others: Point[],
+  size: { w: number; h: number },
+  pad: number,
+): boolean {
+  if (others.length === 0) return false
+  const pts = sampleRadialCurve(curve, 24)
+  for (const o of others) {
+    const rect = { x: o.x - size.w / 2 - pad, y: o.y - size.h / 2 - pad, w: size.w + 2 * pad, h: size.h + 2 * pad }
+    for (let i = 0; i < pts.length - 1; i++) {
+      if (segmentsIntersectRect(pts[i], pts[i + 1], rect)) return true
+    }
+  }
+  return false
+}
+
+// ---------------------------------------------------------------------------
+// Grid route smoothing (Catmull-Rom → cubic bezier segments)
+// ---------------------------------------------------------------------------
+
+export interface CubicSegment {
+  source: Point
+  c1: Point
+  c2: Point
+  target: Point
+}
+
+/** Corner radius (px) for grid route rounding; clamped by adjacent lane stubs. */
+export const GRID_ROUTE_RADIUS = 64
+/** Cubic circle-approximation constant (0.5523 ≈ 4/3·(√2−1)). */
+const ARC_K = 0.5523
+
+/**
+ * Converts an orthogonal grid route (through the gutter lanes) into smooth
+ * cubic bezier segments: every bend is replaced by a quarter-arc bezier of
+ * radius `radius` (clamped to half of each adjacent segment), and every
+ * straight run is emitted as a collinear cubic so the whole path is C¹
+ * continuous (no sharp corners) while staying inside the gutter lanes.
+ */
+export function routeBeziers(route: Point[], radius = GRID_ROUTE_RADIUS): CubicSegment[] {
+  const pts = dedupePoints(route)
+  if (pts.length < 2) return []
+  const n = pts.length
+  const segLen: number[] = []
+  for (let i = 0; i < n - 1; i++) segLen.push(Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y))
+  // Per-corner radius: use the full adjacent stub (so bends start right at the
+  // handle when the stub is short), then shrink neighbouring corners so two
+  // arcs on the same straight segment never overlap.
+  const r: number[] = new Array(n).fill(0)
+  for (let i = 1; i < n - 1; i++) {
+    if (segLen[i - 1] < 0.5 || segLen[i] < 0.5) continue
+    r[i] = Math.min(radius, segLen[i - 1], segLen[i])
+  }
+  for (let i = 0; i < n - 1; i++) {
+    const sum = r[i] + r[i + 1]
+    if (sum > segLen[i] && sum > 0.5) {
+      const s = segLen[i] / sum
+      r[i] *= s
+      r[i + 1] *= s
+    }
+  }
+  const segs: CubicSegment[] = []
+  const line = (a: Point, b: Point) => {
+    segs.push({
+      source: a,
+      c1: { x: a.x + (b.x - a.x) / 3, y: a.y + (b.y - a.y) / 3 },
+      c2: { x: a.x + ((b.x - a.x) * 2) / 3, y: a.y + ((b.y - a.y) * 2) / 3 },
+      target: b,
+    })
+  }
+  let cur: Point = pts[0]
+  for (let i = 1; i < n - 1; i++) {
+    if (r[i] < 0.5 || segLen[i - 1] < 0.5 || segLen[i] < 0.5) continue
+    const prev = pts[i - 1]
+    const p = pts[i]
+    const next = pts[i + 1]
+    const din = { x: (p.x - prev.x) / segLen[i - 1], y: (p.y - prev.y) / segLen[i - 1] }
+    const dout = { x: (next.x - p.x) / segLen[i], y: (next.y - p.y) / segLen[i] }
+    const rr = r[i]
+    const a = { x: p.x - din.x * rr, y: p.y - din.y * rr }
+    const b = { x: p.x + dout.x * rr, y: p.y + dout.y * rr }
+    if (Math.hypot(a.x - cur.x, a.y - cur.y) > 0.5) line(cur, a)
+    segs.push({
+      source: a,
+      c1: { x: a.x + din.x * rr * ARC_K, y: a.y + din.y * rr * ARC_K },
+      c2: { x: b.x - dout.x * rr * ARC_K, y: b.y - dout.y * rr * ARC_K },
+      target: b,
+    })
+    cur = b
+  }
+  const last = pts[n - 1]
+  if (Math.hypot(last.x - cur.x, last.y - cur.y) > 0.5) line(cur, last)
+  return segs
+}
+
+/** SVG path for a smooth (rounded-corner bezier) grid route. */
+export function smoothRoutePath(route: Point[], radius = GRID_ROUTE_RADIUS): string {
+  const segs = routeBeziers(route, radius)
+  if (segs.length === 0) return ''
+  const f = (n: number) => n.toFixed(1)
+  let d = `M ${f(segs[0].source.x)},${f(segs[0].source.y)}`
+  for (const s of segs) {
+    d += ` C ${f(s.c1.x)},${f(s.c1.y)} ${f(s.c2.x)},${f(s.c2.y)} ${f(s.target.x)},${f(s.target.y)}`
+  }
+  return d
+}
+
+/** Samples a smooth grid route as a polyline (used by overlap self-checks). */
+export function sampleRoute(route: Point[], samplesPerSegment = 24, radius = GRID_ROUTE_RADIUS): Point[] {
+  const segs = routeBeziers(route, radius)
+  if (segs.length === 0) return route.slice()
+  const out: Point[] = [{ ...segs[0].source }]
+  for (const s of segs) {
+    for (let i = 1; i <= samplesPerSegment; i++) {
+      const t = i / samplesPerSegment
+      const u = 1 - t
+      out.push({
+        x: u * u * u * s.source.x + 3 * u * u * t * s.c1.x + 3 * u * t * t * s.c2.x + t * t * t * s.target.x,
+        y: u * u * u * s.source.y + 3 * u * u * t * s.c1.y + 3 * u * t * t * s.c2.y + t * t * t * s.target.y,
+      })
+    }
+  }
+  return out
 }
 
 /** SVG cubic path for a RadialCurve. */

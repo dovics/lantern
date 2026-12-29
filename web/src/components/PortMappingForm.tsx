@@ -301,7 +301,7 @@ export function PortMappingCreateForm({
 
   return (
     <form
-      className="border-b border-white/8 bg-white/[0.02] px-5 py-4"
+      className="border-b border-white/8 bg-white/[0.02] px-3 py-3 sm:px-5 sm:py-4"
       onSubmit={(e) => {
         e.preventDefault()
         setConflict(null)
@@ -619,7 +619,7 @@ export function PortMappingCreateForm({
           </div>
 
           {/* Summary + submit */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/5 pt-3">
+          <div className="flex flex-col gap-2 border-t border-white/5 pt-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
             <div className="min-w-0 text-[11.5px] text-slate-400">
               {internalPort && targetIp ? (
                 <span>
@@ -641,7 +641,7 @@ export function PortMappingCreateForm({
               type="submit"
               disabled={!canSubmit || create.isPending}
               data-testid="upnp-submit"
-              className="rounded-xl bg-gradient-to-r from-cyan-400 to-blue-500 px-4 py-2 text-[12.5px] font-semibold text-slate-950 disabled:cursor-not-allowed disabled:opacity-40"
+              className="min-h-10 w-full rounded-xl bg-gradient-to-r from-cyan-400 to-blue-500 px-4 py-2 text-[12.5px] font-semibold text-slate-950 disabled:cursor-not-allowed disabled:opacity-40 sm:w-auto"
             >
               {create.isPending ? '提交中…' : '创建映射'}
             </button>

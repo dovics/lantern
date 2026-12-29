@@ -44,7 +44,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   return (
     <ToastContext.Provider value={api}>
       {children}
-      <div className="pointer-events-none fixed bottom-5 left-1/2 z-[1100] flex -translate-x-1/2 flex-col items-center gap-2">
+      <div className="pointer-events-none fixed bottom-[calc(76px+env(safe-area-inset-bottom))] left-1/2 z-[1100] flex w-[calc(100vw-1rem)] -translate-x-1/2 flex-col items-center gap-2 md:bottom-5 md:w-auto">
         <AnimatePresence>
           {items.map((t) => {
             const Icon = t.kind === 'success' ? CheckCircle2 : t.kind === 'warn' ? TriangleAlert : Info

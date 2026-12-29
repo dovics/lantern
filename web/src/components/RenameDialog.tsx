@@ -47,7 +47,7 @@ export function RenameDialog({ device, saving, liveUpdateFailed, onCancel, onSav
       aria-label="编辑设备"
     >
       <form
-        className="glass-strong w-full max-w-[440px] rounded-2xl p-5"
+        className="glass-strong max-h-[calc(100dvh-1rem)] w-full max-w-[min(440px,calc(100vw-1rem))] overflow-y-auto rounded-2xl p-5"
         onSubmit={(e) => {
           e.preventDefault()
           onSave(device, { name: name.trim(), note: note.trim(), type })

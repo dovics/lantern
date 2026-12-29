@@ -20,11 +20,13 @@ import {
   formatDateTime,
   formatDuration,
   formatTime,
+  isSelf,
   isTailnet,
   osLabel,
   relativeTime,
   typeHintText,
 } from '../lib/deviceMeta'
+import { SelfBadge } from './SelfBadge'
 
 interface HistoryDrawerProps {
   device: Device | null
@@ -118,15 +120,16 @@ export function HistoryDrawer({ device, demo, onClose }: HistoryDrawerProps) {
         initial={{ x: 32, opacity: 0 }}
         animate={{ x: 0, opacity: 1 }}
         transition={{ duration: 0.2, ease: 'easeOut' }}
-        className="glass-strong flex h-full w-full max-w-[440px] flex-col"
+        className="glass-strong flex h-full w-full max-w-[min(440px,100vw)] flex-col md:max-w-[440px]"
       >
-        <div className="flex items-center justify-between border-b border-white/8 px-5 py-4">
+        <div className="flex items-center justify-between gap-2 border-b border-white/8 px-4 py-3.5 md:px-5 md:py-4">
           <div className="min-w-0">
             <div className="flex items-center gap-2 text-[14px] font-semibold text-slate-100">
               <History size={16} className="text-cyan-300" />
               在线历史
             </div>
             <div className="mt-0.5 truncate font-mono text-[11px] text-slate-500">
+              {isSelf(device) && <SelfBadge className="mr-1.5 align-middle" />}
               {device.name || device.hostname || device.ip}
               {device.mac ? ` · ${device.mac}` : ''}
               {isTailnet(device) ? ` · Tailscale${osLabel(device.os) ? ` · ${osLabel(device.os)}` : ''}` : ''}
@@ -135,14 +138,14 @@ export function HistoryDrawer({ device, demo, onClose }: HistoryDrawerProps) {
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-slate-100"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-white/10 hover:text-slate-100 md:h-auto md:w-auto md:p-1.5"
             aria-label="关闭历史抽屉"
           >
             <X size={16} />
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-5 py-4">
+        <div className="flex-1 overflow-y-auto px-4 py-4 md:px-5">
           {/* Stats */}
           <div className="mb-4 grid grid-cols-2 gap-2.5">
             <Stat

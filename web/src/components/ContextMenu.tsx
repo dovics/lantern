@@ -33,8 +33,11 @@ interface ContextMenuProps {
  */
 export function ContextMenu({ point, items, onClose, title }: ContextMenuProps) {
   const ref = useRef<HTMLDivElement>(null)
+  const subRef = useRef<HTMLDivElement>(null)
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null)
   const [openSub, setOpenSub] = useState<string | null>(null)
+  // Desktop fly-out submenu vertical nudge (px, <= 0) to keep it on screen.
+  const [subShift, setSubShift] = useState(0)
   const pointKey = point ? `${point.x}:${point.y}` : null
   const prevKey = useRef<string | null>(null)
 
@@ -47,13 +50,36 @@ export function ContextMenu({ point, items, onClose, title }: ContextMenuProps) 
       setPos(null)
     }
     if (!point || !ref.current) return
-    const rect = ref.current.getBoundingClientRect()
+    // offsetWidth/Height ignore the enter animation's scale transform, so the
+    // menu is clamped using its final size (no few-px overshoot on phones).
+    const w = ref.current.offsetWidth
+    const h = ref.current.offsetHeight
     const pad = 8
-    const x = Math.min(point.x, window.innerWidth - rect.width - pad)
-    const y = Math.min(point.y, window.innerHeight - rect.height - pad)
+    const x = Math.min(point.x, window.innerWidth - w - pad)
+    const y = Math.min(point.y, window.innerHeight - h - pad)
     const next = { x: Math.max(pad, x), y: Math.max(pad, y) }
     setPos((prev) => (prev && prev.x === next.x && prev.y === next.y ? prev : next))
-  }, [point, pointKey, items.length])
+  // Re-measure after submenu open/close too (inline submenus on phones change
+  // the menu height), so the clamped position stays inside the viewport.
+  }, [point, pointKey, items.length, openSub])
+
+  // Keep the desktop fly-out submenu inside the viewport: if it would extend
+  // below the bottom edge (e.g. the LAN device picker has many entries), shift
+  // it up (it also has its own max-height + scroll).
+  useLayoutEffect(() => {
+    const el = subRef.current
+    if (!openSub || !el || window.innerWidth < 768) {
+      setSubShift(0)
+      return
+    }
+    el.style.transform = ''
+    const rect = el.getBoundingClientRect()
+    const pad = 8
+    let shift = 0
+    if (rect.bottom > window.innerHeight - pad) shift = window.innerHeight - pad - rect.bottom
+    if (rect.top + shift < pad) shift += pad - (rect.top + shift)
+    setSubShift(shift)
+  }, [openSub, pos, items])
 
   useEffect(() => {
     if (!point) return
@@ -87,7 +113,7 @@ export function ContextMenu({ point, items, onClose, title }: ContextMenuProps) 
         animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={{ opacity: 0, scale: 0.96 }}
         transition={{ duration: 0.12, ease: 'easeOut' }}
-        className="glass-strong fixed z-[1000] min-w-[208px] overflow-visible rounded-xl p-1.5"
+        className="glass-strong fixed z-[1000] max-h-[calc(100dvh-16px)] min-w-[208px] max-w-[calc(100vw-16px)] touch-scroll overflow-y-auto rounded-xl p-1.5 md:overflow-visible"
         style={{
           left: pos?.x ?? point.x,
           top: pos?.y ?? point.y,
@@ -101,6 +127,18 @@ export function ContextMenu({ point, items, onClose, title }: ContextMenuProps) 
             {title}
           </div>
         )}
+        {/* Phones have no hover and no reliable right-click: a tap selects. */}
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation()
+            onClose()
+          }}
+          data-testid="ctx-menu-close"
+          className="mb-1 flex min-h-9 w-full items-center justify-center gap-1.5 rounded-lg border border-white/8 bg-white/[0.03] text-[11.5px] text-slate-400 active:bg-white/[0.08] md:hidden"
+        >
+          关闭菜单
+        </button>
         {items.map((item) => {
           const Icon = item.icon
           return (
@@ -113,7 +151,7 @@ export function ContextMenu({ point, items, onClose, title }: ContextMenuProps) 
                 aria-haspopup={item.children ? 'menu' : undefined}
                 aria-expanded={item.children ? openSub === item.id : undefined}
                 className={[
-                  'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] transition-colors',
+                  'flex min-h-10 w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] transition-colors md:min-h-0',
                   item.disabled
                     ? 'cursor-not-allowed text-slate-600'
                     : item.danger
@@ -142,9 +180,16 @@ export function ContextMenu({ point, items, onClose, title }: ContextMenuProps) 
 
               {item.children && openSub === item.id && (
                 <div
+                  ref={subRef}
+                  style={window.innerWidth >= 768 && subShift !== 0 ? { transform: `translateY(${subShift}px)` } : undefined}
                   className={[
-                    'glass-strong absolute top-0 min-w-[190px] rounded-xl p-1.5',
-                    pos && pos.x + 420 > window.innerWidth ? 'right-full mr-1' : 'left-full ml-1',
+                    // On desktop the fly-out opens beside the menu with its top
+                    // aligned to the item; `subShift` nudges it up when it
+                    // would overflow the viewport bottom (many entries, e.g.
+                    // the LAN device picker, also scroll internally). Phones
+                    // expand inline inside the scrollable menu.
+                    'glass-strong relative mt-1 w-full rounded-xl p-1.5 md:absolute md:top-0 md:mt-0 md:max-h-[min(60vh,340px)] md:w-auto md:min-w-[190px] md:overflow-y-auto',
+                    pos && pos.x + 420 > window.innerWidth ? 'md:right-full md:mr-1' : 'md:left-full md:ml-1',
                   ].join(' ')}
                   role="menu"
                 >
@@ -156,7 +201,7 @@ export function ContextMenu({ point, items, onClose, title }: ContextMenuProps) 
                         type="button"
                         role="menuitem"
                         disabled={sub.disabled}
-                        className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] text-slate-200 transition-colors hover:bg-cyan-400/12 hover:text-cyan-100 disabled:cursor-not-allowed disabled:text-slate-600"
+                        className="flex min-h-10 w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] text-slate-200 transition-colors hover:bg-cyan-400/12 hover:text-cyan-100 disabled:cursor-not-allowed disabled:text-slate-600 md:min-h-0"
                         onClick={(e) => {
                           e.stopPropagation()
                           onClose()

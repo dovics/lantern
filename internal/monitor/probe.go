@@ -112,6 +112,11 @@ func (s *Service) runProbeRound(ctx context.Context) {
 			// maintained solely by the tailnet status sync (syncTailnet).
 			continue
 		}
+		if d.IsSelf {
+			// The LAN self row is the host itself: never ARP/ICMP probed (its
+			// online state is maintained by the self sync).
+			continue
+		}
 		if d.IP == "" {
 			// No IP: cannot probe; a device with a MAC may still be online
 			// but we cannot confirm it. Leave state as is.
@@ -224,6 +229,14 @@ func (s *Service) runProbeRound(ctx context.Context) {
 					"离线 · "+reason, "", now.Unix())
 				s.broadcastDeviceEvent(updated, "offline")
 				s.log.Info("device offline", "mac", d.MAC, "ip", d.IP, "reason", reason)
+				// Online state is a primary-selection tie-breaker for merge
+				// groups (random-only clusters); recompute off the lock the
+				// probe round does not hold.
+				s.ingestMu.Lock()
+				if merr := s.recomputeMergesLocked(ctx); merr != nil {
+					s.log.Warn("recompute device merges after offline failed", "err", merr)
+				}
+				s.ingestMu.Unlock()
 			}
 		}
 	}
@@ -257,6 +270,15 @@ func (s *Service) applyConfirm(ctx context.Context, d scanner.Device, method str
 			"上线 · "+d.IP+" · 来源 "+method, "", now.Unix())
 		s.broadcastDeviceEvent(updated, "online")
 		s.log.Info("device online", "mac", d.MAC, "ip", d.IP, "method", method)
+		// Online state is a tie-breaker for ambiguous hostname matches.
+		s.ingestMu.Lock()
+		if lerr := s.recomputeLinksLocked(ctx); lerr != nil {
+			s.log.Warn("recompute device links after online failed", "err", lerr)
+		}
+		if merr := s.recomputeMergesLocked(ctx); merr != nil {
+			s.log.Warn("recompute device merges after online failed", "err", merr)
+		}
+		s.ingestMu.Unlock()
 	}
 }
 

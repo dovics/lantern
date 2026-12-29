@@ -59,6 +59,184 @@ export interface Device {
   tags?: string[]
   /** Legacy alias kept for older frontend drafts; prefer tailnet_id. */
   tailnet_node_id?: string
+  // --- Phase 5: LAN ↔ Tailscale device links (optional; older backends omit) ---
+  /** Raw Tailscale CurAddr of a tailnet node, e.g. "192.168.1.49:41641". */
+  cur_addr?: string
+  /** Present only while this device is linked to its counterpart on the other network. */
+  link?: DeviceLink
+  /** True for a tailnet device whose automatic link was manually unlinked (auto-link blocked). */
+  link_blocked?: boolean
+  // --- Phase 6: duplicate LAN devices (random MAC) auto-merge (optional; older backends omit) ---
+  /** Secondary LAN device: id of the primary device this record is merged into. */
+  merged_into?: number
+  /**
+   * Primary LAN device: summaries of every secondary device merged into it.
+   * Summaries intentionally omit `link` / `merged_devices` (no recursion).
+   */
+  merged_devices?: DeviceSummary[]
+  /** True when this device is involved in a user manual split (auto-merge blocked). */
+  merge_blocked?: boolean
+  /** Aggregated online state: true when any device in the merge group is online. */
+  group_online?: boolean
+  /** Tolerated optional merge metadata (older/alternate backends may put it on the record). */
+  merge_source?: string
+  merge_confidence?: string
+  merge_reason?: string
+  // --- 本机节点 (optional; older backends omit) ---
+  /**
+   * True for the two records representing the LANtern host itself (one LAN
+   * row + one tailnet row, linked with source "self"). Self devices are never
+   * deletable, do not support Wake-on-LAN and do not participate in manual
+   * link / duplicate-merge overrides.
+   */
+  is_self?: boolean
+  // --- 服务目录检测增强 (optional; older backends omit) ---
+  /** Unix seconds of the last service port scan (quick or full). */
+  ports_scanned_at?: number
+  /** mDNS SRV service instances observed on this device. */
+  mdns_services?: MdnsServiceInstance[]
+  /** HTTP header-probe fingerprint captured during scans (used by the catalog). */
+  http_title?: string
+  http_server?: string
+  http_port?: number
+}
+
+/** One mDNS SRV service instance advertised by a device. */
+export interface MdnsServiceInstance {
+  /** Service type, e.g. "_http._tcp" or "_companion-link._tcp". */
+  service: string
+  port?: number
+  /** Instance / display name (e.g. "Living Room TV"). */
+  name?: string
+}
+
+/** Compact summary of a merged LAN member embedded in `primary.merged_devices`. */
+export interface DeviceSummary {
+  id: number
+  network?: 'lan' | 'tailnet' | string
+  ip: string
+  mac?: string
+  hostname: string
+  name: string
+  online: boolean
+  os?: string
+  type: DeviceType
+  vendor?: string
+  model?: string
+  services?: string[]
+  merge_source?: string
+  merge_confidence?: string
+  merge_reason?: string
+  has_tailnet_link?: boolean
+  is_self?: boolean
+  /** Compact summary of the tailnet node linked to this member (when has_tailnet_link). */
+  linked_tailnet_device?: DeviceLinkPeer
+}
+
+/** Row of GET /api/device-merges. */
+export interface DeviceMerge {
+  id?: number
+  primary_device_id: number
+  merged_device_id: number
+  source: string
+  confidence: string
+  reason: string
+  manual_blocked?: boolean
+  created_at?: number
+  updated_at?: number
+}
+
+export interface DeviceMergesResponse {
+  merges: DeviceMerge[]
+  count: number
+}
+
+export type DeviceMergeAction = 'link' | 'unlink' | 'auto'
+
+export interface DeviceMergeUpdateInput {
+  primary_device_id?: number
+  merged_device_id?: number
+  action: DeviceMergeAction
+}
+
+export interface DeviceMergeUpdateResponse {
+  ok?: boolean
+  action?: string
+  /** Tolerate either singular naming for the affected merge row. */
+  merge?: DeviceMerge | null
+  merged?: DeviceMerge | null
+  manual_blocked?: boolean
+  block?: DeviceMerge
+  merges?: DeviceMerge[]
+  count?: number
+  error?: string
+}
+
+export type DeviceLinkSource = 'auto_cur_addr' | 'auto_hostname' | 'auto_similar' | 'manual' | 'self'
+export type DeviceLinkConfidence = 'strong' | 'weak'
+
+/** Compact summary of the linked counterpart embedded in `Device.link`. */
+export interface DeviceLinkPeer {
+  id: number
+  network?: 'lan' | 'tailnet' | string
+  ip: string
+  mac?: string
+  hostname: string
+  name: string
+  online: boolean
+  os?: string
+  type: DeviceType
+  is_self?: boolean
+}
+
+/** Embedded link info on a linked `Device` (both sides carry the other's summary). */
+export interface DeviceLink {
+  id: number
+  source: DeviceLinkSource | string
+  confidence: DeviceLinkConfidence | string
+  reason: string
+  linked_device_id: number
+  linked_device: DeviceLinkPeer
+}
+
+/** Row of GET /api/device-links. */
+export interface DeviceLinkRecord {
+  id?: number
+  lan_device_id: number
+  tailnet_device_id: number
+  source: DeviceLinkSource | string
+  confidence: DeviceLinkConfidence | string
+  reason: string
+  manual_blocked?: boolean
+  created_at?: number
+  updated_at?: number
+}
+
+export interface DeviceLinksResponse {
+  links: DeviceLinkRecord[]
+  count: number
+}
+
+export type DeviceLinkAction = 'link' | 'unlink' | 'auto'
+
+export interface DeviceLinkUpdateInput {
+  /** Required for link/unlink; optional (single-id auto) for auto. */
+  lan_device_id?: number
+  tailnet_device_id?: number
+  action: DeviceLinkAction
+}
+
+export interface DeviceLinkUpdateResponse {
+  ok?: boolean
+  action?: string
+  link?: DeviceLinkRecord | null
+  /** unlink: true when auto re-linking is blocked for the pair. */
+  manual_blocked?: boolean
+  /** unlink: the manual_blocked row written for the pair. */
+  block?: DeviceLinkRecord
+  links?: DeviceLinkRecord[]
+  count?: number
+  error?: string
 }
 
 /** `capabilities.tailscale` from /api/health and /api/system (optional enhancement). */
@@ -360,7 +538,17 @@ export interface WolResult {
 }
 
 export interface LanternEvent {
-  type: 'notification' | 'device' | 'scan' | 'public_ip' | 'upnp' | 'heartbeat' | 'hello' | string
+  type:
+    | 'notification'
+    | 'device'
+    | 'device_link'
+    | 'scan'
+    | 'service_scan'
+    | 'public_ip'
+    | 'upnp'
+    | 'heartbeat'
+    | 'hello'
+    | string
   payload?: unknown
   at: number
 }
@@ -424,16 +612,21 @@ export type NotificationEventPayload =
 export type ServiceKind =
   | 'web'
   | 'nas'
+  | 'smb'
   | 'printer'
   | 'ssh'
   | 'rdp'
+  | 'vnc'
   | 'router'
   | 'media'
+  | 'camera'
   | 'iot'
+  | 'apple'
   | 'airplay'
   | 'other'
   | 'plex'
   | 'jellyfin'
+  | 'ollama'
   | 'home-assistant'
 
 export interface ServiceEntry {
@@ -452,10 +645,12 @@ export interface ServiceEntry {
   url?: string | null
   ports?: number[]
   protocol?: string
-  /** port | service | device | mdns | ssdp */
+  /** port | service | device | mdns | mdns-srv | ssdp | http | type ... */
   source?: string
   confidence?: number
   reason?: string
+  /** Unix seconds when the device's port scan producing this entry finished. */
+  scanned_at?: number
 }
 
 export interface ServicesResponse {
@@ -464,6 +659,58 @@ export interface ServicesResponse {
   by_kind?: Record<string, number>
   devices_scanned?: number
   updated_at?: number
+}
+
+export type ServiceScanMode = 'quick' | 'full'
+export type ServiceScanScope = 'lan' | 'tailnet' | 'all'
+
+/** POST /api/services/rescan request body (all fields optional). */
+export interface ServiceRescanInput {
+  /** Target one device; required for mode "full" (LAN devices only). */
+  device_id?: number
+  scope?: ServiceScanScope | string
+  mode?: ServiceScanMode
+  /** Extra comma-separated ports/ranges, e.g. "3000,8080,9000-9010". */
+  ports?: string
+}
+
+/** POST /api/services/rescan 202 response. */
+export interface ServiceRescanResponse {
+  scan_id?: number
+  running?: boolean
+  device_ids?: number[]
+  mode?: ServiceScanMode | string
+  total_ports?: number
+  scope?: ServiceScanScope | string
+  error?: string
+}
+
+/**
+ * SSE `service_scan` event payload. Sent during a rescan to report progress
+ * and once at the end with `running:false, phase:"done"`.
+ */
+export interface ServiceScanEvent {
+  scan_id?: number
+  running?: boolean
+  device_id?: number
+  phase?: 'port_scan' | 'enrich' | 'done' | string
+  done_ports?: number
+  total_ports?: number
+  open_ports?: number[]
+  error?: string
+  started_at?: number
+  finished_at?: number
+  /** Present in the final done event: per-device scan results. */
+  results?: ServiceScanResult[]
+}
+
+/** One device's outcome in the final `service_scan` done event. */
+export interface ServiceScanResult {
+  device_id?: number
+  ip?: string
+  open_ports?: number[]
+  ports_scanned_at?: number
+  error?: string
 }
 
 export interface HealthTargetInfo {
@@ -596,6 +843,13 @@ export interface SpeedPoint {
   bytes?: number | null
   ok: boolean
   error?: string
+  /** Upload probe result. Three states: absent/null = not measured, up_ok=false + up_error = failed, up_ok=true = success. */
+  up_mbps?: number | null
+  up_bytes?: number | null
+  up_duration_ms?: number | null
+  up_ttfb_ms?: number | null
+  up_ok?: boolean | null
+  up_error?: string
 }
 
 export interface SpeedSummary {
@@ -603,6 +857,11 @@ export interface SpeedSummary {
   max_mbps?: number | null
   min_mbps?: number | null
   samples?: number
+  /** Upload summary: only successful upload samples are counted. */
+  up_avg_mbps?: number | null
+  up_max_mbps?: number | null
+  up_min_mbps?: number | null
+  up_samples?: number
 }
 
 export interface SpeedMetricsResponse {
@@ -610,6 +869,10 @@ export interface SpeedMetricsResponse {
   from?: number
   to?: number
   url?: string
+  /** Current upload probe endpoint (empty/omitted when not configured). */
+  upload_url?: string
+  upload_bytes?: number
+  upload_timeout_ms?: number
   interval_sec?: number
   running?: boolean
   last_run_at?: number
@@ -625,6 +888,8 @@ export interface SpeedTestStartResponse {
   error?: string
   code?: string
 }
+
+export type SpeedTestMode = 'both' | 'down'
 
 export interface Ipv6Address {
   iface: string
@@ -924,6 +1189,11 @@ export interface TopologyBoard {
   name: string
   /** device id (string) -> node top-left position (flow coords) */
   positions: Record<string, { x: number; y: number }>
+  /** hidden device ids (decimal strings, ascending) — Phase 4.1 */
+  hidden?: string[]
+  hidden_count?: number
+  /** Internal: false when an older backend's board JSON had no hidden field. */
+  hidden_supported?: boolean
   device_count?: number
   created_at?: number
   updated_at?: number
@@ -937,6 +1207,7 @@ export interface TopologyBoardsResponse {
 export interface BoardInput {
   name?: string
   positions?: Record<string, { x: number; y: number }>
+  hidden?: string[]
 }
 
 /** SSE `layout` event payload (board created/updated/deleted). */

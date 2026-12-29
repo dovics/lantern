@@ -1,4 +1,5 @@
 import { BaseEdge, type Edge, type EdgeProps } from '@xyflow/react'
+import { smoothRoutePath } from '../lib/layout'
 
 export interface LanternEdgeData extends Record<string, unknown> {
   online: boolean
@@ -10,7 +11,7 @@ export interface LanternEdgeData extends Record<string, unknown> {
   /**
    * Explicit orthogonal route (flow coordinates) for grid layout, where edges
    * travel through the gutters between cells. When present the edge is drawn
-   * as a rounded polyline instead of a bezier curve.
+   * as a smooth Catmull-Rom curve fitted through the route points.
    */
   route?: { x: number; y: number }[]
   /** perpendicular bow (px) for radial/ring bezier edges, capped by node clearance */
@@ -25,8 +26,8 @@ export interface LanternEdgeData extends Record<string, unknown> {
 export type LanternEdgeType = Edge<LanternEdgeData, 'lantern'>
 
 /**
- * Radial/ring curve: leaves both handles along the ray between them, with a
- * small perpendicular bow (capped by the clearance to neighbouring cards).
+ * Radial/ring curve fallback (when no precomputed `curve` is passed): leaves
+ * both handles along the ray between them, with a perpendicular bow.
  */
 function radialBezierPath(
   sourceX: number,
@@ -43,7 +44,7 @@ function radialBezierPath(
   const uy = dy / dist
   const nx = -uy
   const ny = ux
-  const pull = Math.min(dist * 0.4, 220)
+  const pull = Math.min(dist * 0.45, 260)
   const c1x = sourceX + ux * pull + nx * bow
   const c1y = sourceY + uy * pull + ny * bow
   const c2x = targetX - ux * pull + nx * bow
@@ -52,29 +53,9 @@ function radialBezierPath(
   return `M ${f(sourceX)},${f(sourceY)} C ${f(c1x)},${f(c1y)} ${f(c2x)},${f(c2y)} ${f(targetX)},${f(targetY)}`
 }
 
-/** Rounded polyline path for explicit grid routes. */
-function getRoutePath(route: { x: number; y: number }[], radius = 18): string {
-  if (route.length < 2) return ''
-  const parts: string[] = [`M ${route[0].x},${route[0].y}`]
-  for (let i = 1; i < route.length - 1; i++) {
-    const prev = route[i - 1]
-    const cur = route[i]
-    const next = route[i + 1]
-    const lenIn = Math.hypot(cur.x - prev.x, cur.y - prev.y)
-    const lenOut = Math.hypot(next.x - cur.x, next.y - cur.y)
-    if (lenIn < 0.5 || lenOut < 0.5) {
-      parts.push(`L ${cur.x},${cur.y}`)
-      continue
-    }
-    const r = Math.min(radius, lenIn / 2, lenOut / 2)
-    const inPt = { x: cur.x - ((cur.x - prev.x) / lenIn) * r, y: cur.y - ((cur.y - prev.y) / lenIn) * r }
-    const outPt = { x: cur.x + ((next.x - cur.x) / lenOut) * r, y: cur.y + ((next.y - cur.y) / lenOut) * r }
-    parts.push(`L ${inPt.x.toFixed(1)},${inPt.y.toFixed(1)}`)
-    parts.push(`Q ${cur.x},${cur.y} ${outPt.x.toFixed(1)},${outPt.y.toFixed(1)}`)
-  }
-  const last = route[route.length - 1]
-  parts.push(`L ${last.x},${last.y}`)
-  return parts.join(' ')
+/** Smooth Catmull-Rom curve fitted through an explicit grid route. */
+function getRoutePath(route: { x: number; y: number }[]): string {
+  return smoothRoutePath(route)
 }
 
 /** Anchors an explicit route to the real handle coordinates (cards may be taller than NODE_H). */
@@ -98,9 +79,10 @@ function anchorRoute(
  * - online: solid cyan/blue curve with an animated "flow" dash overlay.
  * - offline: dashed slate line, no animation.
  * - highlighted: brighter + thicker when hovering either endpoint.
- * Radial/ring layouts use a gentle bezier that leaves the nearest handle along
- * the ray; grid layout draws the explicit gutter route (`data.route`) as a
- * rounded orthogonal polyline. Neither passes through another node card.
+ * All layouts render smooth cubic bezier curves: radial/ring layouts use a
+ * gently bowed bezier leaving each handle along the ray (`data.curve`); grid
+ * layout fits a Catmull-Rom curve through the gutter route (`data.route`).
+ * Neither passes through another node card.
  */
 export function LanternEdge({
   id,
@@ -124,7 +106,7 @@ export function LanternEdge({
     const f = (n: number) => n.toFixed(1)
     edgePath = `M ${f(c.source.x)},${f(c.source.y)} C ${f(c.c1.x)},${f(c.c1.y)} ${f(c.c2.x)},${f(c.c2.y)} ${f(c.target.x)},${f(c.target.y)}`
   } else {
-    const bow = data?.bow ?? 16
+    const bow = data?.bow ?? 40
     edgePath = radialBezierPath(sourceX, sourceY, targetX, targetY, bow)
   }
 

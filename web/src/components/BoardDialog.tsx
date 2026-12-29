@@ -57,7 +57,7 @@ export function BoardDialog({ mode, initialName = '', saving, error, onCancel, o
     >
       <form
         onSubmit={submit}
-        className="glass-strong w-full max-w-[400px] rounded-2xl p-5 shadow-[0_24px_80px_-24px_rgba(0,0,0,0.9)]"
+        className="glass-strong max-h-[calc(100dvh-1rem)] w-full max-w-[min(400px,calc(100vw-1rem))] overflow-y-auto rounded-2xl p-5 shadow-[0_24px_80px_-24px_rgba(0,0,0,0.9)]"
       >
         <div className="text-[14px] font-semibold text-slate-100">
           {mode === 'create' ? '新建自定义面板' : '重命名面板'}

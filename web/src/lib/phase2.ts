@@ -1,9 +1,13 @@
 import {
   Apple,
   Box,
+  Brain,
+  Cctv,
   Cpu,
+  FolderOpen,
   Globe,
   HardDrive,
+  MonitorCog,
   Printer,
   Router,
   Server,
@@ -24,32 +28,46 @@ export interface ServiceKindMeta {
 export const SERVICE_KIND_META: Record<ServiceKind, ServiceKindMeta> = {
   web: { label: 'Web', icon: Globe, color: '#60a5fa' },
   nas: { label: 'NAS', icon: HardDrive, color: '#34d399' },
+  smb: { label: '文件共享', icon: FolderOpen, color: '#2dd4bf' },
   printer: { label: '打印机', icon: Printer, color: '#fb7185' },
   ssh: { label: 'SSH', icon: Terminal, color: '#a78bfa' },
   rdp: { label: '远程桌面', icon: SquareTerminal, color: '#38bdf8' },
+  vnc: { label: 'VNC', icon: MonitorCog, color: '#818cf8' },
   router: { label: '路由器', icon: Router, color: '#67e8f9' },
   media: { label: '媒体', icon: Tv, color: '#f472b6' },
+  camera: { label: '摄像头', icon: Cctv, color: '#f97316' },
   iot: { label: 'IoT', icon: Cpu, color: '#fbbf24' },
+  apple: { label: 'Apple 服务', icon: Apple, color: '#e2e8f0' },
   airplay: { label: 'AirPlay', icon: Apple, color: '#e2e8f0' },
   plex: { label: 'Plex', icon: Tv, color: '#e5a00d' },
   jellyfin: { label: 'Jellyfin', icon: Tv, color: '#a78bfa' },
+  ollama: { label: 'Ollama', icon: Brain, color: '#a3e635' },
   'home-assistant': { label: 'Home Assistant', icon: Cpu, color: '#38bdf8' },
   other: { label: '其他', icon: Box, color: '#94a3b8' },
 }
 
-/** Ordered kind filters (matches the backend kind set). */
+/**
+ * Ordered kind filters (matches the backend kind set). New enhanced kinds
+ * (smb, vnc, camera, apple, ollama) sit next to their related families; an
+ * older backend never emits them, so their pills stay hidden when count is 0.
+ */
 export const SERVICE_KIND_ORDER: ServiceKind[] = [
   'web',
   'nas',
+  'smb',
   'printer',
   'ssh',
   'rdp',
+  'vnc',
   'router',
   'media',
+  'camera',
   'iot',
+  'apple',
   'airplay',
   'plex',
   'jellyfin',
+  'ollama',
   'home-assistant',
   'other',
 ]
@@ -254,6 +272,64 @@ export function serviceAction(s: {
         hint: url
           ? `文件共享协议（${url.split('://')[0]}://）无法用浏览器打开，可复制地址到文件管理器打开`
           : '该服务没有可直接打开的 URL',
+      }
+    }
+    case 'smb': {
+      // SMB/CIFS file sharing: smb://ip/ (or smb://ip:port/ when non-default).
+      const host = url && /^smb:\/\//i.test(url) ? hostPortFromUrl(url, s.ip, port || 445) : hp || s.ip || ''
+      const shareUrl = url && /^smb:\/\//i.test(url) ? url : host ? `smb://${host}/` : ''
+      return {
+        canOpen: false,
+        copyLabel: shareUrl || host || '复制地址',
+        copyValue: shareUrl || host,
+        copyTitle: `复制共享地址：${shareUrl || host}（Windows 可用 \\\\${host || s.ip}，macOS 访达「前往 → 连接服务器」）`,
+        hint: `SMB 文件共享无法用浏览器打开，可复制 smb:// 地址到文件管理器打开`,
+      }
+    }
+    case 'vnc': {
+      // VNC remote desktop: vnc://ip:5900 (RealVNC / macOS Screen Sharing / TigerVNC).
+      const target = hostPortFromUrl(url || null, s.ip, port || 5900)
+      const vncUrl = target ? `vnc://${target}` : ''
+      return {
+        canOpen: false,
+        copyLabel: vncUrl || target || '复制地址',
+        copyValue: vncUrl || target,
+        copyTitle: `复制 VNC 地址：${vncUrl || target}（VNC Viewer / 远程桌面客户端可打开）`,
+        hint: `VNC 远程桌面无法用浏览器打开：${vncUrl || 'vnc://ip:5900'}`,
+      }
+    }
+    case 'camera': {
+      // RTSP cameras / NVRs (rtsp://ip:554/...). Keep the URL when present.
+      const rtsp = url || (s.ip ? `rtsp://${hostPortFromUrl(null, s.ip, port || 554)}/` : '')
+      return {
+        canOpen: false,
+        copyLabel: rtsp || hp || '复制地址',
+        copyValue: rtsp || hp,
+        copyTitle: `复制 RTSP 地址：${rtsp || hp}`,
+        hint: '摄像头 RTSP 流无法用浏览器打开，可复制地址到 VLC / 监控客户端',
+      }
+    }
+    case 'ollama': {
+      // Local LLM server: HTTP API usually openable when url is http://.
+      const target = hp || s.ip || ''
+      const apiUrl = target ? `http://${target}/` : ''
+      return {
+        canOpen: false,
+        copyLabel: apiUrl || target || '复制地址',
+        copyValue: apiUrl || target,
+        copyTitle: `复制 Ollama 地址：${apiUrl || target}（API: ${apiUrl || target}api/tags）`,
+        hint: 'Ollama 本地大模型服务：浏览器通常无法直接打开页面，可复制地址用于 API 调用',
+      }
+    }
+    case 'apple': {
+      // Apple device services (Companion / Sidecar / AirDrop / HomeKit etc.).
+      const target = hp || s.ip || ''
+      return {
+        canOpen: false,
+        copyLabel: target || '复制地址',
+        copyValue: target,
+        copyTitle: `复制设备地址：${target}`,
+        hint: 'Apple 设备服务（如 Companion/Sidecar）为局域网私有协议，无法用浏览器打开',
       }
     }
     default: {

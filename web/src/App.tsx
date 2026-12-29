@@ -34,6 +34,7 @@ import { TopologyView } from './components/TopologyView'
 import { useToast } from './components/Toast'
 import {
   queryKeys,
+  useDeviceMergesQuery,
   useDevicesQuery,
   useHealthQuery,
   useNotificationsQuery,
@@ -43,7 +44,8 @@ import {
 } from './hooks/queries'
 import { useLanternEvents, type SseStatus } from './hooks/useLanternEvents'
 import type { LayoutMode } from './lib/layout'
-import { deviceTitle, isTailnet } from './lib/deviceMeta'
+import { deviceTitle, isSelf, isTailnet } from './lib/deviceMeta'
+import { buildDeviceGroups } from './lib/deviceGroups'
 import { MOCK_DEVICES } from './lib/mock'
 
 function readBoolSetting(settings: Record<string, string> | undefined, key: string): boolean {
@@ -352,6 +354,8 @@ function AppInner({
         void queryClient.invalidateQueries({ queryKey: ['security-events'] })
         void queryClient.invalidateQueries({ queryKey: queryKeys.exposure })
         void queryClient.invalidateQueries({ queryKey: queryKeys.webhooks })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.deviceLinks })
+        void queryClient.invalidateQueries({ queryKey: queryKeys.deviceMerges })
       }
     },
     [queryClient, settings, toast],
@@ -394,6 +398,10 @@ function AppInner({
 
   const handleWake = useCallback(
     async (device: Device) => {
+      if (isSelf(device)) {
+        toast.push('本机设备不支持 Wake-on-LAN', 'warn')
+        return
+      }
       if (isTailnet(device)) {
         toast.push('Wake-on-LAN 仅支持局域网设备（Tailscale / tailnet 节点不支持）', 'warn')
         return
@@ -540,7 +548,15 @@ function AppInner({
     [demo, renameMutation, toast],
   )
 
-  const onlineCount = devices.filter((d) => d.online).length
+  // Unified device counts: merged groups (random MAC duplicates + linked
+  // tailnet records) count as one device, matching the list/topology view model.
+  const deviceMergesQuery = useDeviceMergesQuery()
+  const deviceGroups = useMemo(
+    () => buildDeviceGroups(devices, deviceMergesQuery.data?.merges ?? []),
+    [devices, deviceMergesQuery.data],
+  )
+  const mergedOnlineCount = deviceGroups.filter((g) => g.anyOnline).length
+  const mergedTotalCount = deviceGroups.length
   const prefillKey = prefillDevice?.id ?? 'none'
 
   // If the device list stops being demo data, clear optimistic patches.
@@ -558,13 +574,13 @@ function AppInner({
   )
 
   return (
-    <div className="relative flex h-full flex-col gap-3 overflow-hidden p-3 text-slate-200">
+    <div className="relative flex h-full flex-col gap-2 overflow-hidden p-2 pb-[calc(72px+env(safe-area-inset-bottom))] text-slate-200 md:gap-3 md:p-3 md:pb-3">
       {/* Full-page ambient backdrop */}
       <div className="pointer-events-none fixed inset-0 -z-10 bg-[radial-gradient(ellipse_at_top,rgba(30,58,138,0.28),transparent_55%),radial-gradient(ellipse_at_bottom_right,rgba(8,145,178,0.14),transparent_50%)]" />
 
       <TopBar
-        onlineCount={demo ? devices.filter((d) => d.online).length : (systemQuery.data?.online_count ?? onlineCount)}
-        totalCount={demo ? devices.length : (systemQuery.data?.device_count ?? devices.length)}
+        onlineCount={demo ? devices.filter((d) => d.online).length : mergedOnlineCount}
+        totalCount={demo ? devices.length : mergedTotalCount}
         sseStatus={sseStatus}
         publicIp={demo ? undefined : publicIp}
         publicIpSince={demo ? undefined : publicIpSince}
@@ -588,11 +604,11 @@ function AppInner({
 
       {!demo && <DegradedBanner capabilities={capabilities} degraded={degraded} />}
 
-      <div className="flex min-h-0 flex-1 gap-3">
+      <div className="flex min-h-0 flex-1 gap-2 md:gap-3">
         <Sidebar
           active={view}
           onChange={setView}
-          deviceCount={devices.length}
+          deviceCount={demo ? devices.length : mergedTotalCount}
           unread={unreadCount}
           scan={demo ? undefined : scan}
           degraded={demo ? false : degraded}
@@ -600,7 +616,7 @@ function AppInner({
           tailscale={demo ? undefined : systemQuery.data?.tailscale}
         />
 
-        <main className="relative min-w-0 flex-1">
+        <main className="relative min-h-0 min-w-0 flex-1">
           {/* Topology stays mounted (preserves viewport) but hidden on other tabs */}
           <div className={view === 'topology' ? 'h-full' : 'hidden'}>
             <TopologyView
@@ -708,15 +724,15 @@ function ConnectionLostNotice({ open }: { open: boolean }) {
           initial={{ opacity: 0, y: 12 }}
           animate={{ opacity: 1, y: 0 }}
           exit={{ opacity: 0, y: 8 }}
-          className="fixed bottom-5 left-1/2 z-[700] flex -translate-x-1/2 items-center gap-3 rounded-xl border border-amber-300/35 bg-amber-500/15 px-4 py-2.5 text-[12px] text-amber-100 shadow-[0_16px_40px_-12px_rgba(0,0,0,0.9)] backdrop-blur"
+          className="fixed bottom-[calc(76px+env(safe-area-inset-bottom))] left-1/2 z-[700] flex w-max max-w-[calc(100vw-1rem)] -translate-x-1/2 items-center gap-2.5 rounded-xl border border-amber-300/35 bg-amber-500/15 px-3 py-2 text-[11.5px] text-amber-100 shadow-[0_16px_40px_-12px_rgba(0,0,0,0.9)] backdrop-blur md:bottom-5 md:gap-3 md:px-4 md:py-2.5 md:text-[12px]"
           role="status"
         >
-          <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-300" />
-          无法连接后端服务（/api/*）。当前展示内置演示数据，不反映真实网络状态。
+          <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-amber-300" />
+          <span className="min-w-0">无法连接后端服务（/api/*）。当前展示内置演示数据，不反映真实网络状态。</span>
           <button
             type="button"
             onClick={() => setDismissed(true)}
-            className="rounded px-1.5 py-0.5 text-amber-200/80 hover:bg-amber-400/20 hover:text-amber-50"
+            className="shrink-0 rounded px-1.5 py-0.5 text-amber-200/80 hover:bg-amber-400/20 hover:text-amber-50"
           >
             知道了
           </button>

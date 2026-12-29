@@ -180,6 +180,155 @@ func TestBoardsLimit(t *testing.T) {
 	}
 }
 
+func TestBoardsHiddenRoundTripAndNormalize(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+
+	// Create without hidden defaults to an empty non-nil slice.
+	b, err := st.CreateBoard(ctx, Board{Name: "默认"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Hidden == nil || len(b.Hidden) != 0 || b.HiddenCount != 0 {
+		t.Fatalf("default hidden = %#v count=%d, want []", b.Hidden, b.HiddenCount)
+	}
+
+	// Create with hidden: valid ids kept in input order; duplicates removed;
+	// unknown-but-valid ids preserved; invalid ids dropped.
+	created, err := st.CreateBoard(ctx, Board{
+		Name:       "隐藏测试",
+		Positions:  map[string]BoardPosition{"7": {X: 1, Y: 2}, "3": {X: 0, Y: 0}},
+		Hidden:     []string{"7", "99", "7", "abc", "07", "0", "-1", "3"},
+	})
+	if err != nil {
+		t.Fatalf("create with hidden: %v", err)
+	}
+	wantHidden := []string{"7", "99", "3"}
+	if len(created.Hidden) != len(wantHidden) || created.HiddenCount != len(wantHidden) {
+		t.Fatalf("created hidden = %#v count=%d, want %v", created.Hidden, created.HiddenCount, wantHidden)
+	}
+	for i, id := range wantHidden {
+		if created.Hidden[i] != id {
+			t.Errorf("created hidden[%d] = %q, want %q (%v)", i, created.Hidden[i], id, created.Hidden)
+		}
+	}
+	// Positions are untouched by hidden (no cross-effect in the store).
+	if created.DeviceCount != 2 || len(created.Positions) != 2 {
+		t.Errorf("positions affected by hidden: %+v", created.Positions)
+	}
+
+	// GetBoard and ListBoards round-trip the same list.
+	got, err := st.GetBoard(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Hidden) != 3 || got.Hidden[0] != "7" || got.Hidden[1] != "99" || got.Hidden[2] != "3" || got.HiddenCount != 3 {
+		t.Errorf("get hidden = %#v count=%d", got.Hidden, got.HiddenCount)
+	}
+	all, err := st.ListBoards(ctx)
+	if err != nil || len(all) != 2 {
+		t.Fatalf("list = %d err=%v", len(all), err)
+	}
+	found := false
+	for _, lb := range all {
+		if lb.ID == created.ID {
+			found = true
+			if len(lb.Hidden) != 3 || lb.HiddenCount != 3 {
+				t.Errorf("list hidden = %#v count=%d", lb.Hidden, lb.HiddenCount)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("created board missing from list")
+	}
+
+	// Hidden is per-board: the other board still has none.
+	other, err := st.GetBoard(ctx, b.ID)
+	if err != nil || len(other.Hidden) != 0 || other.HiddenCount != 0 {
+		t.Errorf("other board hidden = %#v err=%v", other.Hidden, err)
+	}
+
+	// UpdateBoard with hidden only keeps name and positions, replaces hidden.
+	next := []string{"1", "2", "1", "bad"}
+	upd, err := st.UpdateBoard(ctx, created.ID, BoardPatch{Hidden: &next})
+	if err != nil {
+		t.Fatalf("update hidden: %v", err)
+	}
+	if upd.Name != "隐藏测试" || upd.DeviceCount != 2 || upd.Positions["7"].X != 1 {
+		t.Errorf("name/positions changed on hidden-only update: %+v", upd)
+	}
+	if len(upd.Hidden) != 2 || upd.Hidden[0] != "1" || upd.Hidden[1] != "2" || upd.HiddenCount != 2 {
+		t.Errorf("updated hidden = %#v count=%d, want [1 2]", upd.Hidden, upd.HiddenCount)
+	}
+
+	// UpdateBoard name only keeps hidden.
+	newName := "改名保留隐藏"
+	upd, err = st.UpdateBoard(ctx, created.ID, BoardPatch{Name: &newName})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if upd.Name != newName || len(upd.Hidden) != 2 || upd.Hidden[1] != "2" {
+		t.Errorf("rename lost hidden: %+v", upd)
+	}
+
+	// Empty slice clears hidden.
+	cleared := []string{}
+	upd, err = st.UpdateBoard(ctx, created.ID, BoardPatch{Hidden: &cleared})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if upd.Hidden == nil || len(upd.Hidden) != 0 || upd.HiddenCount != 0 {
+		t.Errorf("cleared hidden = %#v count=%d", upd.Hidden, upd.HiddenCount)
+	}
+	if upd.Name != newName || upd.DeviceCount != 2 {
+		t.Errorf("clear hidden changed other fields: %+v", upd)
+	}
+
+	// Empty patch leaves hidden unchanged (set a value first).
+	set := []string{"42"}
+	if _, err := st.UpdateBoard(ctx, created.ID, BoardPatch{Hidden: &set}); err != nil {
+		t.Fatal(err)
+	}
+	upd, err = st.UpdateBoard(ctx, created.ID, BoardPatch{})
+	if err != nil || len(upd.Hidden) != 1 || upd.Hidden[0] != "42" {
+		t.Errorf("noop update = %+v err=%v", upd, err)
+	}
+}
+
+func TestBoardsCorruptHiddenDegradesToEmpty(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	b, err := st.CreateBoard(ctx, Board{Name: "损坏隐藏", Hidden: []string{"1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{
+		`not-json`, `null`, `{}`, `{"1":true}`, `[1,2]`, `["abc","07"]`, `["1","1","2"]`,
+	} {
+		if _, err := st.DB().Exec(`UPDATE topology_boards SET hidden = ? WHERE id = ?`, raw, b.ID); err != nil {
+			t.Fatal(err)
+		}
+		got, err := st.GetBoard(ctx, b.ID)
+		if err != nil {
+			t.Fatalf("get hidden=%q: %v", raw, err)
+		}
+		want := []string{}
+		if raw == `["1","1","2"]` {
+			want = []string{"1", "2"}
+		}
+		if got.Hidden == nil || len(got.Hidden) != len(want) || got.HiddenCount != len(want) {
+			t.Errorf("hidden raw=%s -> %#v count=%d, want %v", raw, got.Hidden, got.HiddenCount, want)
+			continue
+		}
+		for i := range want {
+			if got.Hidden[i] != want[i] {
+				t.Errorf("hidden raw=%s -> %#v, want %v", raw, got.Hidden, want)
+				break
+			}
+		}
+	}
+}
+
 func TestBoardsCorruptPositionsDegradeToEmpty(t *testing.T) {
 	st := newTestStore(t)
 	ctx := context.Background()
@@ -219,11 +368,11 @@ func TestMigration0008UpgradesV7DBWithData(t *testing.T) {
 	if _, err := st.CreateWebhook(ctx, Webhook{Name: "h", URL: "http://192.168.1.18:8123/x", Events: []string{"*"}, Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
-	// Roll back to v7 (drop 0008 artifacts and its migration row).
+	// Roll back to v7 (drop 0008/0009 artifacts and their migration rows).
 	if _, err := st.DB().Exec(`DROP TABLE topology_boards`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.DB().Exec(`DELETE FROM schema_migrations WHERE version = 8`); err != nil {
+	if _, err := st.DB().Exec(`DELETE FROM schema_migrations WHERE version IN (8, 9)`); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Close(); err != nil {
@@ -239,8 +388,8 @@ func TestMigration0008UpgradesV7DBWithData(t *testing.T) {
 	if err := st2.DB().QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 8 {
-		t.Fatalf("schema version = %d, want 8", version)
+	if version != 14 {
+		t.Fatalf("schema version = %d, want 14", version)
 	}
 	// Existing data survived.
 	got, err := st2.GetDevice(ctx, dev.ID)
@@ -266,6 +415,9 @@ func TestMigration0008UpgradesV7DBWithData(t *testing.T) {
 	if err != nil || b.ID == 0 || b.DeviceCount != 1 {
 		t.Fatalf("create board after upgrade: %+v err=%v", b, err)
 	}
+	if b.Hidden == nil || len(b.Hidden) != 0 || b.HiddenCount != 0 {
+		t.Errorf("new board hidden = %#v count=%d, want empty non-nil", b.Hidden, b.HiddenCount)
+	}
 	// Reopen again: idempotent, board persisted, migration row single.
 	if err := st2.Close(); err != nil {
 		t.Fatal(err)
@@ -279,8 +431,115 @@ func TestMigration0008UpgradesV7DBWithData(t *testing.T) {
 	if err := st3.DB().QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = 8`).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("migration 8 rows = %d err=%v", n, err)
 	}
+	if err := st3.DB().QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = 9`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("migration 9 rows = %d err=%v", n, err)
+	}
 	persisted, err := st3.GetBoard(ctx, b.ID)
 	if err != nil || persisted.Name != "升级后" || persisted.Positions[fmt.Sprintf("%d", dev.ID)].X != -10.5 {
 		t.Errorf("persisted board = %+v err=%v", persisted, err)
+	}
+}
+
+func TestMigration0009UpgradesV8DBWithData(t *testing.T) {
+	// Build a database at schema version 8, seed boards with positions, then
+	// rebuild topology_boards with the exact 0008 column list and drop the 0009
+	// migration row to verify the in-place ALTER keeps existing board data and
+	// defaults hidden to '[]'.
+	path := filepath.Join(t.TempDir(), "v8.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	pos := map[string]BoardPosition{"7": {X: -120.25, Y: 40}, "1": {X: 0, Y: 0}}
+	b1, err := st.CreateBoard(ctx, Board{Name: "常用设备", Positions: pos})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := st.CreateBoard(ctx, Board{Name: "空面板"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Roll back to v8: rebuild topology_boards without the 0009 hidden column.
+	if _, err := st.DB().Exec(`PRAGMA foreign_keys = OFF`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`CREATE TABLE topology_boards_v8 (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		name TEXT NOT NULL,
+		positions TEXT NOT NULL DEFAULT '{}',
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`INSERT INTO topology_boards_v8 (id, name, positions, created_at, updated_at)
+		SELECT id, name, positions, created_at, updated_at FROM topology_boards`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`DROP TABLE topology_boards`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`ALTER TABLE topology_boards_v8 RENAME TO topology_boards`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`PRAGMA foreign_keys = ON`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().Exec(`DELETE FROM schema_migrations WHERE version = 9`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st2, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen v8 db: %v", err)
+	}
+	defer st2.Close()
+	var version int
+	if err := st2.DB().QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 14 {
+		t.Fatalf("schema version = %d, want 14", version)
+	}
+	// Existing boards survived with hidden defaulting to [].
+	got, err := st2.GetBoard(ctx, b1.ID)
+	if err != nil {
+		t.Fatalf("get migrated board: %v", err)
+	}
+	if got.Name != "常用设备" || got.DeviceCount != 2 || got.Positions["7"].X != -120.25 || got.Positions["7"].Y != 40 {
+		t.Errorf("migrated board = %+v", got)
+	}
+	if got.Hidden == nil || len(got.Hidden) != 0 || got.HiddenCount != 0 {
+		t.Errorf("migrated hidden = %#v count=%d, want []", got.Hidden, got.HiddenCount)
+	}
+	got2, err := st2.GetBoard(ctx, b2.ID)
+	if err != nil || got2.Hidden == nil || len(got2.Hidden) != 0 {
+		t.Errorf("empty board after migrate = %+v err=%v", got2, err)
+	}
+	// Hidden can be written on the migrated board and cleared again.
+	hide := []string{"7", "99"}
+	upd, err := st2.UpdateBoard(ctx, b1.ID, BoardPatch{Hidden: &hide})
+	if err != nil || len(upd.Hidden) != 2 || upd.Hidden[0] != "7" || upd.Hidden[1] != "99" || upd.HiddenCount != 2 {
+		t.Fatalf("update hidden after migrate = %+v err=%v", upd, err)
+	}
+	if err := st2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Reopen: migration 9 is idempotent and the hidden list persisted.
+	st3, err := Open(path)
+	if err != nil {
+		t.Fatalf("second reopen: %v", err)
+	}
+	defer st3.Close()
+	var n int
+	if err := st3.DB().QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = 9`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("migration 9 rows = %d err=%v", n, err)
+	}
+	persisted, err := st3.GetBoard(ctx, b1.ID)
+	if err != nil || len(persisted.Hidden) != 2 || persisted.Hidden[1] != "99" || persisted.DeviceCount != 2 {
+		t.Errorf("persisted board after reopen = %+v err=%v", persisted, err)
 	}
 }

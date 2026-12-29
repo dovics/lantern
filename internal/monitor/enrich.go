@@ -35,7 +35,7 @@ func (s *Service) enrichDevices(ctx context.Context) {
 	)
 	seenIP := map[string]bool{}
 	for _, d := range devices {
-		if d.IsTailnet() || d.IP == "" || d.IP == s.opts.Iface.IP || !s.ipInSubnet(d.IP) || seenIP[d.IP] {
+		if d.IsTailnet() || d.IsSelf || d.IP == "" || d.IP == s.opts.Iface.IP || !s.ipInSubnet(d.IP) || seenIP[d.IP] {
 			continue
 		}
 		seenIP[d.IP] = true
@@ -47,6 +47,12 @@ func (s *Service) enrichDevices(ctx context.Context) {
 	if len(fpTargets) == 0 {
 		return
 	}
+
+	// Resolve the effective fingerprint port list right before the scan so a
+	// changed setting ("fingerprint_ports") applies without a restart.
+	ports := s.effectiveFingerprintPorts(ctx)
+	fp := *s.fp
+	fp.Ports = ports
 
 	// Run the three lookups concurrently; each is individually bounded.
 	var (
@@ -70,7 +76,7 @@ func (s *Service) enrichDevices(ctx context.Context) {
 	}()
 	go func() {
 		defer wg.Done()
-		fps = s.fp.FingerprintMany(ctx, fpTargets)
+		fps = fp.FingerprintMany(ctx, fpTargets)
 	}()
 	wg.Wait()
 
@@ -80,7 +86,7 @@ func (s *Service) enrichDevices(ctx context.Context) {
 	}
 
 	for _, d := range devices {
-		if d.IsTailnet() || d.IP == "" || d.IP == s.opts.Iface.IP || !s.ipInSubnet(d.IP) {
+		if d.IsTailnet() || d.IsSelf || d.IP == "" || d.IP == s.opts.Iface.IP || !s.ipInSubnet(d.IP) {
 			continue
 		}
 		hostname := d.Hostname
@@ -113,7 +119,9 @@ func (s *Service) enrichDevices(ctx context.Context) {
 		if err := s.opts.Store.UpdateDeviceIdentity(ctx, d.ID, store.DeviceIdentity{
 			Hostname: hostname, Type: cls.Type, TypeReason: cls.Reason,
 			TypeConfidence: cls.Confidence, OpenPorts: openPorts,
+			ResetHTTP: true,
 			HTTPTitle: httpTitle, HTTPServer: httpServer, HTTPPort: httpPort,
+			PortsScannedAt: time.Now().Unix(),
 		}); err != nil {
 			s.log.Debug("enrich: update identity failed", "mac", d.MAC, "err", err)
 			continue
@@ -128,6 +136,17 @@ func (s *Service) enrichDevices(ctx context.Context) {
 			}
 		}
 	}
+	// Hostnames learned by reverse DNS / NetBIOS can create or remove
+	// hostname-based associations; recompute under ingestMu (enrichDevices is
+	// called from runScan, which does not hold ingestMu).
+	s.ingestMu.Lock()
+	if err := s.recomputeLinksLocked(ctx); err != nil {
+		s.log.Warn("recompute device links after enrich failed", "err", err)
+	}
+	if err := s.recomputeMergesLocked(ctx); err != nil {
+		s.log.Warn("recompute device merges after enrich failed", "err", err)
+	}
+	s.ingestMu.Unlock()
 }
 
 // pickHTTPHint chooses the most informative HTTP hint (preferring a port with

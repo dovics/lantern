@@ -487,7 +487,7 @@ export function PortMappingsView({
           </div>
         )}
         {!isLoading && filtered.length > 0 && (
-          <table className="w-full text-left text-[12.5px]">
+          <table className="w-full min-w-[680px] text-left text-[12.5px]">
             <thead className="sticky top-0 z-[1] bg-ink-900/90 text-[10.5px] tracking-wider text-slate-500 uppercase backdrop-blur">
               <tr>
                 <th className="px-5 py-2.5 font-medium">协议</th>

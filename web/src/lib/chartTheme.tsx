@@ -11,6 +11,10 @@ export const CHART_COLORS = {
   ok: '#00a888',
   dns: '#338ced',
   speed: '#338ced',
+  /** Upload speed series (teal-green, paired with the blue download bar). */
+  speedUp: '#14b8a6',
+  /** Upload failure marker (amber, distinct from the red download-failure bar). */
+  speedUpFail: '#fbbf24',
   grid: 'rgb(148 163 184 / 0.14)',
   axis: '#64748b',
   text: '#94a3b8',

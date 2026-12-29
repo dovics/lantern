@@ -131,11 +131,15 @@ func (s *Service) syncTailnet(ctx context.Context) error {
 	if err != nil {
 		reason := tailnet.UnavailableReason(err)
 		s.setTailnetFailure(reason, err.Error())
+		// Keep the self tailnet row (history stays) but mark it offline while
+		// Tailscale is unreachable.
+		s.markSelfTailnetOffline(ctx, reason, time.Now())
 		return err
 	}
 	if !st.Running() {
 		reason := fmt.Sprintf("Tailscale 未连接（BackendState=%s）", st.BackendState)
 		s.setTailnetFailure(reason, "")
+		s.markSelfTailnetOffline(ctx, reason, time.Now())
 		return nil
 	}
 
@@ -144,6 +148,11 @@ func (s *Service) syncTailnet(ctx context.Context) error {
 	peers := st.PeerNodes()
 
 	s.ingestMu.Lock()
+	// Tailscale Self is the LANtern host itself: upsert its own self row
+	// (online while Running, never alerted, not counted as a peer).
+	if serr := s.syncSelfTailnetLocked(ctx, st, now); serr != nil {
+		s.log.Warn("tailscale self sync failed", "err", serr)
+	}
 	seen := make(map[string]bool, len(peers))
 	for i := range peers {
 		seen[peers[i].ID] = true
@@ -159,7 +168,7 @@ func (s *Service) syncTailnet(ctx context.Context) error {
 	if len(peers) > 0 {
 		if existing, lerr := s.opts.Store.ListDevices(ctx); lerr == nil {
 			for _, d := range existing {
-				if !d.IsTailnet() || seen[d.TailnetID] || !d.Online {
+				if !d.IsTailnet() || d.IsSelf || seen[d.TailnetID] || !d.Online {
 					continue
 				}
 				changed, updated, serr := s.opts.Store.SetOnline(ctx, d.ID, false, now.Unix())
@@ -175,6 +184,14 @@ func (s *Service) syncTailnet(ctx context.Context) error {
 				}
 			}
 		}
+	}
+	// Recompute LAN <-> Tailnet associations after the peer rows are up to
+	// date (still holding tailnetSyncMu + ingestMu, matching the lock order).
+	if rerr := s.recomputeLinksLocked(ctx); rerr != nil {
+		s.log.Warn("recompute device links after tailnet sync failed", "err", rerr)
+	}
+	if merr := s.recomputeMergesLocked(ctx); merr != nil {
+		s.log.Warn("recompute device merges after tailnet sync failed", "err", merr)
 	}
 	s.ingestMu.Unlock()
 	s.tailnetBaselineDone = true
@@ -238,6 +255,7 @@ func (s *Service) syncTailnetNode(ctx context.Context, n tailnet.Node, baseline 
 			Online:         false,
 			ExitNode:       n.ExitNode,
 			Tags:           n.Tags,
+			CurAddr:        n.CurAddr,
 			Services:       []string{"tailscale"},
 			FirstSeen:      nowUnix,
 			LastSeen:       lastSeenUnix,
@@ -275,6 +293,7 @@ func (s *Service) syncTailnetNode(ctx context.Context, n tailnet.Node, baseline 
 	if n.Online {
 		seenAt = nowUnix
 	}
+	curAddr := strings.TrimSpace(n.CurAddr)
 	if ierr := s.opts.Store.UpdateDeviceIdentity(ctx, existing.ID, store.DeviceIdentity{
 		IP:             ip,
 		Hostname:       n.HostName,
@@ -286,9 +305,18 @@ func (s *Service) syncTailnetNode(ctx context.Context, n tailnet.Node, baseline 
 		OS:             n.OS,
 		ExitNode:       &exitNode,
 		Tags:           n.Tags,
+		CurAddr:        &curAddr,
 		SeenAt:         seenAt,
 	}); ierr != nil {
 		return ierr
+	}
+	if curAddr != existing.CurAddr {
+		// Direct LAN address (used for auto_cur_addr linking) may have
+		// appeared or disappeared (relay fallback): recompute at the end of
+		// the sync, and notify the UI that the device changed.
+		if updated, gerr := s.opts.Store.GetDevice(ctx, existing.ID); gerr == nil {
+			s.broadcastDeviceEvent(updated, "cur_addr")
+		}
 	}
 
 	// Online state: Tailscale's Online flag is authoritative (no probing).

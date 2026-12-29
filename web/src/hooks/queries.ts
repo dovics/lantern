@@ -17,6 +17,8 @@ import {
   fetchWebhooks,
   fetchBoards,
   fetchDeviceIPs,
+  fetchDeviceLinks,
+  fetchDeviceMerges,
   fetchDevices,
   fetchHealth,
   fetchNotifications,
@@ -55,6 +57,10 @@ export const queryKeys = {
   webhookDeliveries: (id: number) => ['webhook-deliveries', id] as const,
   // Phase 4
   boards: ['topology-boards'] as const,
+  // Phase 5 (optional: older backends return 404)
+  deviceLinks: ['device-links'] as const,
+  // Phase 6 (optional: older backends return 404)
+  deviceMerges: ['device-merges'] as const,
 }
 
 /** True when a query failed because the backend could not be reached at all. */
@@ -298,6 +304,37 @@ export function useBoardsQuery() {
     queryKey: queryKeys.boards,
     queryFn: fetchBoards,
     staleTime: 30_000,
+    refetchOnWindowFocus: false,
+    retry: 0,
+  })
+}
+
+/**
+ * Device links (optional Phase 5 backend). On an older backend this answers
+ * 404 — `retry: 0` avoids noisy retries and `isError` callers degrade to the
+ * plain (unmerged) UI without showing an error.
+ */
+export function useDeviceLinksQuery() {
+  return useQuery({
+    queryKey: queryKeys.deviceLinks,
+    queryFn: fetchDeviceLinks,
+    refetchInterval: 60_000,
+    staleTime: 15_000,
+    refetchOnWindowFocus: false,
+    retry: 0,
+  })
+}
+
+/**
+ * Duplicate LAN device merges (optional Phase 6 backend). On an older backend
+ * this answers 404 — `retry: 0` keeps it quiet and callers hide merge UI.
+ */
+export function useDeviceMergesQuery() {
+  return useQuery({
+    queryKey: queryKeys.deviceMerges,
+    queryFn: fetchDeviceMerges,
+    refetchInterval: 60_000,
+    staleTime: 15_000,
     refetchOnWindowFocus: false,
     retry: 0,
   })

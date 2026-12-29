@@ -7,8 +7,6 @@ import {
   ReactFlow,
   ReactFlowProvider,
   useReactFlow,
-  type Edge,
-  type Node,
   type NodeTypes,
   type EdgeTypes,
 } from '@xyflow/react'
@@ -16,11 +14,14 @@ import '@xyflow/react/dist/style.css'
 import {
   Copy,
   Download,
+  Eye,
+  EyeOff,
   FileJson,
   FileSpreadsheet,
   History,
   LayoutDashboard,
   LayoutGrid,
+  Layers,
   LoaderCircle,
   Network,
   Pencil,
@@ -36,56 +37,82 @@ import {
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Device, DeviceType, TailscaleSystemStatus, TopologyBoard } from '../api/types'
 import { createBoard, deleteBoard, updateBoard, ApiError, errorMessage } from '../api/client'
-import { queryKeys, useBoardsQuery } from '../hooks/queries'
+import { queryKeys, useBoardsQuery, useDeviceLinksQuery, useDeviceMergesQuery } from '../hooks/queries'
 import { useToast } from './Toast'
 import { BoardDialog } from './BoardDialog'
 import { isP3NotReady } from '../lib/p3Error'
 import {
   DEVICE_TYPE_OPTIONS,
+  canWake,
   deviceMeta,
   deviceTitle,
+  isSelf,
   isTailnet,
   scanPhaseLabel,
   TAILNET_COLOR,
 } from '../lib/deviceMeta'
+import { linksFeatureAvailable } from '../lib/deviceLinks'
 import {
-  layoutDevices,
-  layoutTailnetDevices,
-  LAYOUT_LABELS,
-  NODE_H,
-  NODE_W,
-  TAILNET_DEVICE_H,
-  pickHandles,
-  pickRouteHandles,
-  radialCurve,
-  TAILNET_HUB_H,
-  TAILNET_HUB_W,
-  type LayoutMode,
-} from '../lib/layout'
+  buildDeviceGroups,
+  groupForDeviceId,
+  groupIsSelf,
+  mergesFeatureAvailable,
+  type DeviceGroup,
+} from '../lib/deviceGroups'
+import { buildLinkMenuItems } from './DeviceLinkMenu'
+import { buildMergeMenuItems } from './DeviceMergeMenu'
+import { useDeviceLinkActions } from '../hooks/useDeviceLinkActions'
+import { useDeviceMergeActions } from '../hooks/useDeviceMergeActions'
+import { LAYOUT_LABELS, type LayoutMode } from '../lib/layout'
+import {
+  buildGraph,
+  edgeHoverId,
+  HUB_HOVER_SENTINEL,
+} from './topologyGraph'
 import { ContextMenu, type MenuItem } from './ContextMenu'
 import { DeviceNode, type DeviceNodeData } from './DeviceNode'
-import { LanternEdge, type LanternEdgeData } from './LanternEdge'
-import { TailnetHubNode, type TailnetHubData } from './TailnetHubNode'
+import { LanternEdge } from './LanternEdge'
+import { TailnetHubNode } from './TailnetHubNode'
 import { BoardCanvas } from './TopologyBoardView'
+import { useLongPress } from '../lib/useLongPress'
 
 const nodeTypes: NodeTypes = { device: DeviceNode, tailnetHub: TailnetHubNode }
 const edgeTypes: EdgeTypes = { lantern: LanternEdge }
 
-export type TopologyTab = 'lan' | 'tailnet'
+export type TopologyTab = 'lan' | 'tailnet' | 'combined'
 /** Active topology view: a built-in network tab or a custom board (`board:<id>`). */
 export type TopologySelection = TopologyTab | `board:${number}`
 
 const TAB_STORAGE_KEY = 'lantern:topology-tab'
+const HIDE_OFFLINE_STORAGE_KEY = 'lantern:topology-hide-offline'
+
+function readStoredHideOffline(): boolean {
+  try {
+    return window.localStorage.getItem(HIDE_OFFLINE_STORAGE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function writeStoredHideOffline(v: boolean) {
+  try {
+    window.localStorage.setItem(HIDE_OFFLINE_STORAGE_KEY, v ? '1' : '0')
+  } catch {
+    /* storage unavailable */
+  }
+}
 
 function readStoredTab(): TopologySelection {
   try {
     const v = window.localStorage.getItem(TAB_STORAGE_KEY)
-    if (v === 'tailnet' || v === 'lan') return v
+    if (v === 'tailnet' || v === 'lan' || v === 'combined') return v
     const m = /^board:(\d+)$/.exec(v ?? '')
     if (m) return `board:${Number(m[1])}` as TopologySelection
-    return 'lan'
+    // No stored selection (first visit): the combined LAN+Tailscale view is
+    // the default page; an explicit older stored value is still respected.
+    return 'combined'
   } catch {
-    return 'lan'
+    return 'combined'
   }
 }
 
@@ -134,176 +161,12 @@ interface TopologyViewProps extends TopologyActions {
 
 interface ContextState {
   point: { x: number; y: number }
+  /** anchor device record for the menu (primary LAN device or tailnet-only) */
   device: Device | null
-}
-
-type TopoNode = Node<DeviceNodeData> | Node<TailnetHubData>
-
-function buildGraph(
-  network: TopologyTab,
-  devices: Device[],
-  layoutMode: LayoutMode,
-  hoveredId: number | null,
-  focusedId: number | null,
-  pulseKeys: Record<number, number>,
-  tailscale: TailscaleSystemStatus | undefined,
-): { nodes: TopoNode[]; edges: Edge<LanternEdgeData>[] } {
-  const nodes: TopoNode[] = []
-  const edges: Edge<LanternEdgeData>[] = []
-
-  if (network === 'tailnet') {
-    if (devices.length === 0) return { nodes, edges }
-    const { positions, centres, hub, routes } = layoutTailnetDevices(devices, layoutMode)
-    const allRelated = hoveredId != null
-
-    nodes.push({
-      id: '__tailnet_hub__',
-      type: 'tailnetHub',
-      position: { x: Math.round(hub.x - TAILNET_HUB_W / 2), y: Math.round(hub.y - TAILNET_HUB_H / 2) },
-      data: {
-        tailnet: tailscale?.tailnet || tailscale?.magic_dns_suffix,
-        selfIp: tailscale?.self_ip,
-        selfHostname: tailscale?.self_hostname,
-        online: tailscale?.online_count ?? devices.filter((d) => d.online).length,
-        count: tailscale?.peer_count ?? devices.length,
-        available: true,
-        lastSyncAt: tailscale?.last_sync_at,
-      },
-      draggable: false,
-      selectable: false,
-      focusable: false,
-      connectable: false,
-      zIndex: 2,
-      style: { pointerEvents: 'none' },
-    } as Node<TailnetHubData>)
-
-    const tailnetHovered = hoveredId != null && devices.some((d) => d.id === hoveredId)
-    for (const d of devices) {
-      const pos = positions[d.id] ?? { x: 0, y: 0 }
-      nodes.push({
-        id: String(d.id),
-        type: 'device',
-        position: pos,
-        data: {
-          device: d,
-          highlighted: hoveredId === d.id || focusedId === d.id,
-          dimmed: hoveredId != null && hoveredId !== d.id,
-          pulseKey: pulseKeys[d.id] ?? 0,
-        },
-        zIndex: hoveredId === d.id ? 30 : 1,
-      } as Node<DeviceNodeData>)
-
-      const to = centres[d.id]
-      if (!to) continue
-      const route = routes?.[d.id]
-      const h =
-        route && route.length >= 2
-          ? pickRouteHandles(route)
-          : pickHandles(hub, to, { w: TAILNET_HUB_W, h: TAILNET_HUB_H }, { w: NODE_W, h: NODE_H })
-      if (!h) continue
-      const others = devices
-        .filter((o) => o.id !== d.id)
-        .map((o) => centres[o.id])
-        .filter((p): p is { x: number; y: number } => Boolean(p))
-      const curve = route
-        ? undefined
-        : radialCurve(hub, to, {
-            fromSize: { w: TAILNET_HUB_W, h: TAILNET_HUB_H },
-            toSize: { w: NODE_W, h: TAILNET_DEVICE_H },
-            otherSize: { w: NODE_W, h: TAILNET_DEVICE_H },
-            others,
-          })
-      const related = hoveredId === d.id
-      edges.push({
-        id: `tailnet-edge-${d.id}`,
-        source: '__tailnet_hub__',
-        target: String(d.id),
-        sourceHandle: h.sourceHandle,
-        targetHandle: h.targetHandle,
-        type: 'lantern',
-        selectable: false,
-        focusable: false,
-        zIndex: 0,
-        data: {
-          online: d.online,
-          highlighted: related,
-          dimmed: allRelated && tailnetHovered && !related,
-          tone: 'tailnet',
-          animated: true,
-          label: deviceTitle(d),
-          ...(route ? { route } : {}),
-          ...(curve ? { curve } : {}),
-        },
-      })
-    }
-    return { nodes, edges }
-  }
-
-  // --- LAN topology ---
-  const { positions, centres, routes } = layoutDevices(devices, layoutMode)
-  const gateway = devices.find((d) => d.is_gateway)
-
-  for (const d of devices) {
-    const pos = positions[d.id] ?? { x: 0, y: 0 }
-    nodes.push({
-      id: String(d.id),
-      type: 'device',
-      position: pos,
-      data: {
-        device: d,
-        highlighted: hoveredId === d.id || focusedId === d.id,
-        dimmed: hoveredId != null && hoveredId !== d.id && !d.is_gateway && hoveredId !== gateway?.id,
-        pulseKey: pulseKeys[d.id] ?? 0,
-      },
-      zIndex: hoveredId === d.id ? 30 : d.is_gateway ? 10 : 1,
-    } as Node<DeviceNodeData>)
-  }
-
-  if (gateway) {
-    for (const d of devices) {
-      if (d.id === gateway.id) continue
-      const from = centres[gateway.id]
-      const to = centres[d.id]
-      if (!from || !to) continue
-      const route = routes?.[d.id]
-      const h = route && route.length >= 2 ? pickRouteHandles(route) : pickHandles(from, to)
-      if (!h) continue
-      const others = devices
-        .filter((o) => o.id !== d.id && o.id !== gateway.id)
-        .map((o) => centres[o.id])
-        .filter((p): p is { x: number; y: number } => Boolean(p))
-      const curve = route
-        ? undefined
-        : radialCurve(from, to, {
-            fromSize: { w: NODE_W, h: NODE_H },
-            toSize: { w: NODE_W, h: NODE_H },
-            otherSize: { w: NODE_W, h: NODE_H },
-            others,
-          })
-      const related = hoveredId === gateway.id || hoveredId === d.id
-      edges.push({
-        id: `edge-${gateway.id}-${d.id}`,
-        source: String(gateway.id),
-        target: String(d.id),
-        sourceHandle: h.sourceHandle,
-        targetHandle: h.targetHandle,
-        type: 'lantern',
-        selectable: false,
-        focusable: false,
-        zIndex: 0,
-        data: {
-          online: d.online,
-          highlighted: related,
-          dimmed: hoveredId != null && !related,
-          label: deviceTitle(d),
-          ...(route ? { route } : {}),
-          ...(curve ? { curve } : {}),
-        },
-      })
-    }
-  }
-
-  return { nodes, edges }
+  /** full merge group for the anchor (null for pane/board menus) */
+  group?: DeviceGroup | null
+  /** extra (board-specific) menu items shown for a device node */
+  extraItems?: MenuItem[]
 }
 
 function boardErrorText(err: unknown, fallback: string): string {
@@ -347,6 +210,17 @@ function TopologyInner({
   const boardsQuery = useBoardsQuery()
   const boards = useMemo(() => boardsQuery.data?.boards ?? [], [boardsQuery.data])
   const [selection, setSelection] = useState<TopologySelection>(readStoredTab)
+  // "隐藏已下线设备" toggle: shared by the built-in LAN / combined / Tailscale
+  // tabs (custom boards have their own per-board hidden list), persisted in
+  // localStorage, OFF by default so online devices never vanish unexpectedly.
+  const [hideOffline, setHideOfflineState] = useState<boolean>(readStoredHideOffline)
+  const setHideOffline = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
+    setHideOfflineState((prev) => {
+      const v = typeof next === 'function' ? next(prev) : next
+      writeStoredHideOffline(v)
+      return v
+    })
+  }, [])
   const boardId = boardIdOf(selection)
   const activeBoard = useMemo(() => (boardId != null ? boards.find((b) => b.id === boardId) ?? null : null), [boards, boardId])
   const [boardDialog, setBoardDialog] = useState<
@@ -361,23 +235,93 @@ function TopologyInner({
   // positions on minor data refreshes.
   const draggedIds = useRef<Set<string>>(new Set())
 
+  const deviceLinksQuery = useDeviceLinksQuery()
+  const deviceMergesQuery = useDeviceMergesQuery()
+  const linksAvailable = linksFeatureAvailable(devices, Boolean(deviceLinksQuery.isSuccess))
+  const mergesAvailable = mergesFeatureAvailable(devices, Boolean(deviceMergesQuery.isSuccess))
+  const linkActions = useDeviceLinkActions()
+  const mergeActions = useDeviceMergeActions()
+
+  // Merge view model: primary LAN device + merged random-MAC members + linked
+  // tailnet records collapsed into one group (and one node).
+  const groups = useMemo(
+    () => buildDeviceGroups(devices, deviceMergesQuery.data?.merges ?? []),
+    [devices, deviceMergesQuery.data],
+  )
   const lanDevices = useMemo(() => devices.filter((d) => !isTailnet(d)), [devices])
   const tailnetDevices = useMemo(() => devices.filter((d) => isTailnet(d)), [devices])
+  const mergedIds = useMemo(() => {
+    const out = new Set<number>()
+    for (const g of groups) for (const t of g.tailnets) out.add(t.id)
+    return out
+  }, [groups])
+  const lanGroups = useMemo(() => groups.filter((g) => !g.isTailnetOnly), [groups])
+  const boardDevices = useMemo(() => lanGroups.map((g) => g.device), [lanGroups])
+  const tailnetOnlyGroups = useMemo(() => groups.filter((g) => g.isTailnetOnly), [groups])
+  const tailnetOnlyCount = tailnetOnlyGroups.length
+  const combinedMergedDevices = useMemo(() => lanGroups.reduce((n, g) => n + g.members.length, 0), [lanGroups])
   const isBoardTab = boardId != null
-  const network: TopologyTab = selection === 'tailnet' ? 'tailnet' : 'lan'
-  const tabDevices = isBoardTab ? lanDevices : network === 'tailnet' ? tailnetDevices : lanDevices
-  const lanOnline = useMemo(() => lanDevices.filter((d) => d.online).length, [lanDevices])
+  const network: TopologyTab = selection === 'tailnet' ? 'tailnet' : selection === 'combined' ? 'combined' : 'lan'
+  const isCombinedTab = network === 'combined'
+  // Anchor devices for the active canvas (one per rendered node/row). On the
+  // combined tab every group (LAN groups + tailnet-only) participates; on the
+  // LAN tab only LAN groups; on the Tailscale tab all tailnet records.
+  const tabGroups = useMemo(
+    () =>
+      network === 'tailnet'
+        ? groups.filter((g) => g.isTailnetOnly || g.tailnets.length > 0)
+        : network === 'combined'
+          ? groups
+          : lanGroups,
+    [network, groups, lanGroups],
+  )
+  const tabDevices = useMemo(
+    () =>
+      isBoardTab
+        ? lanGroups.map((g) => g.device)
+        : network === 'tailnet'
+          ? tailnetDevices
+          : tabGroups.map((g) => g.device),
+    [isBoardTab, lanGroups, network, tailnetDevices, tabGroups],
+  )
+  const lanOnline = useMemo(() => lanGroups.filter((g) => g.online).length, [lanGroups])
   const tailnetOnline = useMemo(() => tailnetDevices.filter((d) => d.online).length, [tailnetDevices])
   const tailnetAvailable = tailscale ? tailscale.available !== false : undefined
   const tailnetReason = tailscale?.reason || tailscale?.error
+
+  // "隐藏已下线设备" stats for the active built-in tab: how many nodes the
+  // filter removes and how many stay visible (used for the toggle badge and
+  // the "all online devices hidden" empty state).
+  const offlineFilterStats = useMemo(() => {
+    if (isBoardTab) return { hidden: 0, visible: 0, total: 0 }
+    if (network === 'tailnet') {
+      const total = tailnetDevices.length
+      const online = tailnetDevices.filter((d) => d.online).length
+      return hideOffline ? { hidden: total - online, visible: online, total } : { hidden: 0, visible: total, total }
+    }
+    if (network === 'combined') {
+      const tailnetOk = tailscale ? tailscale.available !== false : true
+      const onTab = [...lanGroups, ...(tailnetOk ? tailnetOnlyGroups : [])]
+      const total = onTab.length
+      const online = onTab.filter((g) => g.online).length
+      return hideOffline ? { hidden: total - online, visible: online, total } : { hidden: 0, visible: total, total }
+    }
+    const total = lanGroups.length
+    const online = lanGroups.filter((g) => g.online).length
+    return hideOffline ? { hidden: total - online, visible: online, total } : { hidden: 0, visible: total, total }
+  }, [isBoardTab, network, hideOffline, tailnetDevices, lanGroups, tailnetOnlyGroups, tailscale])
+  const allHiddenByOffline = hideOffline && !isBoardTab && offlineFilterStats.total > 0 && offlineFilterStats.visible === 0
 
   const switchTab = useCallback((next: TopologySelection) => {
     setSelection((prev) => (prev === next ? prev : next))
   }, [])
 
   const { nodes, edges } = useMemo(
-    () => (isBoardTab ? { nodes: [], edges: [] } : buildGraph(network, tabDevices, layoutMode, hoveredId, focusedId, pulseKeys, tailscale)),
-    [isBoardTab, network, tabDevices, layoutMode, hoveredId, focusedId, pulseKeys, tailscale],
+    () =>
+      isBoardTab
+        ? { nodes: [], edges: [] }
+        : buildGraph(network, groups, layoutMode, hoveredId, focusedId, pulseKeys, tailscale, { hideOffline }),
+    [isBoardTab, network, groups, layoutMode, hoveredId, focusedId, pulseKeys, tailscale, hideOffline],
   )
 
   // Fall back to the LAN tab if the stored board no longer exists (deleted) or
@@ -462,10 +406,18 @@ function TopologyInner({
   }
 
   // Drop stale focus/hover if a device disappears or the tab changes.
+  const isTabNodeId = useCallback(
+    (id: number) =>
+      tabDevices.some((d) => d.id === id) ||
+      tabGroups.some((g) => g.deviceIds.includes(id)),
+    [tabDevices, tabGroups],
+  )
   useEffect(() => {
-    if (focusedId != null && !tabDevices.some((d) => d.id === focusedId)) setFocusedId(null)
-    if (hoveredId != null && !tabDevices.some((d) => d.id === hoveredId)) setHoveredId(null)
-  }, [tabDevices, focusedId, hoveredId])
+    if (focusedId != null && !isTabNodeId(focusedId)) setFocusedId(null)
+    if (hoveredId != null && hoveredId !== HUB_HOVER_SENTINEL && !isTabNodeId(hoveredId)) {
+      setHoveredId(null)
+    }
+  }, [isTabNodeId, focusedId, hoveredId])
 
   // Reset transient state and persist the selected tab (incl. custom board).
   useEffect(() => {
@@ -479,8 +431,27 @@ function TopologyInner({
     }
   }, [selection])
 
+  // Toggling "隐藏已下线设备" changes which nodes exist: drop hover/menu so
+  // nothing points at a node that just disappeared. When the toggle is turned
+  // ON also clear focus (the focused node may just have been filtered out);
+  // when it is turned OFF keep focus so a focus request on a hidden offline
+  // device (which flips this toggle off in the same render) can focus it.
+  useEffect(() => {
+    setHoveredId(null)
+    setCtx(null)
+    if (hideOffline) setFocusedId(null)
+  }, [hideOffline])
+
   // Refit whenever the tab, layout mode or active device count changes.
-  const deviceCount = tabDevices.length
+  // On the combined tab the rendered node count changes when links merge or
+  // split (or offline nodes are hidden), so the *rendered* node count drives
+  // the refit. `tabDevices`/`tabGroups` stay unfiltered so menus/focus keep
+  // resolving raw ids.
+  const renderedDeviceCount = useMemo(
+    () => nodes.reduce((n, node) => n + (node.type === 'tailnetHub' ? 0 : 1), 0),
+    [nodes],
+  )
+  const deviceCount = isCombinedTab ? nodes.length : renderedDeviceCount
   // Large topologies get a tighter fit margin so cards stay as readable as
   // possible at the minimum zoom level.
   const fitPadding = deviceCount >= 15 ? 0.05 : 0.16
@@ -496,49 +467,131 @@ function TopologyInner({
   // Focus a device when requested (notification click / device list jump);
   // jump to the tab that owns it if needed. A request is one-shot: when the
   // target tab is settled we focus once, then tell the parent to clear it.
+  // Raw device ids map to their group anchor: a merged member or a linked
+  // tailnet record focuses the primary LAN group node; a tailnet-only record
+  // keeps its own id.
   const handledFocusKey = useRef<number | null>(null)
+  const focusOnNode = useCallback(
+    (focusId: number) => {
+      handledFocusKey.current = focusRequest?.key ?? null
+      setFocusedId(focusId)
+      if (focusRequest) onFocusHandled?.(focusRequest.key)
+      window.setTimeout(() => {
+        void fitView({ nodes: [{ id: String(focusId) }], padding: 0.6, duration: 500, maxZoom: 1.3 })
+      }, 60)
+    },
+    [focusRequest, fitView, onFocusHandled],
+  )
   useEffect(() => {
     if (!focusRequest || handledFocusKey.current === focusRequest.key) return
     const target = devices.find((d) => d.id === focusRequest.deviceId)
     if (!target) return
-    // On a custom board: LAN devices are all shown, so stay on the board;
-    // tailnet nodes are not part of boards, jump to the Tailscale tab.
+    const targetGroup = groupForDeviceId(groups, target.id)
+    // "隐藏已下线设备" is ON and the focus target is an offline node on the
+    // destination built-in tab: reveal offline devices first (auto switch the
+    // toggle off + toast) so the target can actually be focused.
+    const revealIfHiddenByOffline = (tab: TopologyTab, anchorId: number, group: DeviceGroup | null) => {
+      if (!hideOffline) return
+      const online =
+        tab === 'tailnet'
+          ? Boolean(devices.find((d) => d.id === anchorId)?.online)
+          : group
+            ? group.online
+            : Boolean(devices.find((d) => d.id === anchorId)?.online)
+      if (online) return
+      setHideOffline(false)
+      toast.push(`已显示已下线设备以聚焦 ${deviceTitle(target)}`, 'info')
+    }
+    // On a custom board: LAN devices are all shown (under their primary id),
+    // so stay on the board; tailnet-only records jump to the Tailscale tab.
     if (isBoardTab) {
-      if (!isTailnet(target)) {
-        handledFocusKey.current = focusRequest.key
-        setFocusedId(target.id)
-        onFocusHandled?.(focusRequest.key)
-        window.setTimeout(() => {
-          void fitView({ nodes: [{ id: String(target.id) }], padding: 0.6, duration: 500, maxZoom: 1.3 })
-        }, 60)
+      if (targetGroup && !targetGroup.isTailnetOnly) {
+        const anchorId = targetGroup.device.id
+        const hiddenHere = (activeBoard?.hidden ?? []).includes(String(anchorId))
+        if (!hiddenHere) {
+          focusOnNode(anchorId)
+          return
+        }
+        switchTab('lan')
         return
       }
-      switchTab('tailnet')
+      switchTab(isTailnet(target) ? 'tailnet' : 'lan')
       return
     }
-    const want: TopologyTab = isTailnet(target) ? 'tailnet' : 'lan'
+    // Combined tab: merged members and linked tailnet records focus the group
+    // node; a tailnet-only record focuses its own node.
+    if (network === 'combined') {
+      const anchorId = targetGroup ? targetGroup.device.id : target.id
+      const isCombinedNode = targetGroup
+        ? !targetGroup.isTailnetOnly || tailnetAvailable !== false
+        : !isTailnet(target) || tailnetAvailable !== false
+      if (!isCombinedNode) {
+        // Tailscale unavailable: tailnet-only nodes are hidden on the combined
+        // view, so jump to the Tailscale tab to show the empty/unavailable state.
+        switchTab('tailnet')
+        return
+      }
+      revealIfHiddenByOffline('combined', anchorId, targetGroup)
+      focusOnNode(anchorId)
+      return
+    }
+    const want: TopologyTab = isTailnet(target) && !(targetGroup && !targetGroup.isTailnetOnly) ? 'tailnet' : 'lan'
     if (want !== network) {
       // Wait for the tab to render before measuring/fitting nodes.
       switchTab(want)
       return
     }
-    handledFocusKey.current = focusRequest.key
-    setFocusedId(target.id)
-    onFocusHandled?.(focusRequest.key)
-    window.setTimeout(() => {
-      void fitView({
-        nodes: [{ id: String(target.id) }],
-        padding: 0.6,
-        duration: 500,
-        maxZoom: 1.3,
-      })
-    }, 60)
-  }, [focusRequest, devices, network, isBoardTab, switchTab, fitView, onFocusHandled])
+    const focusId = want === 'lan' && targetGroup && !targetGroup.isTailnetOnly ? targetGroup.device.id : target.id
+    revealIfHiddenByOffline(want, focusId, want === 'lan' && targetGroup && !targetGroup.isTailnetOnly ? targetGroup : null)
+    focusOnNode(focusId)
+  }, [focusRequest, devices, groups, network, isBoardTab, activeBoard, switchTab, focusOnNode, tailnetAvailable, hideOffline, setHideOffline, toast])
 
   const closeCtx = useCallback(() => setCtx(null), [])
 
+  // Anchor device for a rendered node id: LAN group primary, or tailnet record
+  // (including tailnet records linked to a LAN group on the Tailscale tab).
+  const deviceForNodeId = useCallback(
+    (nodeId: string): { device: Device; group: DeviceGroup | null } | null => {
+      const id = Number(nodeId)
+      if (!Number.isFinite(id)) return null
+      const g = groupForDeviceId(groups, id)
+      if (g && (!isTailnet(devices.find((d) => d.id === id)) || g.isTailnetOnly)) {
+        // LAN group anchor or tailnet-only group.
+        return { device: g.device, group: g }
+      }
+      // Tailscale tab: a linked tailnet record renders as its own node and
+      // its menu acts on the tailnet record (with link info from the group).
+      const target = devices.find((d) => d.id === id) ?? null
+      if (!target) return null
+      return { device: target, group: g }
+    },
+    [groups, devices],
+  )
+
+  // Merge group whose primary anchor is `deviceId` (null for tailnet-only /
+  // non-anchor records — merge menu applies to the LAN primary only).
+  const groupForAnchor = useCallback(
+    (deviceId: number): DeviceGroup | null => {
+      const g = groupForDeviceId(groups, deviceId)
+      if (!g || g.isTailnetOnly || g.device.id !== deviceId) return null
+      return g
+    },
+    [groups],
+  )
+
+  // Touch long-press = right-click on the built-in topology canvases.
+  const graphLongPress = useLongPress(({ nodeId, x, y }) => {
+    const hit = nodeId ? deviceForNodeId(nodeId) : null
+    if (!hit) {
+      setCtx({ point: { x, y }, device: null })
+      return
+    }
+    setFocusedId(hit.device.id)
+    setCtx({ point: { x, y }, device: hit.device, group: hit.group })
+  })
+
   const deviceMenu = useCallback(
-    (device: Device): MenuItem[] => {
+    (device: Device, extraItems: MenuItem[] = [], group?: DeviceGroup | null): MenuItem[] => {
       const typeChildren: MenuItem[] = DEVICE_TYPE_OPTIONS.map((t) => ({
         id: `type-${t}`,
         label: deviceMeta(t).label,
@@ -546,6 +599,32 @@ function TopologyInner({
         hint: device.type === t ? (device.type_source === 'manual' ? '已手动指定' : '当前') : undefined,
         onSelect: () => onSetType(device, t),
       }))
+      const menuGroup = group ?? groupForAnchor(device.id)
+      // 本机 (LANtern host): no manual Tailscale link/unlink overrides and no
+      // random-MAC merge/split entries — the backend rejects them with 400.
+      const selfDevice = isSelf(device) || groupIsSelf(menuGroup)
+      // A group's tailnet link may sit on a merged member record; build the
+      // link menu against the LAN record that actually carries the link.
+      const linkDevice = menuGroup?.link && menuGroup.linkLan ? menuGroup.linkLan : device
+      const linkItems = buildLinkMenuItems(linkDevice, devices, linksAvailable, {
+        onViewDevice: (dev) => onViewHistory(dev),
+        onUnlink: (lan, tailnet) => void linkActions.unlink(lan, tailnet),
+        onLinkTailnet: (tailnet, lan) => void linkActions.link(lan, tailnet),
+        onRestoreAuto: (tailnet) => void linkActions.restoreAuto(tailnet),
+      }).map((it, i) => (i === 0 ? { ...it, separatorBefore: true } : it))
+      const mergeItems = menuGroup && !isTailnet(device) && !groupIsSelf(menuGroup)
+        ? buildMergeMenuItems(menuGroup, groups, mergesAvailable, {
+            onViewDevice: (dev) => onViewHistory(dev),
+            onUnlinkMerge: (primary, memberId, memberLabel) => {
+              const member = devices.find((d) => d.id === memberId) ?? { id: memberId, ip: '', mac: '', hostname: memberLabel } as Device
+              void mergeActions.unlink(primary, member)
+            },
+            onLinkMerge: (primary, secondary) => void mergeActions.link(primary, secondary),
+            onRestoreAuto: (dev) => void mergeActions.restoreAuto(dev),
+            onRestoreAutoPair: (primaryId, mergedId) => void mergeActions.restoreAutoPair(primaryId, mergedId),
+          }).map((it, i) => (i === 0 ? { ...it, separatorBefore: true } : it))
+        : []
+      const wolAllowed = canWake(device) && !selfDevice
       return [
         {
           id: 'rename',
@@ -561,9 +640,13 @@ function TopologyInner({
         },
         {
           id: 'wol',
-          label: isTailnet(device) ? 'Wake-on-LAN（仅支持局域网设备）' : 'Wake-on-LAN',
+          label: selfDevice
+            ? 'Wake-on-LAN（本机设备不支持）'
+            : isTailnet(device)
+              ? 'Wake-on-LAN（仅支持局域网设备）'
+              : 'Wake-on-LAN',
           icon: Power,
-          disabled: isTailnet(device),
+          disabled: !wolAllowed,
           onSelect: () => onWake(device),
         },
         {
@@ -595,9 +678,26 @@ function TopologyInner({
           disabled: !device.mac,
           onSelect: () => onCopy(device.mac, 'MAC'),
         },
+        ...linkItems,
+        ...mergeItems,
+        ...extraItems,
       ]
     },
-    [onRename, onWake, onAddPortMapping, onViewHistory, onCopy, onSetType],
+    [
+      onRename,
+      onWake,
+      onAddPortMapping,
+      onViewHistory,
+      onCopy,
+      onSetType,
+      devices,
+      groups,
+      linksAvailable,
+      mergesAvailable,
+      linkActions,
+      mergeActions,
+      groupForAnchor,
+    ],
   )
 
   const paneMenu = useMemo<MenuItem[]>(
@@ -608,6 +708,18 @@ function TopologyInner({
         icon: RefreshCw,
         hint: scanRunning ? scanPhaseLabel(scanPhase) : undefined,
         onSelect: onRefreshScan,
+      },
+      {
+        id: 'hide-offline',
+        label: hideOffline ? '隐藏已下线设备（已开启）' : '隐藏已下线设备',
+        icon: hideOffline ? EyeOff : Eye,
+        separatorBefore: true,
+        hint: hideOffline
+          ? offlineFilterStats.hidden > 0
+            ? `已隐藏 ${offlineFilterStats.hidden} 台`
+            : '当前开启'
+          : '当前关闭',
+        onSelect: () => setHideOffline((v) => !v),
       },
       {
         id: 'export',
@@ -642,27 +754,61 @@ function TopologyInner({
         onSelect: () => onLayoutModeChange('grid'),
       },
     ],
-    [layoutMode, onLayoutModeChange, onExport, onRefreshScan, scanRunning, scanPhase],
+    [layoutMode, onLayoutModeChange, onExport, onRefreshScan, scanRunning, scanPhase, hideOffline, setHideOffline, offlineFilterStats],
   )
 
-  const ctxDevice = ctx?.device ? (tabDevices.find((d) => d.id === ctx.device?.id) ?? ctx.device) : null
-  const ctxItems = ctxDevice ? deviceMenu(ctxDevice) : paneMenu
-  const ctxTitle = ctxDevice ? deviceTitle(ctxDevice) : network === 'tailnet' ? 'Tailscale 画布' : '局域网画布'
+  const ctxDevice = ctx?.device ? (devices.find((d) => d.id === ctx.device?.id) ?? ctx.device) : null
+  // Resolve the merge group fresh from current data so a menu opened before a
+  // merge/split refresh shows the up-to-date members.
+  const ctxItems = ctxDevice
+    ? deviceMenu(ctxDevice, ctx?.extraItems ?? [], groupForAnchor(ctxDevice.id))
+    : paneMenu
+  const ctxTitle = ctxDevice
+    ? deviceTitle(ctxDevice)
+    : network === 'tailnet'
+      ? 'Tailscale 画布'
+      : network === 'combined'
+        ? '组合拓扑画布'
+        : '局域网画布'
 
   const isTailnetTab = network === 'tailnet'
+  const combinedOnline = useMemo(
+    () => lanOnline + tailnetOnlyGroups.filter((g) => g.online).length,
+    [lanOnline, tailnetOnlyGroups],
+  )
+  const combinedDisplayCount = lanGroups.length + tailnetOnlyCount
+  const combinedMergedHint = [
+    mergedIds.size > 0 ? `已合并 ${mergedIds.size} 对 Tailscale` : '',
+    combinedMergedDevices > 0 ? `已合并 ${combinedMergedDevices} 个随机 MAC` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ')
   const boardsUnsupported = boardsQuery.isError && isP3NotReady(boardsQuery.error)
   const boardsError = boardsQuery.isError ? boardErrorText(boardsQuery.error, '无法读取自定义面板') : null
   const boardsAvailable = !boardsQuery.isLoading && !boardsQuery.isError
-  const showGraph = tabDevices.length > 0
+  // When "隐藏已下线设备" is on and every node on the active tab is offline,
+  // buildGraph renders nothing: hide the canvas and show the empty hint below.
+  const showGraph =
+    network === 'tailnet'
+      ? hideOffline
+        ? tailnetDevices.length > 0 && !allHiddenByOffline
+        : tailnetDevices.length > 0
+      : tabGroups.length > 0 && !allHiddenByOffline
   const showLoadError = !loading && !demo && Boolean(loadError)
-  const showLanEmpty = !loading && !demo && !loadError && !isTailnetTab && !isBoardTab && lanDevices.length === 0
+  const showLanEmpty = !loading && !demo && !loadError && !isTailnetTab && !isCombinedTab && !isBoardTab && lanDevices.length === 0
   const showTailnetEmpty = !loading && !demo && !loadError && isTailnetTab && tailnetDevices.length === 0
+  const showOfflineHiddenEmpty = !loading && !demo && !loadError && allHiddenByOffline && !showTailnetEmpty
   const showInitialEmpty = !loading && !demo && !loadError && empty && !isTailnetTab && !isBoardTab
   const showBoardMissing =
-    isBoardTab && !boardsQuery.isLoading && !boardsQuery.isError && !activeBoard 
+    isBoardTab && !boardsQuery.isLoading && !boardsQuery.isError && !activeBoard
 
   return (
-    <div className="relative h-full w-full" data-topology-tab={isBoardTab ? 'board' : network} data-topology-selection={selection}>
+    <div
+      className="relative h-full w-full"
+      data-topology-tab={isBoardTab ? 'board' : network}
+      data-topology-selection={selection}
+      data-topology-hide-offline={hideOffline ? '1' : '0'}
+    >
       {/* Ambient background glows */}
       <div className="pointer-events-none absolute inset-0 overflow-hidden">
         <div className="animate-float-slow absolute -top-32 left-1/4 h-[420px] w-[420px] rounded-full bg-cyan-500/10 blur-[110px]" />
@@ -670,21 +816,40 @@ function TopologyInner({
         <div className="absolute -bottom-32 left-1/3 h-[360px] w-[360px] rounded-full bg-violet-600/10 blur-[120px]" />
       </div>
 
-      {/* Network tabs (dark glass segmented control) */}
-      <div className="absolute top-3 left-1/2 z-10 -translate-x-1/2">
+      {/* Network tabs (dark glass segmented control) — phone: full-width scrollable strip */}
+      <div className="absolute top-2 right-2 left-2 z-10 md:top-3 md:right-auto md:left-1/2 md:-translate-x-1/2">
+        <div className="max-w-full md:max-w-[min(92vw,1100px)]">
         <div
           role="tablist"
           aria-label="拓扑网络切换"
-          className="glass-strong flex max-w-[min(92vw,1100px)] items-center gap-1 overflow-x-auto rounded-full p-1 shadow-[0_12px_40px_-16px_rgba(0,0,0,0.9)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          className="glass-strong touch-scroll no-scrollbar flex max-w-full items-center gap-1 overflow-x-auto rounded-full p-1 shadow-[0_12px_40px_-16px_rgba(0,0,0,0.9)]"
           data-testid="topology-tabs"
         >
+          {/* Combined LAN + Tailscale view is listed first and is the default tab. */}
           <TabButton
-            active={!isTailnetTab && !isBoardTab}
+            active={isCombinedTab}
+            onClick={() => switchTab('combined')}
+            icon={<Layers size={13} />}
+            label="组合拓扑"
+            badge={`${combinedDisplayCount} · ${combinedOnline} 在线`}
+            hint={combinedMergedHint || undefined}
+            tone="combined"
+            testId="topology-tab-combined"
+          />
+          <TabButton
+            active={!isTailnetTab && !isCombinedTab && !isBoardTab}
             onClick={() => switchTab('lan')}
             icon={<Network size={13} />}
             label="局域网拓扑"
-            badge={`LAN ${lanDevices.length}`}
-            hint={lanOnline < lanDevices.length ? `${lanOnline} 在线` : undefined}
+            badge={`LAN ${lanGroups.length}`}
+            hint={
+              [
+                lanOnline < lanGroups.length ? `${lanOnline} 在线` : '',
+                combinedMergedDevices > 0 ? `已合并 ${combinedMergedDevices} 个随机 MAC` : '',
+              ]
+                .filter(Boolean)
+                .join(' · ') || undefined
+            }
             tone="lan"
             testId="topology-tab-lan"
           />
@@ -717,7 +882,7 @@ function TopologyInner({
                   data-testid={`topology-tab-board-${b.id}`}
                   data-board-id={b.id}
                   className={[
-                    'flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] transition-all',
+                    'flex min-h-8 shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] transition-all md:min-h-0',
                     active
                       ? 'bg-gradient-to-r from-violet-400/25 to-fuchsia-500/10 text-violet-50 ring-1 ring-violet-300/45'
                       : 'text-slate-400 hover:bg-white/[0.06] hover:text-slate-200',
@@ -736,13 +901,52 @@ function TopologyInner({
               onClick={openCreateBoard}
               data-testid="topology-tab-board-new"
               title="新建自定义面板"
-              className="flex items-center gap-1 rounded-full border border-dashed border-white/15 px-2.5 py-1.5 text-[11.5px] text-slate-400 transition-colors hover:border-violet-300/45 hover:bg-violet-400/10 hover:text-violet-100"
+              className="flex min-h-8 shrink-0 items-center gap-1 rounded-full border border-dashed border-white/15 px-2.5 py-1.5 text-[11.5px] text-slate-400 transition-colors hover:border-violet-300/45 hover:bg-violet-400/10 hover:text-violet-100 md:min-h-0"
             >
               <Plus size={12} />
               <span className="whitespace-nowrap">新建面板</span>
             </button>
           )}
         </div>
+        </div>
+        {/* "隐藏已下线设备" quick toggle — visible pill below the tabs so it is
+            discoverable without opening the pane context menu (incl. phones).
+            Shared by the built-in LAN / combined / Tailscale tabs only. */}
+        {!isBoardTab && !loading && (lanGroups.length > 0 || tailnetDevices.length > 0) && (
+          <div className="mt-1.5 flex items-center justify-center px-1">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={hideOffline}
+              aria-pressed={hideOffline}
+              onClick={() => setHideOffline((v) => !v)}
+              data-testid="topology-hide-offline-toggle"
+              data-on={hideOffline ? '1' : '0'}
+              title={
+                hideOffline
+                  ? `隐藏已下线设备：当前开启${offlineFilterStats.hidden > 0 ? `（已隐藏 ${offlineFilterStats.hidden} 台）` : ''}。点击显示全部设备；右键画布空白处也可切换。`
+                  : '隐藏已下线设备：当前关闭。点击隐藏离线的设备节点（按合并组聚合在线状态判断），内置三个拓扑标签共享。'
+              }
+              className={[
+                'glass flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] transition-colors',
+                hideOffline
+                  ? 'bg-cyan-400/20 text-cyan-50 ring-1 ring-cyan-300/50 hover:bg-cyan-400/25'
+                  : 'text-slate-300 hover:bg-white/[0.08] hover:text-slate-100',
+              ].join(' ')}
+            >
+              {hideOffline ? <EyeOff size={12} className="text-cyan-200" /> : <Eye size={12} className="text-slate-400" />}
+              <span className="whitespace-nowrap font-medium">隐藏已下线设备</span>
+              {hideOffline && (
+                <span
+                  data-testid="topology-hide-offline-badge"
+                  className="whitespace-nowrap rounded-full bg-cyan-400/25 px-1.5 py-px font-mono text-[10px] text-cyan-100"
+                >
+                  {offlineFilterStats.hidden > 0 ? `已隐藏 ${offlineFilterStats.hidden}` : '已开启'}
+                </span>
+              )}
+            </button>
+          </div>
+        )}
         {boardsQuery.isLoading === false && boardsError && (
           <span
             data-testid="topology-boards-unavailable"
@@ -755,6 +959,7 @@ function TopologyInner({
       </div>
 
       {showGraph && !isBoardTab && (
+        <div className="absolute inset-0 z-[1]" ref={graphLongPress}>
         <ReactFlow
           key={selection}
           nodes={nodes}
@@ -773,6 +978,8 @@ function TopologyInner({
           onNodeMouseEnter={(_, n) => {
             const id = Number(n.id)
             if (Number.isFinite(id) && n.type === 'device') setHoveredId(id)
+            // Hovering the hub highlights its edges too.
+            if (n.type === 'tailnetHub') setHoveredId(HUB_HOVER_SENTINEL)
           }}
           onNodeMouseLeave={() => setHoveredId(null)}
           onNodeClick={(_, n) => {
@@ -781,22 +988,22 @@ function TopologyInner({
             setFocusedId((prev) => (prev === id ? null : id))
           }}
           onNodeDoubleClick={(_, n) => {
-            const d = tabDevices.find((x) => x.id === Number(n.id))
-            if (d) onRename(d)
+            const hit = deviceForNodeId(n.id)
+            if (hit) onRename(hit.device)
           }}
           onNodeDragStart={(_, n) => {
             draggedIds.current.add(n.id)
           }}
           onNodeContextMenu={(e, n) => {
             e.preventDefault()
-            const d = tabDevices.find((x) => x.id === Number(n.id))
-            if (!d) {
+            const hit = deviceForNodeId(n.id)
+            if (!hit) {
               // Hub node: behave like the pane menu.
               setCtx({ point: { x: e.clientX, y: e.clientY }, device: null })
               return
             }
-            setFocusedId(d.id)
-            setCtx({ point: { x: e.clientX, y: e.clientY }, device: d })
+            setFocusedId(hit.device.id)
+            setCtx({ point: { x: e.clientX, y: e.clientY }, device: hit.device, group: hit.group })
           }}
           onPaneContextMenu={(e) => {
             e.preventDefault()
@@ -807,12 +1014,12 @@ function TopologyInner({
             closeCtx()
           }}
           onEdgeMouseEnter={(_, edge) => {
-            const src = Number(edge.source)
-            setHoveredId(Number.isFinite(src) ? src : null)
+            const hov = edgeHoverId(edge.source)
+            setHoveredId(hov)
           }}
           onEdgeClick={() => {}}
           onEdgeMouseLeave={() => setHoveredId(null)}
-          className="relative z-[1]"
+          className="relative h-full w-full"
         >
           <Background variant={BackgroundVariant.Dots} gap={26} size={1.2} color="rgb(148 163 184 / 0.22)" />
           <Controls showInteractive={false} position="bottom-right" />
@@ -823,9 +1030,11 @@ function TopologyInner({
             maskColor="rgb(5 8 16 / 0.72)"
             nodeColor={(n) => {
               if (n.type === 'tailnetHub') return TAILNET_COLOR
-              const d = (n.data as DeviceNodeData | undefined)?.device
+              const nd = n.data as DeviceNodeData | undefined
+              const d = nd?.device
               if (!d) return '#475569'
-              if (!d.online) return '#334155'
+              if (nd?.mergedTailnet || nd?.mergedMembers?.length) return '#5eead4'
+              if (!(nd?.groupOnline ?? d.online)) return '#334155'
               if (isTailnet(d)) return TAILNET_COLOR
               return d.is_gateway ? '#67e8f9' : '#60a5fa'
             }}
@@ -834,6 +1043,7 @@ function TopologyInner({
             style={{ width: 168, height: 112 }}
           />
         </ReactFlow>
+        </div>
       )}
 
       {/* Custom board canvas (free placement, saved positions) */}
@@ -841,7 +1051,8 @@ function TopologyInner({
         <BoardCanvas
           key={activeBoard.id}
           board={activeBoard}
-          devices={lanDevices}
+          devices={boardDevices}
+          groups={lanGroups}
           layoutMode={layoutMode}
           hoveredId={hoveredId}
           focusedId={focusedId}
@@ -849,7 +1060,9 @@ function TopologyInner({
           onHover={setHoveredId}
           onFocus={(id) => setFocusedId((prev) => (prev === id ? null : id))}
           onDoubleClickDevice={(d) => onRename(d)}
-          onDeviceContextMenu={(e, d) => setCtx({ point: { x: e.clientX, y: e.clientY }, device: d })}
+          onDeviceContextMenu={(e, d, extra) =>
+            setCtx({ point: { x: e.clientX, y: e.clientY }, device: d, extraItems: extra })
+          }
           onPaneContextMenu={(point) => setCtx({ point, device: null })}
           onPaneClick={() => {
             setFocusedId(null)
@@ -860,7 +1073,7 @@ function TopologyInner({
       )}
 
       {/* Empty device list on a custom board */}
-      {isBoardTab && activeBoard && !loading && lanDevices.length === 0 && (
+      {isBoardTab && activeBoard && !loading && boardDevices.length === 0 && (
         <div className="absolute inset-0 z-[2] flex items-center justify-center p-6">
           <div className="glass flex max-w-[400px] flex-col items-center gap-2 rounded-2xl px-7 py-7 text-center" data-testid="board-empty-devices">
             <div className="text-[14px] font-semibold text-slate-100">尚未发现局域网设备</div>
@@ -903,6 +1116,33 @@ function TopologyInner({
           </div>
         </div>
       ) : null}
+
+      {/* "隐藏已下线设备" filtered out every node on the active tab */}
+      {showOfflineHiddenEmpty && (
+        <div className="absolute inset-0 z-[2] flex items-center justify-center p-6">
+          <div
+            className="glass flex max-w-[420px] flex-col items-center gap-3 rounded-2xl px-7 py-7 text-center"
+            data-testid="topology-hide-offline-empty"
+          >
+            <div className="flex h-14 w-14 items-center justify-center rounded-full border border-cyan-300/30 bg-cyan-400/10 text-cyan-200">
+              <EyeOff size={24} />
+            </div>
+            <div className="text-[15px] font-semibold text-slate-100">在线设备已全部隐藏</div>
+            <div className="text-[12px] leading-relaxed text-slate-400">
+              当前标签下 {offlineFilterStats.total} 台设备均已下线，已全部被「隐藏已下线设备」过滤。
+              关闭该开关即可显示全部设备（设置同样作用于其他内置拓扑标签）。
+            </div>
+            <button
+              type="button"
+              onClick={() => setHideOffline(false)}
+              data-testid="topology-hide-offline-show-all"
+              className="mt-1 flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-cyan-400 to-blue-500 px-4 py-2 text-[12.5px] font-semibold text-slate-950 hover:opacity-90"
+            >
+              <Eye size={14} /> 关闭「隐藏已下线设备」
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Load error state */}
       {showLoadError && (
@@ -1006,7 +1246,7 @@ function TopologyInner({
 
       {/* Demo-mode banner (backend unreachable) */}
       {demo && (
-        <div className="absolute bottom-3 left-1/2 z-10 -translate-x-1/2 rounded-full border border-amber-300/30 bg-amber-500/15 px-3.5 py-1.5 text-[11.5px] text-amber-100 shadow-[0_8px_30px_-10px_rgba(0,0,0,0.8)] backdrop-blur">
+        <div className="absolute bottom-2 left-1/2 z-10 w-max max-w-[calc(100%-1rem)] -translate-x-1/2 truncate rounded-full border border-amber-300/30 bg-amber-500/15 px-3 py-1.5 text-[11px] text-amber-100 shadow-[0_8px_30px_-10px_rgba(0,0,0,0.8)] backdrop-blur md:bottom-3 md:max-w-none md:px-3.5 md:text-[11.5px]">
           <span className="mr-1.5 inline-block h-1.5 w-1.5 rounded-full bg-amber-300 align-middle" />
           演示数据 · 无法连接后端（仅展示本地示例，不可操作真实设备）
         </div>
@@ -1079,7 +1319,7 @@ function TopologyInner({
           aria-modal="true"
           data-testid="board-delete-dialog"
         >
-          <div className="glass-strong w-full max-w-[400px] rounded-2xl p-5">
+          <div className="glass-strong max-h-[calc(100dvh-1rem)] w-full max-w-[min(400px,calc(100vw-1rem))] overflow-y-auto rounded-2xl p-5">
             <div className="text-[14px] font-semibold text-slate-100">删除面板「{boardDialog.board.name}」？</div>
             <div className="mt-1.5 text-[12px] leading-relaxed text-slate-400">
               删除后，该面板中保存的节点位置将被清除；设备本身与内置拓扑不受影响。
@@ -1126,13 +1366,22 @@ function TabButton({
   label: string
   badge: string
   hint?: string
-  tone: 'lan' | 'tailnet'
+  tone: 'lan' | 'tailnet' | 'combined'
   testId: string
 }) {
   const activeCls =
     tone === 'tailnet'
       ? 'bg-gradient-to-r from-teal-400/25 to-teal-500/10 text-teal-50 ring-1 ring-teal-300/40'
-      : 'bg-gradient-to-r from-cyan-400/22 to-blue-500/10 text-cyan-50 ring-1 ring-cyan-300/40'
+      : tone === 'combined'
+        ? 'bg-gradient-to-r from-cyan-400/20 via-teal-400/15 to-teal-500/10 text-teal-50 ring-1 ring-cyan-300/45'
+        : 'bg-gradient-to-r from-cyan-400/22 to-blue-500/10 text-cyan-50 ring-1 ring-cyan-300/40'
+  const activeIcon = tone === 'tailnet' ? 'text-teal-300' : tone === 'combined' ? 'text-cyan-200' : 'text-cyan-300'
+  const activeBadge =
+    tone === 'tailnet'
+      ? 'bg-teal-400/20 text-teal-100'
+      : tone === 'combined'
+        ? 'bg-cyan-400/15 text-teal-100'
+        : 'bg-cyan-400/20 text-cyan-100'
   return (
     <button
       type="button"
@@ -1141,20 +1390,16 @@ function TabButton({
       onClick={onClick}
       data-testid={testId}
       className={[
-        'flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] transition-all',
+        'flex min-h-8 shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] transition-all md:min-h-0',
         active ? activeCls : 'text-slate-400 hover:bg-white/[0.06] hover:text-slate-200',
       ].join(' ')}
     >
-      <span className={active ? (tone === 'tailnet' ? 'text-teal-300' : 'text-cyan-300') : 'text-slate-500'}>{icon}</span>
+      <span className={active ? activeIcon : 'text-slate-500'}>{icon}</span>
       <span className="whitespace-nowrap font-medium">{label}</span>
       <span
         className={[
           'whitespace-nowrap rounded-full px-1.5 py-px font-mono text-[10px]',
-          active
-            ? tone === 'tailnet'
-              ? 'bg-teal-400/20 text-teal-100'
-              : 'bg-cyan-400/20 text-cyan-100'
-            : 'bg-white/5 text-slate-500',
+          active ? activeBadge : 'bg-white/5 text-slate-500',
         ].join(' ')}
       >
         {badge}

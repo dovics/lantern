@@ -118,6 +118,14 @@ func (s *Server) routes(staticFS staticFS) {
 	s.mux.HandleFunc("GET /api/devices/{id}/ips", s.handleDeviceIPs)
 	s.mux.HandleFunc("POST /api/wol", s.handleWakeOnLANMAC)
 
+	// LAN <-> Tailscale device association (computed links + manual overrides).
+	s.mux.HandleFunc("GET /api/device-links", s.handleListDeviceLinks)
+	s.mux.HandleFunc("POST /api/device-links", s.handleCreateDeviceLink)
+
+	// LAN duplicate-device merges (random-MAC groups + manual overrides).
+	s.mux.HandleFunc("GET /api/device-merges", s.handleListDeviceMerges)
+	s.mux.HandleFunc("POST /api/device-merges", s.handleCreateDeviceMerge)
+
 	s.mux.HandleFunc("POST /api/scan", s.handleScan)
 	s.mux.HandleFunc("GET /api/scan/status", s.handleScanStatus)
 
@@ -136,6 +144,7 @@ func (s *Server) routes(staticFS staticFS) {
 	s.mux.HandleFunc("PUT /api/settings/{key}", s.handleSetSetting)
 
 	s.mux.HandleFunc("GET /api/services", s.handleListServices)
+	s.mux.HandleFunc("POST /api/services/rescan", s.handleServicesRescan)
 
 	// Phase 2 metrics: health (B), DNS (C1), speed (C2), IPv6 (D).
 	s.mux.HandleFunc("GET /api/metrics/health/targets", s.handleHealthTargets)

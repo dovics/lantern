@@ -97,6 +97,19 @@ func (s *Server) handleCreateDevice(w http.ResponseWriter, r *http.Request) {
 	s.center.Broadcast(notify.Event{Type: notify.EventDevice, Payload: map[string]any{
 		"id": d.ID, "online": d.Online, "device": d, "reason": "create",
 	}})
+	if s.monitor != nil {
+		// A manually created LAN device may match an existing tailnet node or
+		// duplicate an existing device group.
+		if err := s.monitor.RecomputeLinks(r.Context()); err != nil {
+			s.log.Warn("recompute links after device create failed", "err", err)
+		}
+		if err := s.monitor.RecomputeMerges(r.Context()); err != nil {
+			s.log.Warn("recompute merges after device create failed", "err", err)
+		}
+	}
+	if reloaded, gerr := s.store.GetDevice(r.Context(), d.ID); gerr == nil {
+		d = reloaded
+	}
 	writeJSON(w, http.StatusCreated, d)
 }
 
@@ -156,6 +169,10 @@ func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	var network, key string
 	if d, gerr := s.store.GetDevice(r.Context(), id); gerr == nil {
+		if d.IsSelf {
+			writeError(w, http.StatusBadRequest, "本机设备不可删除")
+			return
+		}
 		network = d.Network
 		if d.IsTailnet() {
 			key = d.TailnetID
@@ -194,6 +211,11 @@ func (s *Server) handleWakeOnLAN(w http.ResponseWriter, r *http.Request) {
 		}
 		s.log.Error("wol: load device", "err", err)
 		writeError(w, http.StatusInternalServerError, "failed to load device")
+		return
+	}
+	// The LANtern host itself cannot be woken.
+	if d.IsSelf {
+		writeError(w, http.StatusBadRequest, "本机设备不支持 Wake-on-LAN")
 		return
 	}
 	// Wake-on-LAN is a LAN broadcast primitive: tailnet devices have no LAN
@@ -345,7 +367,13 @@ type exportDevice struct {
 // JSON (?format=json). CSV columns: mac,ip,hostname,name,note,vendor,type,
 // online,is_gateway,services,first_seen,last_seen,online_since,disconnects,
 // uptime_seconds,current_uptime_seconds,type_source,type_reason,model,open_ports,
-// network,tailnet_id,tailnet_dns_name,os,exit_node,tags.
+// network,tailnet_id,tailnet_dns_name,os,exit_node,tags,cur_addr,
+// linked_device_id,link_source,link_confidence,link_reason,merged_into,
+// merged_device_ids,merge_sources,group_online,merge_blocked,is_self.
+// is_self is true for the LANtern host's own rows ("本机").
+// JSON export embeds scanner.Device, so cur_addr/link/link_blocked and the
+// merge view fields (merged_into/merged_devices/merge_blocked/group_online)
+// are included.
 func (s *Server) handleExportDevices(w http.ResponseWriter, r *http.Request) {
 	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
 	if format == "" {
@@ -384,6 +412,9 @@ func (s *Server) handleExportDevices(w http.ResponseWriter, r *http.Request) {
 			"uptime_seconds", "current_uptime_seconds", "type_source",
 			"type_reason", "model", "open_ports",
 			"network", "tailnet_id", "tailnet_dns_name", "os", "exit_node", "tags",
+			"cur_addr", "linked_device_id", "link_source", "link_confidence", "link_reason",
+			"merged_into", "merged_device_ids", "merge_sources", "group_online", "merge_blocked",
+			"is_self",
 		})
 		for _, d := range devices {
 			svcs, _ := json.Marshal(d.Services)
@@ -392,6 +423,25 @@ func (s *Server) handleExportDevices(w http.ResponseWriter, r *http.Request) {
 				ports = []byte("[]")
 			}
 			tags, _ := json.Marshal(nonNilStrings(d.Tags))
+			linkedID, linkSource, linkConfidence, linkReason := "", "", "", ""
+			if d.Link != nil {
+				linkedID = strconv.FormatInt(d.Link.LinkedDeviceID, 10)
+				linkSource, linkConfidence, linkReason = d.Link.Source, d.Link.Confidence, d.Link.Reason
+			}
+			mergedInto, mergedIDs, mergeSources := "", "", ""
+			if d.MergedInto != 0 {
+				mergedInto = strconv.FormatInt(d.MergedInto, 10)
+			}
+			if len(d.MergedDevices) > 0 {
+				ids := make([]string, 0, len(d.MergedDevices))
+				sources := make([]string, 0, len(d.MergedDevices))
+				for _, m := range d.MergedDevices {
+					ids = append(ids, strconv.FormatInt(m.ID, 10))
+					sources = append(sources, strconv.FormatInt(m.ID, 10)+":"+m.MergeSource)
+				}
+				mergedIDs = strings.Join(ids, ";")
+				mergeSources = strings.Join(sources, ";")
+			}
 			_ = cw.Write([]string{
 				d.MAC, d.IP, d.Hostname, d.Name, d.Note, d.Vendor, string(d.Type),
 				strconv.FormatBool(d.Online), strconv.FormatBool(d.IsGateway),
@@ -401,6 +451,10 @@ func (s *Server) handleExportDevices(w http.ResponseWriter, r *http.Request) {
 				d.TypeSource, d.TypeReason, d.Model, string(ports),
 				d.Network, d.TailnetID, d.TailnetDNSName, d.OS,
 				strconv.FormatBool(d.ExitNode), string(tags),
+				d.CurAddr, linkedID, linkSource, linkConfidence, linkReason,
+				mergedInto, mergedIDs, mergeSources,
+				strconv.FormatBool(d.GroupOnline), strconv.FormatBool(d.MergeBlocked),
+				strconv.FormatBool(d.IsSelf),
 			})
 		}
 		cw.Flush()
