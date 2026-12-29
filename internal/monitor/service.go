@@ -69,9 +69,17 @@ type Options struct {
 	// Tailnet, when non-nil, enables Tailscale tailnet node discovery by
 	// reading tailscaled's LocalAPI status. Nil disables tailnet sync (tests).
 	Tailnet TailnetStatuser
+	// TailnetWatch, when non-nil (and Tailnet is set), enables the real-time
+	// watch-ipn-bus stream alongside the periodic poll. Usually the same
+	// *tailnet.Client as Tailnet. Nil keeps polling only.
+	TailnetWatch TailnetWatcher
 	// TailnetRefresh is the tailnet status sync period (default 60s). A zero
 	// value uses the default; only Start's tailnetLoop uses it.
 	TailnetRefresh time.Duration
+	// TailnetWatchBackoffMin / Max bound the watch reconnect backoff (tests);
+	// zero uses 1s / 30s.
+	TailnetWatchBackoffMin time.Duration
+	TailnetWatchBackoffMax time.Duration
 	// SelfRefresh is the LAN self row ("本机") reconciliation period (default
 	// 30s). It runs independently of Tailscale availability.
 	SelfRefresh time.Duration
@@ -206,11 +214,13 @@ type Service struct {
 
 	// tailnet discovery state (Tailscale LocalAPI).
 	tailnet             TailnetStatuser
+	tailnetWatcher      TailnetWatcher
 	tailnetRefresh      time.Duration
 	tailnetSyncMu       sync.Mutex
 	tailnetBaselineDone bool
 	tailnetMu           sync.RWMutex
 	tailnetStatus       TailscaleStatus
+	tailnetWatchHealthy bool
 
 	// discoveredAtomic is a short-lived set of IPs seen in the current scan
 	// so passive multicast and neighbor observations new during the baseline
@@ -286,6 +296,9 @@ func New(opts Options) (*Service, error) {
 		}
 	} else {
 		s.tailnet = opts.Tailnet
+		if s.tailnet != nil {
+			s.tailnetWatcher = opts.TailnetWatch
+		}
 	}
 	s.icmp.Timeout = opts.ProbeTimeout
 	s.tcp.Timeout = opts.ProbeTimeout
@@ -528,6 +541,13 @@ func (s *Service) Start(ctx context.Context) error {
 			defer s.wg.Done()
 			s.tailnetLoop(runCtx)
 		}()
+		if s.tailnetWatcher != nil {
+			s.wg.Add(1)
+			go func() {
+				defer s.wg.Done()
+				s.tailnetWatchLoop(runCtx)
+			}()
+		}
 	} else {
 		reason := s.opts.TailnetDisabledReason
 		if reason == "" {
