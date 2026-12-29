@@ -91,6 +91,9 @@
 - 被动 mDNS/SSDP 收到即触发同样路径（`onMulticastSighting`）：先按 IP 找已有设备；找不到则查邻居表，仍不行则暂存内存 hint，等 MAC 出现时合并。
 - `scanCh` 缓冲 1 的手动扫描请求由探活协程异步执行（若正在扫描则等待其结束后执行）。扫描各阶段通过 SSE `scan` 事件推送。
 - 定时全量扫描（`LANTERN_SCAN_INTERVAL`，默认 `1h`，`0`/`off` 关闭，钳制 1m–24h）：启动扫描与 `BaselineHold` 结束后开始计时，到点走同一 `runScan` 路径（`trigger="scheduled"`），不受启动基线抑制、新设备正常告警（`BeginBaseline` 仅启动扫描触发）；若到点时已有扫描在运行则跳过该轮并记日志。详见 `docs/periodic-scan-notes.md`。
+- 实时感知（`docs/realtime-detect-notes.md`）：
+  - netlink 邻居事件订阅（`RTM_NEWNEIGH`/`RTM_DELNEIGH`）、AF_PACKET 被动 ARP 嗅探：正向证据（REACHABLE/PERMANENT/NOARP、ARP 发送者）入队由单协程走 `applyConfirm`/`ingest`，已知设备不刷 SSE，新设备可被动发现；DEL/FAILED/INCOMPLETE 仅作离线提示，不翻转离线；不可用时静默降级、错误退避重连。
+  - 最近离线设备快速探活（`LANTERN_FAST_PROBE_INTERVAL` 默认 `5s`，`LANTERN_RECENT_OFFLINE_WINDOW` 默认 `5m`，均可 `0`/`off` 关闭）：只探测离线事件在窗口内的设备（及近期离线提示设备），`MultiProber` + ARP 兜底，与基础轮共享 in-flight 互斥；成功即 `applyConfirm`，失败不计 miss、不写 offline 事件。
 
 ### 1.10 新设备告警与基线（`monitor/alert.go`）
 
@@ -126,7 +129,7 @@
 | GET | `/api/devices/{id}/ips` | 新增：`{ips:[{ip,first_seen,last_seen}],count}`，最近优先 |
 | GET | `/api/devices/export?format=csv\|json` | 新增。CSV 列：`mac,ip,hostname,name,note,vendor,type,online,is_gateway,services,first_seen,last_seen,online_since,disconnects,uptime_seconds,current_uptime_seconds,type_source`；JSON：`{exported_at,count,devices:[Device + ip_history]}`；非法 format 400 |
 | POST | `/api/scan` | 新增：202 `{accepted,scan_id,status}`；monitor 未运行 503 |
-| GET | `/api/scan/status` | 新增：扁平字段 `running,scan_id,phase(neighbor/arp/mdns/ssdp/done),trigger(startup/manual/scheduled),started_at,finished_at,last_scan_at,last_duration_ms,last_found,last_new,last_error,next_probe_at,probe_interval_sec,scan_interval_sec,next_scan_at` + 嵌套 `status` |
+| GET | `/api/scan/status` | 新增：扁平字段 `running,scan_id,phase(neighbor/arp/mdns/ssdp/done),trigger(startup/manual/scheduled),started_at,finished_at,last_scan_at,last_duration_ms,last_found,last_new,last_error,next_probe_at,probe_interval_sec,scan_interval_sec,next_scan_at,fast_probe_interval_sec,recent_offline_window_sec,fast_probe_enabled` + 嵌套 `status` |
 | POST | `/api/devices/{id}/wol` | 改为真实发送；200 `{ok,mac,broadcast,targets}`；不再有 `placeholder` 字段 |
 | POST | `/api/wol` | 新增：任意 MAC 发送（`{"mac":"..."}`） |
 

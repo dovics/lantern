@@ -25,7 +25,7 @@
 一个单容器 Web 工具，跑在 x99 上，`network_mode: host`，持续、轻量地观测局域网，并提供：
 **感知层（A）+ 网络健康（B）+ UPnP 端口映射管理 + 拓扑/设备地图**。
 
-轻量原则：**不做高频全量扫描**（不持续轮询式扫网段）。被动优先（ARP 表 + mDNS/SSDP 多播监听），精准探活（仅对已知离线设备发单包探测）；全段 /24 发现扫描仅在首次启动、手动触发以及**默认每 1 小时一次的定时全量扫描**（`LANTERN_SCAN_INTERVAL`，可设为 `0`/`off` 关闭）时执行。探活 30–60s 一轮，目标内存几十 MB 级、CPU 近乎 0。
+轻量原则：**不做高频全量扫描**（不持续轮询式扫网段）。事件驱动的被动感知优先（邻居表 + netlink 邻居事件订阅 + AF_PACKET ARP 被动嗅探 + mDNS/SSDP 多播监听），精准探活（仅对已知离线设备发单包探测；对**刚离线**的设备在最近窗口内以 5s 短周期快速探活，`LANTERN_FAST_PROBE_INTERVAL` / `LANTERN_RECENT_OFFLINE_WINDOW` 可调可关）；全段 /24 发现扫描仅在首次启动、手动触发以及**默认每 1 小时一次的定时全量扫描**（`LANTERN_SCAN_INTERVAL`，可设为 `0`/`off` 关闭）时执行。基础探活 30–60s 一轮，目标内存几十 MB 级、CPU 近乎 0。
 
 技术栈：Go 单二进制后端 + React/Vite/React Flow 前端（go:embed 内嵌）+ SQLite；无额外数据库/消息队列依赖。通知走系统内部通知中心（SSE），不接 Slack/邮件。详见 `docs/tech-stack.md`。
 

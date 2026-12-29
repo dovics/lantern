@@ -131,6 +131,8 @@ func run() error {
 		TCPProbePorts:         cfg.TCPProbePorts,
 		ScanWindow:            cfg.ScanWindow,
 		ScanInterval:          cfg.ScanInterval,
+		FastProbeInterval:     cfg.FastProbeInterval,
+		RecentOfflineWindow:   cfg.RecentOfflineWindow,
 		DisableActive:         disableActive,
 		Tailnet:               tsOpts.client,
 		TailnetRefresh:        cfg.TailscaleRefresh,
