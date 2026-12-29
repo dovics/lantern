@@ -176,3 +176,10 @@
 - 主人反馈“新设备发现有点太慢”，新增周期全量扫描：默认每 1 小时一次（`LANTERN_SCAN_INTERVAL`，Go duration 或秒数，`0`/`off` 关闭，钳制 1m–24h），与手动 `POST /api/scan` 共用 `runScan` 路径与 SSE `scan` 进度（`trigger="scheduled"`）。
 - 启动扫描及基线保持结束后才开始计时；到点时若已有扫描在运行则跳过本轮并记日志；不受启动基线抑制，新设备正常告警；服务关闭/ctx 取消时干净退出。详见 `docs/periodic-scan-notes.md`。
 
+
+---
+
+## 2026-12-29 增量：Tailscale 实时节点上下线（watch-ipn-bus）
+
+- 新增 tailscaled LocalAPI `watch-ipn-bus` 长连接（`internal/tailnet/watch.go`）：订阅 `NotifyPeerChanges|NotifyInitialStatus|NotifyNoPrivateKeys`，解析 InitialStatus 与 PeersChanged/PeersRemoved/State/SelfChange（兼容旧版 NetMap），与周期 `/status` 轮询共用 `applyTailnetStatusLocked`（`internal/monitor/tailnet.go`），tailnet 节点上下线延迟从 ≤60s 降到 ~1s；写入设备事件与 SSE `device` 广播语义不变（首快照基线不告警、空 peer 表不批量离线、幂等）。
+- 断流/错误指数退避重连（1s→30s 上限，按失败转换只记一次 Warn），周期轮询（默认 60s）保留为兜底/对账；`LANTERN_TAILSCALE_WATCH` 默认 `on`（`off` 仅轮询），复用现有只读 socket 挂载无额外权限。详见 `docs/phase1-tailnet-notes.md` §7。
