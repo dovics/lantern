@@ -151,11 +151,18 @@ func scanPortRange(ctx context.Context, ip string, from, to int, timeout time.Du
 	open := []int{}
 	var lastEmit time.Time
 	lastEmitDone := 0
+	// emit serializes onProgress callbacks: the scan finishes (wg.Wait) and
+	// then calls emit(true) while a final worker emit(false) may still be
+	// running after releasing mu; without serialization callers would see
+	// concurrent onProgress invocations. Lock order: emitMu -> mu.
+	var emitMu sync.Mutex
 
 	emit := func(force bool) {
 		if onProgress == nil {
 			return
 		}
+		emitMu.Lock()
+		defer emitMu.Unlock()
 		mu.Lock()
 		d := int(done.Load())
 		if !force && d-lastEmitDone < total/50 && time.Since(lastEmit) < 500*time.Millisecond {
