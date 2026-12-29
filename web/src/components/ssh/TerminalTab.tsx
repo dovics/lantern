@@ -17,7 +17,7 @@ import {
 } from '../../api/ssh'
 import { FingerprintDialog } from './FingerprintDialog'
 
-type TermStatus = 'idle' | 'preparing' | 'connecting' | 'connected' | 'disconnected' | 'error'
+export type TermStatus = 'idle' | 'preparing' | 'connecting' | 'connected' | 'disconnected' | 'error'
 
 interface TerminalTabProps {
   connections: SshConnection[]
@@ -31,6 +31,10 @@ interface TerminalTabProps {
   /** Ask for a one-shot credential for a connection without a saved secret. */
   onNeedCred: (conn: SshConnection, purpose: string, initial?: TempCreds | null) => Promise<TempCreds | null>
   onToast: (message: string, kind?: 'info' | 'success' | 'warn') => void
+  /** Report terminal status changes (used to show a live dot on the SSH tab). */
+  onStatus?: (status: TermStatus, connId: number | null) => void
+  /** Controlled visibility: when false the terminal is hidden but kept alive (WS stays open). */
+  active?: boolean
 }
 
 /** Decode a base64 string into bytes (terminal output comes as base64 of raw bytes). */
@@ -59,6 +63,8 @@ export function TerminalTab({
   onLocked,
   onNeedCred,
   onToast,
+  onStatus,
+  active = true,
 }: TerminalTabProps) {
   const [status, setStatus] = useState<TermStatus>('idle')
   const [statusDetail, setStatusDetail] = useState<string>('')
@@ -73,6 +79,11 @@ export function TerminalTab({
   const sessionRef = useRef(0)
   const statusRef = useRef<TermStatus>('idle')
   statusRef.current = status
+  const onStatusRef = useRef(onStatus)
+  onStatusRef.current = onStatus
+  useEffect(() => {
+    onStatusRef.current?.(status, selectedId)
+  }, [status, selectedId])
   /** One-shot creds kept in component memory only (cleared on unmount). */
   const credsRef = useRef<{ connId: number; creds: TempCreds } | null>(null)
   /** Remember the connection being opened so dialogs can retry. */
@@ -183,6 +194,31 @@ export function TerminalTab({
       credsRef.current = null
     }
   }, [])
+
+  // The terminal lives in a hidden container while the user visits other tabs
+  // / pages. When it becomes visible again, refit xterm and tell the remote
+  // PTY the new size.
+  useEffect(() => {
+    if (!active) return
+    const raf = window.requestAnimationFrame(() => {
+      try {
+        fitRef.current?.fit()
+      } catch {
+        /* ignore */
+      }
+      const t = termRef.current
+      const ws = wsRef.current
+      if (!t || !ws || ws.readyState !== WebSocket.OPEN) return
+      const cols = t.cols
+      const rows = t.rows
+      if (!cols || !rows) return
+      const prev = lastSizeRef.current
+      if (prev.cols === cols && prev.rows === rows) return
+      lastSizeRef.current = { cols, rows }
+      ws.send(JSON.stringify({ type: 'resize', cols, rows }))
+    })
+    return () => window.cancelAnimationFrame(raf)
+  }, [active])
 
   // --- connection lifecycle ---
 

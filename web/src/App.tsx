@@ -154,16 +154,21 @@ function AppShell({ onLogout, onAuthLost }: { onLogout: () => void; onAuthLost: 
   const [view, setView] = useState<ViewKey>('topology')
   const [focusRequest, setFocusRequest] = useState<{ deviceId: number; key: number } | null>(null)
   const [sshRequest, setSshRequest] = useState<SshRequest | null>(null)
+  const [sshVisited, setSshVisited] = useState(false)
   const sshSeq = useRef(0)
   const focusSeq = useRef(0)
 
   const openSsh = useCallback(
     (req: Omit<SshRequest, 'key'>) => {
       setSshRequest({ ...req, key: ++sshSeq.current })
+      setSshVisited(true)
       setView('ssh')
     },
     [],
   )
+  useEffect(() => {
+    if (view === 'ssh') setSshVisited(true)
+  }, [view])
   const clearSshRequest = useCallback((key: number) => {
     setSshRequest((cur) => (cur && cur.key === key ? null : cur))
   }, [])
@@ -195,6 +200,7 @@ function AppShell({ onLogout, onAuthLost }: { onLogout: () => void; onAuthLost: 
         focusRequest={focusRequest}
         onFocusHandled={clearFocusRequest}
         sshRequest={sshRequest}
+        sshVisited={sshVisited}
         onSshHandled={clearSshRequest}
         openSsh={openSsh}
         onLogout={onLogout}
@@ -210,6 +216,7 @@ function AppInner({
   focusRequest,
   onFocusHandled,
   sshRequest,
+  sshVisited,
   onSshHandled,
   openSsh,
   onLogout,
@@ -220,6 +227,7 @@ function AppInner({
   focusRequest: { deviceId: number; key: number } | null
   onFocusHandled: (key: number) => void
   sshRequest: SshRequest | null
+  sshVisited: boolean
   onSshHandled: (key: number) => void
   openSsh: (req: Omit<SshRequest, 'key'>) => void
   onLogout: () => void
@@ -801,14 +809,17 @@ function AppInner({
             />
           )}
 
-          {view === 'ssh' && (
-            <SshView
-              devices={devices}
-              demo={demo}
-              request={sshRequest}
-              onRequestHandled={onSshHandled}
-              onToast={(message, kind) => toast.push(message, kind ?? 'info')}
-            />
+          {/* SshView stays mounted once visited (hidden otherwise) so an open terminal survives switching pages. */}
+          {(sshVisited || view === 'ssh') && (
+            <div className={view === 'ssh' ? 'h-full' : 'hidden'}>
+              <SshView
+                devices={devices}
+                demo={demo}
+                request={sshRequest}
+                onRequestHandled={onSshHandled}
+                onToast={(message, kind) => toast.push(message, kind ?? 'info')}
+              />
+            </div>
           )}
 
           {view === 'health' && <HealthView devices={devices} demo={demo} />}

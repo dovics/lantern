@@ -17,7 +17,7 @@ import { ConnectionsTab, classifyConnectionsError } from './ssh/ConnectionsTab'
 import { ConnectionDialog, type ConnectionPrefill } from './ssh/ConnectionDialog'
 import { CredDialog } from './ssh/CredDialog'
 import { FilesTab } from './ssh/FilesTab'
-import { TerminalTab } from './ssh/TerminalTab'
+import { TerminalTab, type TermStatus } from './ssh/TerminalTab'
 import { LoginView } from './LoginView'
 
 export type SshTab = 'terminal' | 'files' | 'connections'
@@ -79,6 +79,8 @@ export function SshView({ devices, demo, request, onRequestHandled, onToast }: S
   const [credPrompt, setCredPrompt] = useState<CredPromptState | null>(null)
   const [confirmPrompt, setConfirmPrompt] = useState<ConfirmState | null>(null)
   const [unlock, setUnlock] = useState<{ resolve: (ok: boolean) => void } | null>(null)
+  const [termStatus, setTermStatus] = useState<{ status: TermStatus; connId: number | null }>({ status: 'idle', connId: null })
+  const [termMounted, setTermMounted] = useState(false)
 
   const refresh = useCallback(async () => {
     try {
@@ -247,7 +249,10 @@ export function SshView({ devices, demo, request, onRequestHandled, onToast }: S
         role="tab"
         aria-selected={active}
         data-testid={`ssh-tab-${k}`}
-        onClick={() => setTab(k)}
+        onClick={() => {
+          if (k === 'terminal') setTermMounted(true)
+          setTab(k)
+        }}
         className={[
           'flex flex-1 items-center justify-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[12px] font-medium transition-colors sm:flex-none sm:px-3 sm:text-[12.5px]',
           active
@@ -257,6 +262,9 @@ export function SshView({ devices, demo, request, onRequestHandled, onToast }: S
       >
         <Icon size={13} />
         {label}
+        {k === 'terminal' && termStatus.status === 'connected' && termStatus.connId != null && (
+          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]" data-testid="ssh-terminal-live-dot" />
+        )}
         {count != null && <span className="rounded-full bg-white/8 px-1.5 py-px text-[10px] text-slate-400">{count}</span>}
       </button>
     )
@@ -325,8 +333,9 @@ export function SshView({ devices, demo, request, onRequestHandled, onToast }: S
           </div>
         )}
 
-        {tab === 'terminal' && (
-          <div className="flex h-full min-h-0 flex-col">
+        {/* Terminal stays mounted once opened so switching tabs / pages keeps the SSH session alive. */}
+        {(termMounted || tab === 'terminal') && (
+          <div className={tab === 'terminal' ? 'flex h-full min-h-0 flex-col' : 'hidden'} data-testid="terminal-host">
             <TerminalTab
               connections={connections}
               devices={devices}
@@ -336,6 +345,8 @@ export function SshView({ devices, demo, request, onRequestHandled, onToast }: S
               onLocked={onLocked}
               onNeedCred={onNeedCred}
               onToast={onToast}
+              active={tab === 'terminal'}
+              onStatus={(status, connId) => setTermStatus({ status, connId })}
             />
           </div>
         )}
