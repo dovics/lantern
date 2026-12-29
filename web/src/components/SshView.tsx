@@ -243,7 +243,7 @@ export function SshView({ devices, demo, request, onRequestHandled, onToast }: S
         data-testid={`ssh-tab-${k}`}
         onClick={() => setTab(k)}
         className={[
-          'flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[12.5px] font-medium transition-colors',
+          'flex flex-1 items-center justify-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[12px] font-medium transition-colors sm:flex-none sm:px-3 sm:text-[12.5px]',
           active
             ? 'bg-gradient-to-r from-cyan-400/20 to-blue-500/15 text-cyan-100 ring-1 ring-cyan-300/30'
             : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-200',
@@ -258,27 +258,27 @@ export function SshView({ devices, demo, request, onRequestHandled, onToast }: S
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-2 md:gap-3" data-testid="ssh-view">
-      {/* Header card */}
-      <div className="glass flex shrink-0 flex-wrap items-center gap-2 rounded-2xl px-3 py-2.5 sm:px-4" data-testid="ssh-header">
-        <div className="mr-1 flex items-center gap-2">
-          <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-cyan-300/25 bg-cyan-400/10 text-cyan-200">
+      {/* Header card: on phones the title row + one action row (tabs + new); desktop single row */}
+      <div className="glass flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 rounded-2xl px-2.5 py-2 sm:px-4 sm:py-2.5" data-testid="ssh-header">
+        <div className="flex min-w-0 flex-1 items-center gap-2 sm:flex-none">
+          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-cyan-300/25 bg-cyan-400/10 text-cyan-200">
             <TerminalIcon size={15} />
           </span>
-          <div>
-            <div className="text-[13.5px] font-semibold text-slate-100">SSH 远程管理</div>
-            <div className="text-[10.5px] text-slate-500">连接配置 · 交互终端 · 文件传输</div>
+          <div className="min-w-0">
+            <div className="truncate text-[13.5px] font-semibold text-slate-100">SSH 远程管理</div>
+            <div className="hidden truncate text-[10.5px] text-slate-500 sm:block">连接配置 · 交互终端 · 文件传输</div>
           </div>
         </div>
-        <div className="flex items-center gap-1 rounded-xl border border-white/8 bg-white/[0.02] p-0.5" role="tablist" aria-label="SSH 功能">
+        <div className="order-3 flex w-full items-center gap-1 rounded-xl border border-white/8 bg-white/[0.02] p-0.5 sm:order-none sm:w-auto" role="tablist" aria-label="SSH 功能">
           {TAB_META.map((t) => tabBtn(t.key, t.label, t.icon, t.key === 'connections' ? connections.length : undefined))}
         </div>
-        <div className="ml-auto flex items-center gap-1.5">
+        <div className="ml-auto flex shrink-0 items-center gap-1.5">
           <button
             type="button"
             onClick={() => setDialog({ open: true, editing: null, prefill: null })}
             disabled={unsupported}
             data-testid="ssh-new-connection"
-            className="flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-cyan-400 to-blue-500 px-3 py-1.5 text-[12px] font-semibold text-slate-950 transition-opacity hover:opacity-90 disabled:opacity-40"
+            className="flex shrink-0 items-center gap-1.5 rounded-xl bg-gradient-to-r from-cyan-400 to-blue-500 px-2.5 py-1.5 text-[12px] font-semibold whitespace-nowrap text-slate-950 transition-opacity hover:opacity-90 disabled:opacity-40 sm:px-3"
           >
             <Plus size={13} /> 新建连接
           </button>

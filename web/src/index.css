@@ -64,6 +64,14 @@
   #root {
     height: 100%;
   }
+  /* Mobile browsers: 100% is the large viewport; use dvh so the fixed bottom tab bar and page fit the visible area. */
+  @supports (height: 100dvh) {
+    html,
+    body,
+    #root {
+      height: 100dvh;
+    }
+  }
 
   body {
     margin: 0;

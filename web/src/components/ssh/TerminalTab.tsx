@@ -574,7 +574,7 @@ export function TerminalTab({
       )}
 
       {/* Terminal surface */}
-      <div className="glass relative flex min-h-[280px] flex-1 flex-col overflow-hidden rounded-2xl">
+      <div className="glass relative flex min-h-[200px] flex-1 flex-col overflow-hidden rounded-2xl sm:min-h-[280px]">
         <div
           ref={containerRef}
           className="min-h-0 flex-1 overflow-hidden p-1.5"

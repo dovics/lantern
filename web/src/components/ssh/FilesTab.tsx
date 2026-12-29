@@ -795,7 +795,7 @@ export function FilesTab({
     }
 
     return (
-      <section className="glass flex min-h-[240px] min-w-0 flex-1 flex-col overflow-hidden rounded-2xl" data-testid={`files-pane-${side}`}>
+      <section className="glass flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl md:min-h-[220px]" data-testid={`files-pane-${side}`}>
         {head}
         {loc.kind === 'remote' && conn && (
           <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-white/6 px-2.5 py-1.5 text-[11px] text-slate-400 no-scrollbar" data-testid={`files-breadcrumb-${side}`}>
@@ -939,7 +939,7 @@ export function FilesTab({
       <TransfersBar transfers={transfers} onCancel={onTransferCancel} onClear={onTransferClear} />
 
       {/* Two panes (stack vertically on phones) */}
-      <div className="flex min-h-0 flex-1 flex-col gap-2 md:flex-row">
+      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto md:flex-row md:overflow-visible">
         {renderPane('left', leftLoc, leftPane, leftSel, setLeftSel, rightLoc, rightPane)}
         <div className="hidden shrink-0 items-center justify-center text-slate-600 md:flex">
           <Server size={14} />

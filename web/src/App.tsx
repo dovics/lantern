@@ -698,6 +698,7 @@ function AppInner({
         tailscale={demo ? undefined : systemQuery.data?.tailscale}
         tailscaleCap={demo ? undefined : capabilities?.tailscale}
         security={demo ? undefined : systemQuery.data?.security}
+        onLogout={onLogout}
         onRefreshScan={() => void handleRefreshScan()}
         actions={
           <>

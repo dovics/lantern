@@ -32,6 +32,8 @@ export interface TopBarProps {
   tailscaleCap?: TailscaleCapability
   /** /api/system.security summary (Phase 3; omitted on older backends). */
   security?: SystemSecuritySummary
+  /** Sign out (clears the session cookie). Shown inside the phone status panel. */
+  onLogout?: () => void
 }
 
 const SCAN_PHASES = SCAN_PHASE_ORDER
@@ -54,6 +56,7 @@ export function TopBar({
   tailscale,
   tailscaleCap,
   security,
+  onLogout,
 }: TopBarProps) {
   const [now, setNow] = useState(() => new Date())
   const [panelOpen, setPanelOpen] = useState(false)
@@ -98,9 +101,9 @@ export function TopBar({
   const lastScanDate = parseServerTime(scan?.last_scan_at)
 
   return (
-    <header className="glass relative z-30 flex h-14 shrink-0 items-center gap-2 rounded-2xl px-2.5 sm:gap-3 sm:px-3.5">
+    <header className="glass relative z-30 flex min-h-14 shrink-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-2xl px-2.5 py-1.5 sm:flex-nowrap sm:gap-3 sm:px-3.5 sm:py-0">
       {/* Brand */}
-      <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
+      <div className="flex min-w-0 shrink items-center gap-1.5 sm:gap-2.5">
         <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-400/25 to-blue-600/25 ring-1 ring-cyan-300/40">
           <span className="absolute inset-0 rounded-xl bg-cyan-400/10 blur-md" />
           <svg viewBox="0 0 24 24" className="relative h-[18px] w-[18px]" fill="none">
@@ -110,8 +113,8 @@ export function TopBar({
             <rect x="8.5" y="19" width="7" height="2" rx="1" fill="#38bdf8" />
           </svg>
         </div>
-        <div className="leading-none">
-          <div className="glow-text text-[15px] font-bold tracking-tight text-slate-50">
+        <div className="min-w-0 leading-none">
+          <div className="glow-text truncate text-[14px] font-bold tracking-tight text-slate-50 sm:text-[15px]">
             LAN<span className="text-cyan-300">tern</span>
           </div>
           <div className="mt-1 hidden text-[9.5px] font-medium tracking-[0.18em] text-slate-500 uppercase sm:block">
@@ -123,7 +126,7 @@ export function TopBar({
       <div className="mx-0.5 hidden h-6 w-px bg-white/10 sm:block" />
 
       {/* LAN summary — compact online chip on phones, full text on sm+ */}
-      <div className="flex items-center gap-1.5 text-[12px] text-slate-300 sm:gap-2" data-testid="topbar-online">
+      <div className="flex shrink-0 items-center gap-1.5 text-[12px] text-slate-300 sm:gap-2" data-testid="topbar-online">
         <Monitor size={14} className="shrink-0 text-slate-500" />
         <span className="whitespace-nowrap">
           <span className="font-semibold text-slate-100">{onlineCount}</span>
@@ -152,7 +155,7 @@ export function TopBar({
       <div className="flex-1" />
 
       {/* Scan status + refresh */}
-      <div className="hidden items-center gap-1.5 lg:flex">
+      <div className="hidden shrink-0 items-center gap-1.5 xl:flex">
         <div
           className="flex items-center gap-2 rounded-xl border border-white/8 bg-white/[0.03] px-2.5 py-1.5 text-[11px] text-slate-300"
           title={
@@ -203,7 +206,7 @@ export function TopBar({
             disabled={scanBusy || running}
             aria-label="刷新扫描"
             title={running ? '扫描正在进行中' : '触发手动扫描（ARP + mDNS + SSDP + Tailscale + 设备识别）'}
-            className="flex items-center gap-1 rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-[11px] text-slate-300 transition-colors hover:border-cyan-300/35 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-45"
+            className="flex h-[31px] shrink-0 flex-row items-center gap-1 rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-[11px] text-slate-300 transition-colors hover:border-cyan-300/35 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-45"
           >
             <RefreshCw size={12} className={running || scanBusy ? 'animate-spin' : ''} />
             <span className="hidden xl:inline">刷新扫描</span>
@@ -214,7 +217,7 @@ export function TopBar({
       {/* Public IP */}
       <div
         className={[
-          'hidden items-center gap-2 rounded-xl border px-3 py-1.5 transition-colors md:flex',
+          'hidden items-center gap-2 rounded-xl border px-3 py-1.5 transition-colors xl:flex',
           publicIpFlash
             ? 'border-amber-300/50 bg-amber-400/15'
             : 'border-white/8 bg-white/[0.03]',
@@ -242,7 +245,7 @@ export function TopBar({
 
       {/* SSE status (hidden below sm; shown in the mobile "more" panel) */}
       <div
-        className="hidden items-center gap-1.5 rounded-xl border border-white/8 bg-white/[0.03] px-2.5 py-1.5 text-[11px] text-slate-400 sm:flex"
+        className="hidden items-center gap-1.5 rounded-xl border border-white/8 bg-white/[0.03] px-2.5 py-1.5 text-[11px] text-slate-400 lg:flex"
         title={`SSE 事件流：${sseLabel}`}
       >
         <span className={`h-1.5 w-1.5 rounded-full ${sseColor}`} />
@@ -290,13 +293,24 @@ export function TopBar({
             aria-label="状态信息"
             data-testid="topbar-more-panel"
           >
-            <div className="mb-2 flex items-center justify-between">
-              <span className="text-[13px] font-semibold text-slate-100">运行状态</span>
+            <div className="mb-2 flex items-center gap-1.5">
+              <span className="mr-auto text-[13px] font-semibold text-slate-100">运行状态</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setPanelOpen(false)
+                  onLogout?.()
+                }}
+                data-testid="topbar-more-logout"
+                className="flex h-8 shrink-0 items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-[11.5px] text-slate-300 active:bg-white/[0.08]"
+              >
+                登出
+              </button>
               <button
                 type="button"
                 onClick={() => setPanelOpen(false)}
                 aria-label="关闭状态信息"
-                className="flex h-8 w-8 items-center justify-center rounded-full text-slate-400 active:bg-white/10"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-slate-400 active:bg-white/10"
               >
                 <X size={14} />
               </button>

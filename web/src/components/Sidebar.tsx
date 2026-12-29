@@ -69,7 +69,7 @@ export function Sidebar({ active, onChange, deviceCount, unread, scan, degraded,
   return (
     <>
       {/* md..xl icon rail / xl+ full sidebar (unchanged on desktop) */}
-      <nav className="glass hidden w-[68px] shrink-0 flex-col items-center gap-1 rounded-2xl py-3.5 md:flex xl:w-[204px] xl:items-stretch xl:px-3">
+      <nav className="glass hidden w-[68px] shrink-0 flex-col items-center gap-1 overflow-y-auto py-3.5 md:flex xl:w-[204px] xl:items-stretch xl:px-3 no-scrollbar">
         <div className="mb-2 hidden px-2 text-[10px] font-semibold tracking-[0.2em] text-slate-500 uppercase xl:block">
           导航
         </div>
@@ -312,7 +312,7 @@ function MobileTabBar({
         >
           <div
             ref={sheetRef}
-            className="pb-safe glass-strong mb-[calc(62px+env(safe-area-inset-bottom))] w-[calc(100%-1rem)] max-w-[440px] rounded-2xl p-3 shadow-[0_24px_60px_-16px_rgba(0,0,0,0.9)]"
+            className="pb-safe glass-strong mb-[calc(62px+env(safe-area-inset-bottom))] max-h-[calc(100dvh-80px-env(safe-area-inset-bottom))] w-[calc(100%-1rem)] max-w-[440px] overflow-y-auto rounded-2xl p-3 shadow-[0_24px_60px_-16px_rgba(0,0,0,0.9)]"
           >
             <div className="mb-2 flex items-center justify-between px-1">
               <div className="flex items-center gap-2 text-[13px] font-semibold text-slate-100">
