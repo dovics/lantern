@@ -61,7 +61,7 @@ export default function App() {
   return <AuthGate />
 }
 
-type AuthState = 'loading' | 'setup' | 'login' | 'ok'
+type AuthState = 'loading' | 'setup' | 'login' | 'unlock' | 'ok'
 
 function AuthGate() {
   const [auth, setAuth] = useState<AuthState>('loading')
@@ -73,6 +73,7 @@ function AuthGate() {
       const st = await fetchAuthStatus()
       if (st.setup_required) setAuth('setup')
       else if (!st.authenticated) setAuth('login')
+      else if (!st.unlocked) setAuth('unlock')
       else setAuth('ok')
     } catch (err) {
       if (isNotImplemented(err)) {
@@ -132,7 +133,21 @@ function AuthGate() {
       </div>
     )
   }
-  return <AppShell onLogout={() => void handleLogout()} onAuthLost={() => setAuth('login')} />
+  return (
+    <>
+      <AppShell onLogout={() => void handleLogout()} onAuthLost={() => setAuth('login')} />
+      {auth === 'unlock' && (
+        <LoginView
+          mode="unlock"
+          asDialog
+          onCancel={() => setAuth('ok')}
+          onDone={(st) => {
+            setAuth(st.unlocked ? 'ok' : 'unlock')
+          }}
+        />
+      )}
+    </>
+  )
 }
 
 function AppShell({ onLogout, onAuthLost }: { onLogout: () => void; onAuthLost: () => void }) {

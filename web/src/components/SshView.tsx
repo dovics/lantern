@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { FolderOpen, Plus, Terminal as TerminalIcon, Unplug } from 'lucide-react'
+import { ApiError } from '../api/client'
 import type { Device } from '../api/types'
 import {
   createSshConnection,
@@ -211,7 +212,7 @@ export function SshView({ devices, demo, request, onRequestHandled, onToast }: S
   }, [])
 
   const submitConnection = useCallback(
-    async (input: SshConnectionInput, editing: SshConnection | null) => {
+    async (input: SshConnectionInput, editing: SshConnection | null, retried = false) => {
       try {
         if (editing) {
           const upd = await updateSshConnection(editing.id, input)
@@ -226,10 +227,15 @@ export function SshView({ devices, demo, request, onRequestHandled, onToast }: S
         setDialog({ open: false, editing: null, prefill: null })
         void refresh()
       } catch (err) {
+        // Vault locked (403/423): ask for the admin password, then retry once.
+        if (!retried && err instanceof ApiError && err.status === 423) {
+          const ok = await onLocked()
+          if (ok) return submitConnection(input, editing, true)
+        }
         throw err
       }
     },
-    [onToast, refresh],
+    [onLocked, onToast, refresh],
   )
 
   const tabBtn = (k: SshTab, label: string, Icon: typeof TerminalIcon, count?: number) => {
