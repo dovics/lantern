@@ -114,44 +114,38 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 }
 
 // sshNeedsVault reports whether the request targets an SSH endpoint that
-// requires decrypted credentials (or encrypting new credentials). Pure
-// configuration endpoints (GET/POST/PUT/DELETE /api/ssh/connections and
-// host-key) stay usable while locked, except POST/PUT that carry a secret
-// (handled inside the handlers via s.vault.Locked()).
+// requires decrypted credentials. Pure configuration endpoints
+// (GET/POST/PUT/DELETE /api/ssh/connections/{id} and host-key, and the WS
+// upgrade after a successful prepare) stay usable while locked; saving a
+// secret is rejected inside the connection handler.
 func sshNeedsVault(r *http.Request) bool {
 	p := r.URL.Path
 	if !strings.HasPrefix(p, "/api/ssh/") {
 		return false
 	}
 	rest := strings.TrimPrefix(p, "/api/ssh/")
-	switch rest {
-	case "connections", "transfers":
-		// POST /api/ssh/transfers always needs the vault; POST connections only
-		// needs it when it carries a secret (checked in the handler).
-		if rest == "transfers" {
-			return true
-		}
-		return false
-	}
-	// Connection sub-resources:
-	//   connections/{id}/test
-	//   connections/{id}/host-key   (no vault needed: probes host key only)
-	//   connections/{id}/terminal...  (prepare needs vault; WS token was issued after prepare)
-	//   connections/{id}/fs...
-	if strings.HasSuffix(rest, "/host-key") {
-		return false
-	}
-	if strings.Contains(rest, "/terminal") {
-		// WS upgrade with a valid token does not need the vault (credentials
-		// are not in the token; the connection is dialed with the saved secret
-		// or the temp creds sealed at prepare time... see ssh_terminal.go).
-		// Keep prepare locked.
-		return strings.HasSuffix(rest, "/prepare")
-	}
-	if strings.HasSuffix(rest, "/test") || strings.HasPrefix(rest, "connections/") {
+	if rest == "transfers" || strings.HasPrefix(rest, "transfers/") {
 		return true
 	}
-	return false
+	if !strings.HasPrefix(rest, "connections/") {
+		return false
+	}
+	sub := strings.TrimPrefix(rest, "connections/")
+	// sub is "{id}" or "{id}/<action>..."
+	idPart, action, hasAction := strings.Cut(sub, "/")
+	if !hasAction {
+		return false
+	}
+	_ = idPart
+	switch {
+	case action == "host-key":
+		return false
+	case action == "terminal" || action == "terminal/prepare":
+		return action == "terminal/prepare"
+	case action == "test", action == "fs" || strings.HasPrefix(action, "fs/"):
+		return true
+	}
+	return true
 }
 
 // vaultLocked reports whether the credential vault is currently locked.

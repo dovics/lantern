@@ -3,10 +3,12 @@
 package api
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -306,6 +308,20 @@ func (r *statusRecorder) Flush() {
 
 // Unwrap exposes the underlying ResponseWriter to http.ResponseController.
 func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
+// Hijack lets gorilla/websocket upgrade through the logging wrapper (the
+// embedded http.ResponseWriter interface does not promote http.Hijacker).
+func (r *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := r.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, fmt.Errorf("hijack: underlying ResponseWriter is not an http.Hijacker")
+	}
+	if !r.wroteHeader {
+		r.status = http.StatusSwitchingProtocols
+		r.wroteHeader = true
+	}
+	return h.Hijack()
+}
 
 // healthResponse is the /api/health payload. Existing fields are kept for
 // compatibility; capabilities/port/interface/degraded are additive.

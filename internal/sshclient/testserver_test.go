@@ -220,25 +220,22 @@ func (s *testSSHServer) handleSession(sconn *ssh.ServerConn, ch ssh.Channel, req
 			}
 			// Echo shell: send banner, echo input, exit when "exit\n" seen.
 			_, _ = io.WriteString(ch, "welcome\r\n")
-			go func() {
-				buf := make([]byte, 1024)
-				for {
-					n, err := ch.Read(buf)
-					if n > 0 {
-						data := string(buf[:n])
-						if data == "exit\n" || data == "exit\r" {
-							_, _ = ch.SendRequest("exit-status", false, exitStatusPayload(0))
-							_ = ch.Close()
-							return
-						}
-						_, _ = ch.Write(buf[:n])
-					}
-					if err != nil {
+			buf := make([]byte, 1024)
+			for {
+				n, err := ch.Read(buf)
+				if n > 0 {
+					data := string(buf[:n])
+					if data == "exit\n" || data == "exit\r" {
+						_, _ = ch.SendRequest("exit-status", false, exitStatusPayload(0))
+						_ = ch.Close()
 						return
 					}
+					_, _ = ch.Write(buf[:n])
 				}
-			}()
-			return
+				if err != nil {
+					return
+				}
+			}
 		case "exec":
 			cmd := ""
 			if len(req.Payload) >= 4 {

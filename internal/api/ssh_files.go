@@ -431,7 +431,7 @@ func (s *Server) handleFsDownload(w http.ResponseWriter, r *http.Request) {
 }
 
 // formatAttachmentDisposition builds: attachment; filename="fallback";
-// filename*=UTF-8''<pct-encoded>. The ASCII fallback strips quotes/controls.
+// filename*=UTF-8”<pct-encoded>. The ASCII fallback strips quotes/controls.
 func formatAttachmentDisposition(name string) string {
 	fallback := make([]rune, 0, len(name))
 	for _, r := range name {

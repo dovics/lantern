@@ -441,8 +441,8 @@ func (s *Server) runTerminalSession(reqCtx context.Context, ws *websocket.Conn, 
 		_ = shell.Close()
 	}
 	_ = shell.Close()
-	_ = ws.Close()
 	send(wsServerMsg{Type: "exit", Code: exitCode, Reason: reason})
+	_ = ws.Close()
 }
 
 // writeWSMessage writes one JSON server message, ignoring errors.

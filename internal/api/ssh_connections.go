@@ -97,20 +97,20 @@ func (s *Server) buildConnectionView(ctx context.Context, c store.SSHConnection)
 // connectionInput is the JSON body accepted by POST and PUT (pointer fields
 // distinguish absent from empty).
 type connectionInput struct {
-	Name        *string `json:"name"`
-	Host        *string `json:"host"`
-	Port        *int    `json:"port"`
-	Username    *string `json:"username"`
-	DeviceID    *int64  `json:"device_id"`
-	DeviceIDSet bool    `json:"-"`
-	AuthType    *string `json:"auth_type"`
-	Password    *string `json:"password"`
-	PrivateKey  *string `json:"private_key"`
-	Passphrase  *string `json:"passphrase"`
-	ClearSecret *bool   `json:"clear_secret"`
+	Name         *string `json:"name"`
+	Host         *string `json:"host"`
+	Port         *int    `json:"port"`
+	Username     *string `json:"username"`
+	DeviceID     *int64  `json:"device_id"`
+	DeviceIDSet  bool    `json:"-"`
+	AuthType     *string `json:"auth_type"`
+	Password     *string `json:"password"`
+	PrivateKey   *string `json:"private_key"`
+	Passphrase   *string `json:"passphrase"`
+	ClearSecret  *bool   `json:"clear_secret"`
 	TerminalType *string `json:"terminal_type"`
-	DefaultDir  *string `json:"default_dir"`
-	Note        *string `json:"note"`
+	DefaultDir   *string `json:"default_dir"`
+	Note         *string `json:"note"`
 }
 
 func decodeConnectionInput(w http.ResponseWriter, r *http.Request) (*connectionInput, map[string]json.RawMessage, bool) {
@@ -634,10 +634,6 @@ func (s *Server) handleTestSSHConnection(w http.ResponseWriter, r *http.Request)
 	}
 	trust := req.TrustHostKey != nil && *req.TrustHostKey
 	temp := sshTempCreds(r, req.Password, req.PrivateKey, req.Passphrase)
-	if (len(c.Secret) == 0 || temp.Present()) && s.vault != nil && s.vault.Locked() && temp == nil {
-		writeJSON(w, http.StatusLocked, map[string]any{"error": "需要重新输入密码解锁凭据", "code": "locked"})
-		return
-	}
 	resolved, opts, err := sshclient.ResolveDial(ctx, s.store, s.vault, c, temp, trust)
 	if err != nil {
 		if s.writeSSHError(w, err, true) {
@@ -654,7 +650,7 @@ func (s *Server) handleTestSSHConnection(w http.ResponseWriter, r *http.Request)
 		if errors.As(err, &hk) {
 			writeJSON(w, http.StatusConflict, map[string]any{
 				"ok": false, "error": hk.Error(),
-				"code": map[bool]string{true: "host_key_mismatch", false: "host_key_untrusted"}[errors.Is(hk.Err, sshclient.ErrHostKeyMismatch)],
+				"code":                 map[bool]string{true: "host_key_mismatch", false: "host_key_untrusted"}[errors.Is(hk.Err, sshclient.ErrHostKeyMismatch)],
 				"host_key_fingerprint": hk.Fingerprint, "host_key_algo": hk.Algo,
 			})
 			return
