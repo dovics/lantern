@@ -15,7 +15,7 @@ import (
 
 // Event is the JSON payload pushed to SSE subscribers. Type is one of
 // "notification", "device", "scan", "service_scan", "public_ip", "upnp",
-// "metrics", "security", "layout" or "heartbeat".
+// "metrics", "security", "layout", "ssh_transfer" or "heartbeat".
 type Event struct {
 	Type    string `json:"type"`
 	Payload any    `json:"payload,omitempty"`
@@ -36,6 +36,9 @@ const (
 	EventMetrics     = "metrics"
 	EventSecurity    = "security"
 	EventLayout      = "layout"
+	// EventSSHTransfer reports progress and terminal state of a device-to-
+	// device SSH transfer (throttled; payload carries transfer_id/status/bytes).
+	EventSSHTransfer = "ssh_transfer"
 	EventHeartbeat   = "heartbeat"
 )
 
