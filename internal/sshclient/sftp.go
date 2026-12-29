@@ -9,7 +9,6 @@ import (
 	"path"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
@@ -351,7 +350,7 @@ func StreamCopy(ctx context.Context, src, dst *SFTP, srcPath, dstPath string, ov
 		}
 		return err
 	}
-	if err := copyFileChunks(ctx, in, out, onBytes, fi.ModTime()); err != nil {
+	if err := copyFileChunks(ctx, in, out, onBytes); err != nil {
 		_ = out.Close()
 		_ = dst.Client.Remove(dstPath)
 		return err
@@ -363,9 +362,9 @@ func StreamCopy(ctx context.Context, src, dst *SFTP, srcPath, dstPath string, ov
 	return nil
 }
 
-// copyFileChunks copies in->out in 32 KiB chunks. It returns total bytes.
-func copyFileChunks(ctx context.Context, in io.Reader, out io.Writer, onBytes func(int64) error, mtime time.Time) error {
-	var total int64
+// copyFileChunks copies in->out in 32 KiB chunks, reporting each chunk's
+// byte count (delta) to onBytes.
+func copyFileChunks(ctx context.Context, in io.Reader, out io.Writer, onBytes func(int64) error) error {
 	buf := make([]byte, 32*1024)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -376,9 +375,8 @@ func copyFileChunks(ctx context.Context, in io.Reader, out io.Writer, onBytes fu
 			if _, werr := out.Write(buf[:nr]); werr != nil {
 				return werr
 			}
-			total += int64(nr)
 			if onBytes != nil {
-				if err := onBytes(total); err != nil {
+				if err := onBytes(int64(nr)); err != nil {
 					return err
 				}
 			}
