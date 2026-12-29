@@ -692,3 +692,24 @@ func deleteTree(sf *SFTP, p string, isDir bool) error {
 	}
 	return sf.Delete(p, true)
 }
+
+// SetTestActiveSlots reserves n fake active slots (tests only; n=0 clears
+// them). It is used to exercise the global concurrency limit without slow
+// endpoints.
+func (m *TransferManager) SetTestActiveSlots(n int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id := int64(900000); id < 900000+int64(n); id++ {
+		if _, ok := m.active[id]; !ok {
+			m.active[id] = &activeTransfer{id: id, done: make(chan struct{})}
+		}
+	}
+	if n == 0 {
+		for id := int64(900000); id < 900100; id++ {
+			if a, ok := m.active[id]; ok && a.cancel == nil && len(a.closers) == 0 {
+				delete(m.active, id)
+				close(a.done)
+			}
+		}
+	}
+}
