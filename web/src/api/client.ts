@@ -43,12 +43,32 @@ export function errorMessage(body: unknown, fallback: string): string {
   return fallback
 }
 
+/**
+ * Hook invoked whenever any authenticated API request answers 401 (session
+ * expired / logged out elsewhere). Registered by App.tsx to bounce back to the
+ * login gate. Must not throw.
+ */
+let unauthorizedHandler: (() => void) | null = null
+
+export function setOnUnauthorized(handler: (() => void) | null): void {
+  unauthorizedHandler = handler
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method ?? 'GET').toUpperCase()
+  const isMutation = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS'
+  const extraHeaders = (init?.headers as Record<string, string> | undefined) ?? {}
   let res: Response
   try {
     res = await fetch(path, {
-      headers: { Accept: 'application/json', ...(init?.body ? { 'Content-Type': 'application/json' } : {}) },
+      credentials: 'same-origin',
       ...init,
+      headers: {
+        Accept: 'application/json',
+        ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+        ...(isMutation ? { 'X-Lantern-Csrf': '1' } : {}),
+        ...extraHeaders,
+      },
     })
   } catch {
     throw new ApiError(0, '无法连接后端服务', undefined)
@@ -64,6 +84,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       }
     }
     const detail = errorMessage(body, raw && raw.length < 240 ? raw : `${res.status} ${res.statusText}`)
+    if (res.status === 401 && !path.startsWith('/api/auth/')) {
+      try {
+        unauthorizedHandler?.()
+      } catch {
+        /* ignore handler errors */
+      }
+    }
     throw new ApiError(res.status, detail || `${res.status} ${res.statusText}`, body)
   }
   if (res.status === 204) return undefined as T

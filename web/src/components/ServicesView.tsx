@@ -15,6 +15,7 @@ import {
   TriangleAlert,
   Waypoints,
   X,
+  Terminal,
 } from 'lucide-react'
 import { ApiError, errorMessage, rescanServices } from '../api/client'
 import type { Device, ServiceEntry, ServiceRescanInput } from '../api/types'
@@ -38,6 +39,8 @@ type NetFilter = 'all' | 'lan' | 'tailnet'
 interface ServicesViewProps {
   devices: Device[]
   demo: boolean
+  /** Open the SSH view on this device (terminal / files). */
+  onSshService?: (deviceId: number, host?: string, port?: number) => void
 }
 
 /** True when a failed request means "this backend does not implement Phase 2". */
@@ -56,7 +59,7 @@ export function backendNotReadyText(err: unknown): string {
 
 type CatalogFilter = 'all' | (typeof SERVICE_KIND_ORDER)[number]
 
-export function ServicesView({ devices, demo }: ServicesViewProps) {
+export function ServicesView({ devices, demo, onSshService }: ServicesViewProps) {
   const toast = useToast()
   const nav = useNav()
   const queryClient = useQueryClient()
@@ -590,6 +593,20 @@ export function ServicesView({ devices, demo }: ServicesViewProps) {
                       >
                         <ExternalLink size={12} /> 打开 ↗
                       </button>
+                      {s.kind === 'ssh' && onSshService && (() => {
+                        const sshPort = s.ports?.[0]
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => onSshService(s.device_id, s.ip, sshPort)}
+                            title="在 LANtern 中打开 SSH 终端 / 文件"
+                            data-testid="service-open-ssh"
+                            className="flex items-center gap-1.5 rounded-xl border border-cyan-300/25 bg-cyan-400/10 px-2.5 py-1.5 text-[11.5px] font-medium text-cyan-100 hover:border-cyan-300/50 hover:bg-cyan-400/15"
+                          >
+                            <Terminal size={12} /> 打开终端
+                          </button>
+                        )
+                      })()}
                       {action.copyValue && action.copyLabel && (
                         <button
                           type="button"

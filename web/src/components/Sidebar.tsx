@@ -13,6 +13,7 @@ import {
   Settings,
   ShieldCheck,
   SlidersHorizontal,
+  Terminal,
   Waypoints,
   Webhook,
   X,
@@ -25,6 +26,7 @@ export type ViewKey =
   | 'topology'
   | 'devices'
   | 'services'
+  | 'ssh'
   | 'health'
   | 'ipv6'
   | 'security'
@@ -36,6 +38,7 @@ export const VIEWS: { key: ViewKey; label: string; short: string; icon: LucideIc
   { key: 'topology', label: '拓扑图', short: '拓扑', icon: Network, hint: '设备地图' },
   { key: 'devices', label: '设备列表', short: '设备', icon: List, hint: '台账' },
   { key: 'services', label: '服务目录', short: '服务', icon: Boxes, hint: '服务入口' },
+  { key: 'ssh', label: 'SSH', short: 'SSH', icon: Terminal, hint: '终端与文件' },
   { key: 'health', label: '网络健康', short: '健康', icon: HeartPulse, hint: '延迟/测速' },
   { key: 'ipv6', label: 'IPv6 观测', short: 'IPv6', icon: Globe2, hint: '暴露面' },
   { key: 'security', label: '安全中心', short: '安全', icon: ShieldCheck, hint: 'ARP/暴露' },

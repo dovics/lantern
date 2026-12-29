@@ -113,7 +113,12 @@ export function probeRescanSupport(): void {
     try {
       const res = await fetch('/api/services/rescan', {
         method: 'POST',
-        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+          'X-Lantern-Csrf': '1',
+        },
         body: JSON.stringify({ scope: '__lantern_probe__' }),
       })
       if (res.status === 400 || res.status === 202 || res.status === 409) {

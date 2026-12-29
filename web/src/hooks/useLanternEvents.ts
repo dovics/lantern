@@ -3,12 +3,18 @@ import { useQueryClient } from '@tanstack/react-query'
 import type { LanternEvent, MetricsEventPayload, ServiceScanEvent } from '../api/types'
 import { queryKeys } from './queries'
 import { applyServiceScanEvent } from './serviceScan'
+import { emitSshTransfer } from './sshTransfer'
 
 export type SseStatus = 'connecting' | 'open' | 'closed'
 
 export interface UseLanternEventsOptions {
   onEvent?: (ev: LanternEvent) => void
   onStatus?: (status: SseStatus) => void
+  /**
+   * SSE dropped (or failed to open) and GET /api/auth/status reports the
+   * session is no longer authenticated — App bounces back to the login gate.
+   */
+  onAuthLost?: () => void
 }
 
 /**
@@ -17,12 +23,14 @@ export interface UseLanternEventsOptions {
  * toasts / local state). EventSource auto-reconnects on transient failure;
  * a manual reconnect timer covers the CLOSED state.
  */
-export function useLanternEvents({ onEvent, onStatus }: UseLanternEventsOptions = {}) {
+export function useLanternEvents({ onEvent, onStatus, onAuthLost }: UseLanternEventsOptions = {}) {
   const queryClient = useQueryClient()
   const onEventRef = useRef(onEvent)
   const onStatusRef = useRef(onStatus)
+  const onAuthLostRef = useRef(onAuthLost)
   onEventRef.current = onEvent
   onStatusRef.current = onStatus
+  onAuthLostRef.current = onAuthLost
 
   useEffect(() => {
     let source: EventSource | null = null
@@ -30,6 +38,35 @@ export function useLanternEvents({ onEvent, onStatus }: UseLanternEventsOptions 
     let disposed = false
     let everOpened = false
     let attempts = 0
+    let authCheckSeq = 0
+
+    // When the stream drops, ask the backend whether the session is still
+    // valid. Only when /api/auth/status explicitly answers authenticated:false
+    // (or 401) do we treat it as a logout; an unreachable / old backend keeps
+    // the normal EventSource retry behaviour.
+    const checkAuthAfterDrop = () => {
+      const seq = ++authCheckSeq
+      void (async () => {
+        try {
+          const res = await fetch('/api/auth/status', { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+          if (seq !== authCheckSeq || disposed) return
+          if (res.status === 401) {
+            onAuthLostRef.current?.()
+            return
+          }
+          if (!res.ok) return
+          const ct = res.headers.get('content-type') ?? ''
+          if (!ct.includes('json')) return
+          const data = (await res.json()) as { authenticated?: boolean; setup_required?: boolean }
+          if (seq !== authCheckSeq || disposed) return
+          if (data && typeof data === 'object' && data.authenticated === false) {
+            onAuthLostRef.current?.()
+          }
+        } catch {
+          /* backend unreachable — keep retrying the stream */
+        }
+      })()
+    }
 
     const handle = (raw: MessageEvent<string>) => {
       let parsed: LanternEvent
@@ -147,6 +184,21 @@ export function useLanternEvents({ onEvent, onStatus }: UseLanternEventsOptions 
           void queryClient.invalidateQueries({ queryKey: queryKeys.boards })
           break
         }
+        case 'ssh_transfer': {
+          // Device ↔ device transfer progress → fan out to the SSH Files tab.
+          const ev = parsed.payload as Partial<import('../api/ssh').SshTransferEvent> | undefined
+          if (ev && typeof ev === 'object' && typeof ev.transfer_id === 'number' && typeof ev.status === 'string') {
+            emitSshTransfer({
+              transfer_id: ev.transfer_id,
+              status: ev.status,
+              total_bytes: ev.total_bytes,
+              transferred_bytes: ev.transferred_bytes,
+              error: ev.error,
+              finished_at: ev.finished_at,
+            })
+          }
+          break
+        }
         case 'service_scan': {
           // Manual service rescan progress (quick / full port scan).
           const ev = parsed.payload as ServiceScanEvent | undefined
@@ -172,7 +224,7 @@ export function useLanternEvents({ onEvent, onStatus }: UseLanternEventsOptions 
       onStatusRef.current?.(everOpened ? 'connecting' : 'connecting')
       source = new EventSource('/api/events')
 
-      const named = ['notification', 'device', 'device_link', 'scan', 'service_scan', 'public_ip', 'upnp', 'metrics', 'security', 'webhook', 'layout', 'heartbeat', 'hello'] as const
+      const named = ['notification', 'device', 'device_link', 'scan', 'service_scan', 'public_ip', 'upnp', 'metrics', 'security', 'webhook', 'layout', 'ssh_transfer', 'heartbeat', 'hello'] as const
       for (const name of named) {
         source.addEventListener(name, handle as EventListener)
       }
@@ -186,6 +238,7 @@ export function useLanternEvents({ onEvent, onStatus }: UseLanternEventsOptions 
       }
       source.onerror = () => {
         onStatusRef.current?.('closed')
+        checkAuthAfterDrop()
         // If the browser gave up on the stream (CLOSED), retry with backoff.
         if (source && source.readyState === EventSource.CLOSED && !disposed) {
           source.close()
