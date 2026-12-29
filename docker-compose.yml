@@ -97,6 +97,14 @@ services:
       # Optional external echo/probe URL for the exposure self-check (default
       # empty: the self-check makes no outbound request):
       # LANTERN_EXPOSURE_PROBE_URL: "http://192.168.1.18:8080/echo"
+      # --- SSH client / site login ---
+      # Login session lifetime (Go duration or seconds; default 720h = 30 days;
+      # sliding renewal; clamped 1h..8760h):
+      # LANTERN_SESSION_TTL: "720h"
+      # One-shot recovery when the admin password is forgotten: set to "1",
+      # start once (wipes admin account, sessions and saved SSH credentials,
+      # keeps connection configs), then remove it:
+      # LANTERN_AUTH_RESET: "1"
       # Force degraded mode (neighbor table + multicast + TCP fallback only):
       # LANTERN_DEGRADED: "1"
       # Optional demo helpers for local evaluation:

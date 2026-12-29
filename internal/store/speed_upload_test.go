@@ -62,8 +62,8 @@ func TestMigration0014UpgradesV13DBWithData(t *testing.T) {
 	if err := st2.DB().QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 14 {
-		t.Fatalf("schema version = %d, want 14", version)
+	if version != 15 {
+		t.Fatalf("schema version = %d, want 15", version)
 	}
 	// Existing rows survive with zero upload columns: not tested.
 	rows, err := st2.ListSpeedSamples(ctx, 0, 1000)

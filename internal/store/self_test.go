@@ -378,8 +378,8 @@ func TestMigration0012UpgradesV11DBWithData(t *testing.T) {
 	if err := st2.DB().QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 14 {
-		t.Fatalf("schema version = %d, want 14", version)
+	if version != 15 {
+		t.Fatalf("schema version = %d, want 15", version)
 	}
 	// Existing rows default is_self = 0 and keep their data.
 	gotReal, err := st2.GetDevice(ctx, realIPad.ID)

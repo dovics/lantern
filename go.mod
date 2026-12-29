@@ -3,10 +3,13 @@ module github.com/dovics/lantern
 go 1.25.0
 
 require (
+	github.com/gorilla/websocket v1.5.3
 	github.com/huin/goupnp v1.3.1
 	github.com/mdlayher/arp v0.0.0-20260923112748-e9ee4960293e
+	github.com/pkg/sftp v1.13.13
 	github.com/prometheus-community/pro-bing v0.7.0
 	github.com/vishvananda/netlink v1.3.1
+	golang.org/x/crypto v0.55.0
 	golang.org/x/net v0.58.0
 	golang.org/x/sys v0.47.0
 	modernc.org/sqlite v1.59.0
@@ -16,6 +19,7 @@ require (
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/josharian/native v1.1.0 // indirect
+	github.com/kr/fs v0.1.0 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/mdlayher/ethernet v0.0.0-20220221185849-529eae5b6118 // indirect
 	github.com/mdlayher/packet v1.1.2 // indirect

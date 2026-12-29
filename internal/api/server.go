@@ -3,17 +3,22 @@
 package api
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"sync"
 	"time"
 
+	"github.com/dovics/lantern/internal/auth"
 	"github.com/dovics/lantern/internal/metrics"
 	"github.com/dovics/lantern/internal/monitor"
 	"github.com/dovics/lantern/internal/notify"
 	"github.com/dovics/lantern/internal/security"
+	"github.com/dovics/lantern/internal/sshclient"
 	"github.com/dovics/lantern/internal/store"
 	"github.com/dovics/lantern/internal/upnp"
 	"github.com/dovics/lantern/internal/webhook"
@@ -29,10 +34,20 @@ type Server struct {
 	security *security.Service
 	webhooks *webhook.Service
 	log      *slog.Logger
-	mux      *http.ServeMux
-	start    time.Time
-	addr     string
-	version  string
+
+	// Site login / SSH client state.
+	vault        *auth.Vault
+	sessions     *auth.SessionManager
+	limiter      *auth.RateLimiter
+	transfers    *sshclient.TransferManager
+	termMu       sync.Mutex
+	termTokens   map[string]*connectToken
+	termActive   int
+	authDisabled bool
+	mux          *http.ServeMux
+	start        time.Time
+	addr         string
+	version      string
 }
 
 // Options configures a Server.
@@ -65,6 +80,16 @@ type Options struct {
 	// Addr and Version are reported by /api/health and /api/system.
 	Addr    string
 	Version string
+	// AuthDisabled bypasses login/CSRF/vault checks (tests and local dev
+	// only; production never sets it).
+	AuthDisabled bool
+	// SessionTTL overrides the login session lifetime (LANTERN_SESSION_TTL).
+	SessionTTL time.Duration
+	// Vault, SessionManager and TransferManager may be injected by main so
+	// other components share the same instances; nil creates defaults.
+	Vault     *auth.Vault
+	Sessions  *auth.SessionManager
+	Transfers *sshclient.TransferManager
 }
 
 // New builds the HTTP handler tree.
@@ -78,30 +103,59 @@ func New(opts Options) (*Server, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
+	vault := opts.Vault
+	if vault == nil {
+		vault = auth.NewVault()
+	}
+	sessions := opts.Sessions
+	if sessions == nil {
+		sessions = auth.NewSessionManager(opts.Store, opts.SessionTTL)
+	}
+	transfers := opts.Transfers
+	if transfers == nil {
+		transfers = sshclient.NewTransferManager(sshclient.ManagerOptions{
+			Store: opts.Store, Center: opts.Center, Vault: vault, Logger: opts.Logger,
+		})
+	}
+	_, _ = opts.Store.FailRunningTransfers(context.Background())
 	s := &Server{
-		store:    opts.Store,
-		center:   opts.Center,
-		monitor:  opts.Monitor,
-		upnp:     opts.UPnP,
-		metrics:  opts.Metrics,
-		security: opts.Security,
-		webhooks: opts.Webhooks,
-		log:      opts.Logger,
-		mux:      http.NewServeMux(),
-		start:    time.Now(),
-		addr:     opts.Addr,
-		version:  opts.Version,
+		store:        opts.Store,
+		center:       opts.Center,
+		monitor:      opts.Monitor,
+		upnp:         opts.UPnP,
+		metrics:      opts.Metrics,
+		security:     opts.Security,
+		webhooks:     opts.Webhooks,
+		log:          opts.Logger,
+		vault:        vault,
+		sessions:     sessions,
+		limiter:      auth.NewRateLimiter(5, 15*time.Minute),
+		transfers:    transfers,
+		termTokens:   make(map[string]*connectToken),
+		authDisabled: opts.AuthDisabled,
+		mux:          http.NewServeMux(),
+		start:        time.Now(),
+		addr:         opts.Addr,
+		version:      opts.Version,
 	}
 	s.routes(opts.StaticFS)
 	return s, nil
 }
 
-// Handler returns the root HTTP handler (wrapped with request logging).
+// Handler returns the root HTTP handler (wrapped with request logging and the
+// auth/CSRF/vault middleware).
 func (s *Server) Handler() http.Handler {
-	return s.logRequests(s.mux)
+	return s.logRequests(s.authMiddleware(s.mux))
 }
 
 func (s *Server) routes(staticFS staticFS) {
+	// --- Auth (public) ---
+	s.mux.HandleFunc("GET /api/auth/status", s.handleAuthStatus)
+	s.mux.HandleFunc("POST /api/auth/setup", s.handleAuthSetup)
+	s.mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
+	s.mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
+	s.mux.HandleFunc("POST /api/auth/password", s.handleAuthPassword)
+
 	// --- API ---
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
 	s.mux.HandleFunc("GET /api/system", s.handleSystem)
@@ -182,6 +236,28 @@ func (s *Server) routes(staticFS staticFS) {
 	s.mux.HandleFunc("PUT /api/topology/boards/{id}", s.handleUpdateBoard)
 	s.mux.HandleFunc("DELETE /api/topology/boards/{id}", s.handleDeleteBoard)
 
+	// SSH client: connections, terminal, files, device-to-device transfers.
+	s.mux.HandleFunc("GET /api/ssh/connections", s.handleListSSHConnections)
+	s.mux.HandleFunc("POST /api/ssh/connections", s.handleCreateSSHConnection)
+	s.mux.HandleFunc("GET /api/ssh/connections/{id}", s.handleGetSSHConnection)
+	s.mux.HandleFunc("PUT /api/ssh/connections/{id}", s.handleUpdateSSHConnection)
+	s.mux.HandleFunc("DELETE /api/ssh/connections/{id}", s.handleDeleteSSHConnection)
+	s.mux.HandleFunc("POST /api/ssh/connections/{id}/test", s.handleTestSSHConnection)
+	s.mux.HandleFunc("POST /api/ssh/connections/{id}/host-key", s.handleAcceptSSHHostKey)
+	s.mux.HandleFunc("POST /api/ssh/connections/{id}/terminal/prepare", s.handleTerminalPrepare)
+	s.mux.HandleFunc("GET /api/ssh/connections/{id}/terminal", s.handleTerminalWS)
+	s.mux.HandleFunc("GET /api/ssh/connections/{id}/fs", s.handleFsList)
+	s.mux.HandleFunc("GET /api/ssh/connections/{id}/fs/stat", s.handleFsStat)
+	s.mux.HandleFunc("POST /api/ssh/connections/{id}/fs/mkdir", s.handleFsMkdir)
+	s.mux.HandleFunc("POST /api/ssh/connections/{id}/fs/rename", s.handleFsRename)
+	s.mux.HandleFunc("POST /api/ssh/connections/{id}/fs/delete", s.handleFsDelete)
+	s.mux.HandleFunc("POST /api/ssh/connections/{id}/fs/upload", s.handleFsUpload)
+	s.mux.HandleFunc("GET /api/ssh/connections/{id}/fs/download", s.handleFsDownload)
+	s.mux.HandleFunc("POST /api/ssh/transfers", s.handleCreateTransfer)
+	s.mux.HandleFunc("GET /api/ssh/transfers", s.handleListTransfers)
+	s.mux.HandleFunc("POST /api/ssh/transfers/{id}/cancel", s.handleCancelTransfer)
+	s.mux.HandleFunc("DELETE /api/ssh/transfers/{id}", s.handleDeleteTransfer)
+
 	s.mux.HandleFunc("GET /api/events", s.handleSSE)
 
 	// --- Frontend (SPA) ---
@@ -232,6 +308,20 @@ func (r *statusRecorder) Flush() {
 
 // Unwrap exposes the underlying ResponseWriter to http.ResponseController.
 func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
+// Hijack lets gorilla/websocket upgrade through the logging wrapper (the
+// embedded http.ResponseWriter interface does not promote http.Hijacker).
+func (r *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := r.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, fmt.Errorf("hijack: underlying ResponseWriter is not an http.Hijacker")
+	}
+	if !r.wroteHeader {
+		r.status = http.StatusSwitchingProtocols
+		r.wroteHeader = true
+	}
+	return h.Hijack()
+}
 
 // healthResponse is the /api/health payload. Existing fields are kept for
 // compatibility; capabilities/port/interface/degraded are additive.

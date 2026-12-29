@@ -50,7 +50,7 @@ func newPhase3Server(t *testing.T, mutate func(*security.Options)) *p3Env {
 	t.Cleanup(sec.Stop)
 	hooks := webhook.New(webhook.Options{Store: st, Center: center, Timeout: 2 * time.Second, QueueSize: 32, Version: "test"})
 	t.Cleanup(hooks.Stop)
-	srv, err := New(Options{Store: st, Center: center, Security: sec, Webhooks: hooks, Version: "test"})
+	srv, err := New(Options{AuthDisabled: true, Store: st, Center: center, Security: sec, Webhooks: hooks, Version: "test"})
 	if err != nil {
 		t.Fatalf("new server: %v", err)
 	}

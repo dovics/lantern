@@ -16,12 +16,14 @@ import (
 	"time"
 
 	"github.com/dovics/lantern/internal/api"
+	"github.com/dovics/lantern/internal/auth"
 	"github.com/dovics/lantern/internal/config"
 	"github.com/dovics/lantern/internal/metrics"
 	"github.com/dovics/lantern/internal/monitor"
 	"github.com/dovics/lantern/internal/notify"
 	"github.com/dovics/lantern/internal/scanner"
 	"github.com/dovics/lantern/internal/security"
+	"github.com/dovics/lantern/internal/sshclient"
 	"github.com/dovics/lantern/internal/store"
 	"github.com/dovics/lantern/internal/tailnet"
 	"github.com/dovics/lantern/internal/upnp"
@@ -62,6 +64,27 @@ func run() error {
 	}
 
 	center := notify.NewCenter(st)
+
+	// SSH client / site login: LANTERN_AUTH_RESET=1 wipes the admin account,
+	// sessions and every saved SSH credential once (keeps connection configs).
+	if cfg.AuthReset {
+		if n, rerr := st.ResetAuth(context.Background()); rerr != nil {
+			logger.Warn("auth reset failed", "err", rerr)
+		} else {
+			logger.Info("auth reset applied: admin account, sessions and saved SSH credentials cleared", "secrets_cleared", n)
+		}
+	}
+	// Mark transfers left running by a previous process as failed.
+	if n, ferr := st.FailRunningTransfers(context.Background()); ferr != nil {
+		logger.Warn("fail running transfers", "err", ferr)
+	} else if n > 0 {
+		logger.Info("marked interrupted ssh transfers as failed", "count", n)
+	}
+	vault := auth.NewVault()
+	sessions := auth.NewSessionManager(st, cfg.SessionTTL)
+	transferMgr := sshclient.NewTransferManager(sshclient.ManagerOptions{
+		Store: st, Center: center, Vault: vault, Logger: logger,
+	})
 
 	// Resolve the LAN interface. Failure to detect one is not fatal: LANtern
 	// still serves the API and the neighbor/multicast-less degraded mode.
@@ -218,17 +241,21 @@ func run() error {
 	}
 
 	srv, err := api.New(api.Options{
-		Store:    st,
-		Center:   center,
-		Monitor:  mon,
-		UPnP:     upnpSvc,
-		Metrics:  metricsSvc,
-		Security: securitySvc,
-		Webhooks: webhookSvc,
-		Logger:   logger,
-		StaticFS: staticFS,
-		Addr:     cfg.Addr,
-		Version:  version,
+		Store:      st,
+		Center:     center,
+		Monitor:    mon,
+		UPnP:       upnpSvc,
+		Metrics:    metricsSvc,
+		Security:   securitySvc,
+		Webhooks:   webhookSvc,
+		Logger:     logger,
+		StaticFS:   staticFS,
+		Addr:       cfg.Addr,
+		Version:    version,
+		SessionTTL: cfg.SessionTTL,
+		Vault:      vault,
+		Sessions:   sessions,
+		Transfers:  transferMgr,
 	})
 	if err != nil {
 		return err

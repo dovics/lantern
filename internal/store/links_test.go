@@ -411,8 +411,8 @@ func TestMigration0010UpgradesV9DBWithData(t *testing.T) {
 	if err := st2.DB().QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 14 {
-		t.Fatalf("schema version = %d, want 14", version)
+	if version != 15 {
+		t.Fatalf("schema version = %d, want 15", version)
 	}
 	gotLAN, err := st2.GetDevice(ctx, lan.ID)
 	if err != nil || gotLAN.MAC != "00:02:b3:00:00:01" || gotLAN.Hostname != "dev-tm1604" || !gotLAN.Online {

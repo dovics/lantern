@@ -34,7 +34,7 @@ func newTestServer(t *testing.T) (*Server, *store.Store) {
 		t.Fatalf("open store: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	srv, err := New(Options{Store: st, Center: notify.NewCenter(st)})
+	srv, err := New(Options{AuthDisabled: true, Store: st, Center: notify.NewCenter(st)})
 	if err != nil {
 		t.Fatalf("new server: %v", err)
 	}
@@ -627,7 +627,7 @@ func TestSystemTailscaleStatusWithMonitor(t *testing.T) {
 	cancel()
 	mon.Stop()
 
-	srv, err := New(Options{Store: st, Center: center, Monitor: mon, Logger: nil})
+	srv, err := New(Options{AuthDisabled: true, Store: st, Center: center, Monitor: mon, Logger: nil})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -60,7 +60,7 @@ func newMetricsTestServer(t *testing.T, mutate func(*metrics.Options)) (*Server,
 	}
 	ms := metrics.New(mo)
 	t.Cleanup(func() { ms.Stop() })
-	srv, err := New(Options{Store: st, Center: center, Metrics: ms})
+	srv, err := New(Options{AuthDisabled: true, Store: st, Center: center, Metrics: ms})
 	if err != nil {
 		t.Fatalf("new server: %v", err)
 	}

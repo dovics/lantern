@@ -42,7 +42,7 @@ func newUPnPTestServer(t *testing.T) *upnpTestEnv {
 	igd.Seed(baselineMappings())
 	center := notify.NewCenter(st)
 	svc := upnp.New(upnp.Options{Store: st, Center: center, IGD: igd, PublicIPInterval: 60 * time.Second, LocalIPs: []string{"192.168.1.59"}})
-	srv, err := New(Options{Store: st, Center: center, UPnP: svc})
+	srv, err := New(Options{AuthDisabled: true, Store: st, Center: center, UPnP: svc})
 	if err != nil {
 		t.Fatalf("new server: %v", err)
 	}
@@ -457,7 +457,7 @@ func newUPnPLocalOnlyTestServer(t *testing.T) *upnpTestEnv {
 	e := newUPnPTestServer(t)
 	// Rebuild the service with OnlyLocalTargets enabled.
 	svc := upnp.New(upnp.Options{Store: e.st, Center: notify.NewCenter(e.st), IGD: e.igd, LocalIPs: []string{"192.168.1.59"}, LocalIP: "192.168.1.59", OnlyLocalTargets: true})
-	srv, err := New(Options{Store: e.st, Center: notify.NewCenter(e.st), UPnP: svc})
+	srv, err := New(Options{AuthDisabled: true, Store: e.st, Center: notify.NewCenter(e.st), UPnP: svc})
 	if err != nil {
 		t.Fatalf("new server: %v", err)
 	}
@@ -541,7 +541,7 @@ func TestPortMappingsRenewPrecheckTargetNotAllowed(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &pm)
 	// Rebuild the service with OnlyLocalTargets enabled on the same store.
 	svc := upnp.New(upnp.Options{Store: e.st, Center: notify.NewCenter(e.st), IGD: e.igd, LocalIPs: []string{"192.168.1.59"}, LocalIP: "192.168.1.59", OnlyLocalTargets: true})
-	srv, err := New(Options{Store: e.st, Center: notify.NewCenter(e.st), UPnP: svc})
+	srv, err := New(Options{AuthDisabled: true, Store: e.st, Center: notify.NewCenter(e.st), UPnP: svc})
 	if err != nil {
 		t.Fatal(err)
 	}
