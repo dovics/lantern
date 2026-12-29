@@ -181,3 +181,45 @@ func (s *Store) ResetAuth(ctx context.Context) (int64, error) {
 	}
 	return n, nil
 }
+
+// CountAuthSessions returns the number of stored sessions.
+func (s *Store) CountAuthSessions(ctx context.Context) (int, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM auth_sessions`).Scan(&n); err != nil {
+		return 0, fmt.Errorf("store: count auth sessions: %w", err)
+	}
+	return n, nil
+}
+
+// ChangeAuthPassword atomically updates the admin password hash + KDF salt and
+// re-encrypted connection secrets (id -> new ciphertext).
+func (s *Store) ChangeAuthPassword(ctx context.Context, passwordHash string, kdfSalt []byte, secrets map[int64][]byte) error {
+	if passwordHash == "" || len(kdfSalt) == 0 {
+		return errors.New("store: change auth password: hash and salt are required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: change auth password: begin: %w", err)
+	}
+	defer tx.Rollback()
+	now := time.Now().Unix()
+	res, err := tx.ExecContext(ctx,
+		`UPDATE auth_users SET password_hash = ?, kdf_salt = ?, updated_at = ? WHERE id = 1`,
+		passwordHash, kdfSalt, now)
+	if err != nil {
+		return fmt.Errorf("store: change auth password: user: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	for id, secret := range secrets {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE ssh_connections SET secret = ?, updated_at = ? WHERE id = ?`, secret, now, id); err != nil {
+			return fmt.Errorf("store: change auth password: connection %d: %w", id, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: change auth password: commit: %w", err)
+	}
+	return nil
+}

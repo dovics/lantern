@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -183,25 +184,24 @@ func Dial(ctx context.Context, opts DialOptions) (*Dialed, error) {
 
 // ShellOptions configures a PTY shell session.
 type ShellOptions struct {
-	Term   string
-	Cols   int
-	Rows   int
-	Stdin  io.Reader
-	Stdout io.Writer
+	Term string
+	Cols int
+	Rows int
 	// Env holds optional environment variables (LANG etc).
 	Env []string
 }
 
-// ShellSession is a running PTY shell on an SSH client.
-type ShellSession struct {
-	Session *ssh.Session
+// Shell is an interactive PTY shell bound to pipes.
+type Shell struct {
+	session *ssh.Session
+	stdin   io.WriteCloser
+	stdout  io.Reader
 }
 
 // StartShell opens a session, requests a PTY and starts an interactive shell.
-// Stdout and Stderr of the remote PTY are merged into one stream written to
-// opts.Stdout (a PTY merges both on the remote side anyway). Stdin copies from
-// opts.Stdin when non-nil.
-func StartShell(client *ssh.Client, opts ShellOptions) (*ShellSession, error) {
+// The remote PTY merges stdout and stderr into a single stream: read it via
+// Read and write input via Write.
+func StartShell(client *ssh.Client, opts ShellOptions) (*Shell, error) {
 	if client == nil {
 		return nil, errors.New("ssh client is nil")
 	}
@@ -233,21 +233,46 @@ func StartShell(client *ssh.Client, opts ShellOptions) (*ShellSession, error) {
 			_ = sess.Setenv(k, v)
 		}
 	}
-	if opts.Stdout != nil {
-		sess.Stdout = opts.Stdout
-		sess.Stderr = opts.Stdout
-	} else {
-		sess.Stdout = io.Discard
-		sess.Stderr = io.Discard
+	stdin, err := sess.StdinPipe()
+	if err != nil {
+		_ = sess.Close()
+		return nil, fmt.Errorf("stdin pipe: %w", err)
 	}
-	if opts.Stdin != nil {
-		sess.Stdin = opts.Stdin
+	stdout, err := sess.StdoutPipe()
+	if err != nil {
+		_ = sess.Close()
+		return nil, fmt.Errorf("stdout pipe: %w", err)
 	}
+	// Merge any stderr (PTY normally sends it on stdout already).
+	sess.Stderr = sess.Stdout
 	if err := sess.Shell(); err != nil {
 		_ = sess.Close()
 		return nil, fmt.Errorf("start shell: %w", err)
 	}
-	return &ShellSession{Session: sess}, nil
+	return &Shell{session: sess, stdin: stdin, stdout: stdout}, nil
+}
+
+// Read reads shell output bytes.
+func (s *Shell) Read(p []byte) (int, error) { return s.stdout.Read(p) }
+
+// Write sends input bytes to the remote shell.
+func (s *Shell) Write(p []byte) (int, error) { return s.stdin.Write(p) }
+
+// Resize sends a window-change to the remote PTY.
+func (s *Shell) Resize(cols, rows int) error {
+	if cols <= 0 || rows <= 0 {
+		return nil
+	}
+	return s.session.WindowChange(rows, cols)
+}
+
+// Wait blocks until the remote shell exits and returns its exit status.
+func (s *Shell) Wait() error { return s.session.Wait() }
+
+// Close closes the underlying SSH session.
+func (s *Shell) Close() error {
+	_ = s.stdin.Close()
+	return s.session.Close()
 }
 
 func splitEnv(kv string) (string, string, bool) {
@@ -257,4 +282,53 @@ func splitEnv(kv string) (string, string, bool) {
 		}
 	}
 	return "", "", false
+}
+
+// ProbeHostKey connects and completes the SSH key exchange only (no
+// credentials are sent) to observe the server's host key. It is used to fetch
+// the actual fingerprint for the host-key accept endpoint.
+func ProbeHostKey(ctx context.Context, host string, port int, timeout time.Duration) (HostKeyObserved, error) {
+	if host == "" {
+		return HostKeyObserved{}, errors.New("host is empty")
+	}
+	if port <= 0 {
+		port = 22
+	}
+	if timeout <= 0 {
+		timeout = DialTimeout
+	}
+	var observed HostKeyObserved
+	cfg := &ssh.ClientConfig{
+		User:    "lantern-probe",
+		Timeout: timeout,
+		HostKeyCallback: func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+			observed.Fingerprint = ssh.FingerprintSHA256(key)
+			observed.Algo = key.Type()
+			observed.Host = hostname
+			return nil
+		},
+	}
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	d := net.Dialer{Timeout: timeout}
+	rawConn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return HostKeyObserved{}, fmt.Errorf("连接 %s 失败: %w", addr, err)
+	}
+	deadline := time.Now().Add(timeout)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	_ = rawConn.SetDeadline(deadline)
+	conn, chans, reqs, err := ssh.NewClientConn(rawConn, addr, cfg)
+	if err != nil {
+		_ = rawConn.Close()
+		if observed.Fingerprint != "" {
+			// Key exchange completed; auth failed as expected without creds.
+			return observed, nil
+		}
+		return HostKeyObserved{}, err
+	}
+	_ = rawConn.SetDeadline(time.Time{})
+	ssh.NewClient(conn, chans, reqs).Close()
+	return observed, nil
 }

@@ -116,3 +116,50 @@ func zero(b []byte) {
 		b[i] = 0
 	}
 }
+
+// EncryptWithKEK encrypts plaintext with an explicit 32-byte KEK
+// (nonce||ciphertext||tag). Used when re-encrypting credentials during a
+// password change before the vault holds the new key.
+func EncryptWithKEK(kek, plaintext []byte) ([]byte, error) {
+	if len(kek) != 32 {
+		return nil, errors.New("auth: KEK must be 32 bytes")
+	}
+	block, err := aes.NewCipher(kek)
+	if err != nil {
+		return nil, fmt.Errorf("auth: aes cipher: %w", err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, fmt.Errorf("auth: gcm: %w", err)
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, fmt.Errorf("auth: nonce: %w", err)
+	}
+	out := make([]byte, len(nonce), len(nonce)+len(plaintext)+gcm.Overhead())
+	copy(out, nonce)
+	return gcm.Seal(out, nonce, plaintext, nil), nil
+}
+
+// DecryptWithKEK reverses EncryptWithKEK.
+func DecryptWithKEK(kek, blob []byte) ([]byte, error) {
+	if len(kek) != 32 {
+		return nil, errors.New("auth: KEK must be 32 bytes")
+	}
+	block, err := aes.NewCipher(kek)
+	if err != nil {
+		return nil, fmt.Errorf("auth: aes cipher: %w", err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, fmt.Errorf("auth: gcm: %w", err)
+	}
+	if len(blob) < gcm.NonceSize()+gcm.Overhead() {
+		return nil, errors.New("auth: ciphertext too short")
+	}
+	pt, err := gcm.Open(nil, blob[:gcm.NonceSize()], blob[gcm.NonceSize():], nil)
+	if err != nil {
+		return nil, errors.New("auth: decrypt failed")
+	}
+	return pt, nil
+}

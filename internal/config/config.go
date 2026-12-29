@@ -58,6 +58,9 @@ const (
 	DefaultWebhookTimeout = 5 * time.Second
 	DefaultWebhookQueue   = 256
 	MaxWebhookQueue       = 4096
+
+	// SSH client / site login defaults.
+	DefaultSessionTTL = 720 * time.Hour // 30 days (LANTERN_SESSION_TTL)
 )
 
 // Config is the resolved runtime configuration.
@@ -181,6 +184,14 @@ type Config struct {
 	// ranges like "3000,8080,9000-9010"). They are merged on top of
 	// scanner.DefaultFingerprintPorts and the "fingerprint_ports" setting.
 	FingerprintPorts []int
+	// SessionTTL is the login session lifetime (LANTERN_SESSION_TTL; Go
+	// duration or seconds; default 720h = 30 days). Sliding renewal extends
+	// sessions once less than half the TTL remains.
+	SessionTTL time.Duration
+	// AuthReset wipes the admin account, every session and all saved SSH
+	// credentials once at startup (LANTERN_AUTH_RESET=1); the next visit sets
+	// a new admin password. Used when the password is forgotten.
+	AuthReset bool
 	// Warnings collects non-fatal configuration problems noticed at load time.
 	Warnings []string
 }
@@ -360,7 +371,29 @@ func Load() Config {
 	cfg.loadMetrics()
 	cfg.loadPhase3()
 	cfg.loadServiceCatalog()
+	cfg.loadAuth()
 	return cfg
+}
+
+// loadAuth reads the SSH login environment variables: LANTERN_SESSION_TTL and
+// LANTERN_AUTH_RESET.
+func (cfg *Config) loadAuth() {
+	cfg.SessionTTL = DefaultSessionTTL
+	if raw := strings.TrimSpace(os.Getenv("LANTERN_SESSION_TTL")); raw != "" {
+		if d, err := ParseDuration(raw); err == nil && d > 0 {
+			if d < time.Hour {
+				cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("LANTERN_SESSION_TTL %s too small; clamping to 1h", d))
+				d = time.Hour
+			}
+			if d > 8760*time.Hour {
+				d = 8760 * time.Hour
+			}
+			cfg.SessionTTL = d
+		} else {
+			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("invalid LANTERN_SESSION_TTL %q; using %s", raw, DefaultSessionTTL))
+		}
+	}
+	cfg.AuthReset = os.Getenv("LANTERN_AUTH_RESET") == "1"
 }
 
 // loadServiceCatalog reads the service catalog / rescan environment variables
