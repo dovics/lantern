@@ -295,7 +295,7 @@ func ParseWatchNotify(prev *Status, line []byte) (*WatchEvent, *Status, error) {
 	hasDelta := len(raw.PeersChanged) > 0 || len(raw.PeersRemoved) > 0 || len(patches) > 0
 	kind := EventDelta
 	switch {
-	case seeded && !hasDelta && !stateChanged && !selfChanged:
+	case seeded && !hasDelta && !selfChanged:
 		kind = EventInitialStatus
 	case stateChanged:
 		kind = EventState

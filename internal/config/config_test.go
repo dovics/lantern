@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -62,9 +63,13 @@ func TestTailscaleConfigDefaults(t *testing.T) {
 	t.Setenv("LANTERN_TAILSCALE", "")
 	t.Setenv("LANTERN_TAILSCALE_SOCKET", "")
 	t.Setenv("LANTERN_TAILSCALE_REFRESH", "")
+	t.Setenv("LANTERN_TAILSCALE_WATCH", "")
 	cfg := Load()
 	if cfg.TailscaleMode != "auto" || cfg.TailscaleSocket != DefaultTailscaleSocket || cfg.TailscaleRefresh != 60*time.Second {
 		t.Fatalf("tailscale defaults: %+v", cfg)
+	}
+	if !cfg.TailscaleWatch {
+		t.Fatal("LANTERN_TAILSCALE_WATCH should default to true")
 	}
 }
 
@@ -87,6 +92,46 @@ func TestTailscaleConfigOverrides(t *testing.T) {
 	cfg = Load()
 	if cfg.TailscaleRefresh != DefaultTailscaleRefresh {
 		t.Fatalf("invalid refresh fallback: %s", cfg.TailscaleRefresh)
+	}
+}
+
+func TestTailscaleWatchConfig(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want bool
+	}{
+		{"", true},
+		{"on", true},
+		{"auto", true},
+		{"1", true},
+		{"true", true},
+		{"ON", true},
+		{"off", false},
+		{"0", false},
+		{"false", false},
+		{"disabled", false},
+	}
+	for _, tc := range cases {
+		t.Setenv("LANTERN_TAILSCALE_WATCH", tc.raw)
+		cfg := Load()
+		if cfg.TailscaleWatch != tc.want {
+			t.Errorf("LANTERN_TAILSCALE_WATCH=%q -> %v, want %v", tc.raw, cfg.TailscaleWatch, tc.want)
+		}
+	}
+	// Invalid value falls back to true with a warning.
+	t.Setenv("LANTERN_TAILSCALE_WATCH", "bogus")
+	cfg := Load()
+	if !cfg.TailscaleWatch {
+		t.Error("invalid LANTERN_TAILSCALE_WATCH should fall back to true")
+	}
+	found := false
+	for _, w := range cfg.Warnings {
+		if strings.Contains(w, "LANTERN_TAILSCALE_WATCH") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected warning for invalid LANTERN_TAILSCALE_WATCH, got %v", cfg.Warnings)
 	}
 }
 
