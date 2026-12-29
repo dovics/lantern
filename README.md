@@ -71,7 +71,8 @@ cd web && npm run dev                      # http://localhost:5173
 | `LANTERN_UPNP_ONLY_LOCAL_TARGETS` | `true` | 仅允许把端口映射指向本机（`internal_ip ∈ router.local_ips`）；`false`/`0`/`off` 关闭。华为光猫对非本机目标的 AddPortMapping 返回 UPnP 402，LANtern 默认本地预校验直接拒绝（409 `target_not_allowed`） |
 | `LANTERN_TAILSCALE` | `auto` | Tailscale 集成开关：`auto`（socket 可用则启用，否则跳过并在 capabilities 标记原因）/ `off` 关闭 |
 | `LANTERN_TAILSCALE_SOCKET` | `/var/run/tailscale/tailscaled.sock` | tailscaled LocalAPI Unix socket 路径（只读读取 status） |
-| `LANTERN_TAILSCALE_REFRESH` | `60s` | tailnet 状态同步周期（钳制 10s–10m；只读本地 socket，无网络开销） |
+| `LANTERN_TAILSCALE_REFRESH` | `60s` | tailnet 状态同步周期（钳制 10s–10m；只读本地 socket，无网络开销）；实时 watch 启用时仍作为兜底对账轮询 |
+| `LANTERN_TAILSCALE_WATCH` | `on` | 实时 watch-ipn-bus 长连接（`on`/`off`，默认 `on`）：tailnet 节点上下线秒级生效（~1s），断流自动退避重连（1s→30s）；只复用同一只读 socket 挂载，无需额外权限；`off` 仅周期轮询 |
 | `LANTERN_DEGRADED` | 未设置 | 设为 `1` 强制降级模式（禁用主动 ARP/ICMP） |
 | `LANTERN_HEALTH_INTERVAL` | `60s` | 网络健康探测周期；`0` 关闭周期（手动 `POST /api/metrics/health/check` 仍可用） |
 | `LANTERN_HEALTH_MAX_TARGETS` | `8` | 健康监控目标上限（含网关，1–64） |
