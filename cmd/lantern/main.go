@@ -331,9 +331,13 @@ func run() error {
 	return nil
 }
 
-// version is reported by /api/health and /api/system. It can be overridden at
-// build time with -ldflags "-X main.version=...".
-var version = "0.3.0-phase3"
+// version is reported by /api/health, /api/system and the webhook User-Agent.
+// The single source of truth is the repository-root VERSION file: the
+// Dockerfile and Makefile inject it at build time with
+// -ldflags "-X main.version=<VERSION>+<GIT_SHA>" (GIT_SHA is omitted for
+// local builds that do not pass it). A plain `go build` without ldflags
+// keeps this "dev" fallback.
+var version = "dev"
 
 // upnpAdapter adapts *upnp.Service to security.UPnPProvider without making
 // the security package import upnp (upnp imports monitor, which would cycle).

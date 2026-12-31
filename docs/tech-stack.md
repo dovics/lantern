@@ -17,7 +17,7 @@
 | 样式/动效 | **Tailwind CSS v4 + framer-motion + lucide-react** | 暗色玻璃拟态 + 节点光晕/脉冲/流动虚线，低成本"炫酷" |
 | 数据层 | **TanStack Query** + SSE 失效刷新 | 列表轮询和实时事件统一 |
 | 健康曲线 | **Recharts**（或 uPlot） | 简单折线够用，不引 ECharts 这种大件 |
-| 部署 | 多阶段 Dockerfile → `scratch`/distroless 镜像；`go:embed` 前端产物 | 镜像 ~15–25 MB，单容器 |
+| 部署 | 多阶段 Dockerfile → `scratch`/distroless 镜像；`go:embed` 前端产物；GitHub Actions 构建并推送 GHCR，版本取自仓库根 `VERSION` | 镜像 ~15–25 MB，单容器；x99 上用 `docker compose pull && docker compose up -d` 部署，可由 localserver（Traefik）统一维护 |
 | 通知 | **系统内部通知** | 站内通知中心（铃铛 + 未读列表），SSE 推送；不接 Slack/邮件 |
 
 ## 容器要点
@@ -27,6 +27,7 @@
 - 数据卷：`/data/lantern.db`（SQLite）+ 配置。
 - `restart: unless-stopped`。
 - 前端构建在镜像构建期完成，`go:embed dist` 打进二进制，运行时无 Node。
+- 版本：仓库根 `VERSION` 文件是唯一来源，构建时通过 `-ldflags "-X main.version=<VERSION>[+<GIT_SHA>]"` 注入；`.github/workflows/docker.yml` 在 main push / `v*` tag / 手动触发时跑测试并推送 `ghcr.io/dovics/lantern`（`:latest`、`:<VERSION>`、`:<完整 sha>`）。详见 [`release-notes.md`](release-notes.md)。
 
 ## 目录结构建议
 

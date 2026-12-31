@@ -144,10 +144,17 @@ curl -N http://127.0.0.1:18080/api/events       # SSE：hello / heartbeat / noti
 ## Docker 部署
 
 ```bash
-docker compose up -d --build      # 构建镜像并在 host 网络下启动
+# 用已发布镜像（默认固定到 VERSION 对应的 ghcr.io/dovics/lantern:<VERSION>）
+docker compose pull && docker compose up -d
 docker compose logs -f lantern
 docker compose down
+
+# 本地构建（不依赖 GHCR，仍可用；结果同样打上 ghcr.io/dovics/lantern:<tag>）
+docker compose up -d --build
 ```
+
+- `docker-compose.yml` 的 `image:` 为 `ghcr.io/dovics/lantern:${LANTERN_IMAGE_TAG:-<VERSION>}`（例如 `0.4.0`），可用 `LANTERN_IMAGE_TAG=latest` / `0.4.0` / 完整 commit sha 覆盖；`build:` 段保留，未显式 `--build` 时 compose 会先尝试拉取远端镜像，拉不到再回退本地构建（`docker compose pull` 只拉不构建，远端拉不到会直接失败）。
+- 不想连 GHCR、镜像已在本地时：`docker compose up -d --no-build`。
 
 **为什么以 root 运行**：Phase 0 实测确认 raw AF_PACKET（ARP）和 raw ICMP socket 需要 `CAP_NET_RAW`；在 distroless 镜像中让非 root 用户持有该能力不稳定，因此运行阶段去掉 `USER nonroot`、以 root 运行，配合 `cap_add: [NET_RAW]`（不需要 `privileged`，不需要 `NET_ADMIN`），`/data` 卷归 root。`network_mode: host` 是硬性要求（bridge 模式下看不到 `enp7s0` 的真实邻居表和多播）。
 
@@ -157,6 +164,46 @@ docker compose down
 - 数据持久化在命名卷 `lantern-data` 的 `/data/lantern.db`。
 - 容器启动会自检能力并在 `/api/health` 的 `capabilities` 中暴露；缺能力时自动降级。
 - 想在容器里看演示数据：取消 compose 中 `LANTERN_SEED_DEMO` / `LANTERN_DEMO_EVENTS` 的注释后重启。
+
+## 发布与版本
+
+**版本单一来源**：仓库根目录的 `VERSION` 文件（一行 semver，例如 `0.4.0`）。`/api/health` 与 `/api/system` 的 `version` 字段、前端设置页「版本」、webhook `User-Agent` 都来自它，不需要改 Go/前端代码。
+
+| 构建方式 | `ldflags` 注入 | `/api/health` 的 `version` |
+|---|---|---|
+| GitHub Actions（main push / v* tag / 手动） | `-X main.version=<VERSION>+<完整 40 位 sha>` | `0.4.0+<40 位 sha>` |
+| 本地 `docker build .` / `docker compose build`（不传 `GIT_SHA`） | `-X main.version=<VERSION>` | `0.4.0` |
+| `make build`（本地二进制） | `-X main.version=<VERSION>` | `0.4.0` |
+| 裸 `go build ./cmd/lantern`（未注入） | 回退值 | `dev` |
+
+- 镜像标签（`.github/workflows/docker.yml` + `docker/metadata-action`）：
+  - `latest`：仅默认分支（`main`）构建时打；
+  - `<VERSION>`（如 `0.4.0`）：每次构建都打，等于 `VERSION` 文件内容；
+  - `vX.Y.Z` 的 git tag 推送时另打裸 semver 标签 `X.Y.Z`（与 `<VERSION>` 相同，CI 会校验两者一致）；
+  - 完整 40 位 commit sha：`<full sha>`（无前缀），与 `/api/health` 中 `+` 后的后缀完全一致，即镜像 tag `<sha>` ↔ 版本 `0.4.0+<sha>`。
+
+**发布流程**：
+
+```bash
+# 1) 改 VERSION（例如 0.4.0 -> 0.4.1），提交到 main
+echo 0.4.1 > VERSION
+git commit -am "release: v0.4.1"
+git push origin main
+
+# 2) 打 tag 并推送（tag 必须与 VERSION 完全一致，否则 CI 校验失败）
+git tag v0.4.1
+git push origin v0.4.1
+```
+
+推送后 GitHub Actions 依次运行 `go vet ./...`、`go test ./...`（纯单测，无需 `NET_RAW`/真实局域网；集成测试在 `-tags integration` 后，不在 CI 中跑）、前端 `npm ci && npm run build`，然后构建 `linux/amd64` 镜像并推送到 GHCR（`ghcr.io/dovics/lantern:0.4.1`、`:latest`、`:<完整 sha>`），最后对镜像做冒烟测试：不授予 `NET_RAW`、不用 host 网络（降级模式）启动，轮询 `/api/health` 直到 200 并校验 `version == <VERSION>+<sha>`。无需配置额外 secrets：workflow 自带的 `GITHUB_TOKEN`（`packages: write`）即可推送 GHCR。
+
+**x99 部署**：GHCR 包是公开的，可直接匿名拉取，无需 `docker login ghcr.io`。升级时：
+
+```bash
+docker compose pull && docker compose up -d
+```
+
+后续可由 localserver 的 compose（Traefik 反代，域名 `lantern.example.com`）直接引用 `ghcr.io/dovics/lantern:<tag>` 接管；本仓库的 `docker-compose.yml` 保持自洽（host 网络、`NET_RAW`、`lantern-data:/data`、`/var/run/tailscale:ro`）。更详细的说明见 [`docs/release-notes.md`](docs/release-notes.md)。
 
 ## 目录结构
 

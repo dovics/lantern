@@ -2,13 +2,22 @@ name: lantern
 
 services:
   lantern:
+    # Published image (GHCR, public): `docker compose pull && docker compose up -d`
+    # pulls the pinned tag. Override with LANTERN_IMAGE_TAG (e.g. latest, 0.4.0,
+    # or a full commit sha). Without a local copy, `docker compose up -d` pulls
+    # this image; if the pull fails it falls back to building locally.
+    image: ghcr.io/dovics/lantern:${LANTERN_IMAGE_TAG:-0.4.0}
+    # Local build path: `docker compose up -d --build` (or `docker compose build`)
+    # still works and tags the result with the image name above. VERSION comes
+    # from the repository-root VERSION file via the Dockerfile.
     build:
       context: .
       dockerfile: Dockerfile
       args:
         # 国内网络用 goproxy.cn；海外可覆盖 GOPROXY=https://proxy.golang.org,direct
         GOPROXY: ${GOPROXY:-https://goproxy.cn,direct}
-    image: lantern:latest
+        # 可选：注入提交 sha，让 /api/health 显示 <VERSION>+<GIT_SHA>
+        GIT_SHA: ${LANTERN_BUILD_GIT_SHA:-}
     container_name: lantern
     # Host networking is required for real ARP table / mDNS / SSDP visibility
     # and for reaching the router's UPnP IGD on the LAN.

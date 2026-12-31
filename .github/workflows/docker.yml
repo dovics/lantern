@@ -1,0 +1,194 @@
+name: Build and publish image
+
+# Release pipeline for LANtern:
+# - on every push to main (and workflow_dispatch): vet + Go tests + frontend
+#   build, then build the linux/amd64 image, push it to GHCR and smoke-test it
+# - on v* tags: additionally verify that the tag equals the VERSION file
+#
+# Version source of truth: the repository-root VERSION file (one semver line,
+# e.g. 0.4.0). The Dockerfile injects it with
+#   -ldflags "-X main.version=<VERSION>[+<GIT_SHA>]"
+# so GET /api/health and GET /api/system report:
+#   - release tag push  v0.4.0  -> "0.4.0+<full 40-char commit sha>"
+#   - main push                 -> "<VERSION>+<full sha>"
+#   - local build (no GIT_SHA)  -> "<VERSION>"
+# Image tags produced by docker/metadata-action:
+#   - latest                               (default branch only)
+#   - <VERSION>                            (e.g. 0.4.0; always)
+#   - <bare semver> from a v* tag          (v0.4.0 -> 0.4.0, same value as above)
+#   - <full 40-char commit sha>            (type=sha,format=long,prefix=)
+# so image tag <full sha> == the "<GIT_SHA>" suffix reported by /api/health
+# for that exact build, and image tag 0.4.0 == VERSION == prefix of the
+# reported version.
+#
+# No secrets need configuring: the workflow-scoped GITHUB_TOKEN can push to
+# GHCR thanks to `packages: write` (same model as totoro-panel / feedwise).
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+# A superseded main build is worthless: latest only needs the newest commit.
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build:
+    name: Test, build & publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "23"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Go vet
+        run: go vet ./...
+
+      # Unit tests only: no CAP_NET_RAW / host network / real LAN dependency
+      # (privileged tests live behind `-tags integration` and are not run here).
+      - name: Go tests
+        run: go test ./...
+
+      - name: Build frontend
+        working-directory: web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Read VERSION
+        id: version
+        run: |
+          set -e
+          # single source of truth: repository-root VERSION (one semver line)
+          v="$(tr -d '[:space:]' < VERSION)"
+          if [ -z "$v" ]; then
+            echo "::error::VERSION file is missing or empty"
+            exit 1
+          fi
+          echo "VERSION=$v" >> "$GITHUB_OUTPUT"
+          echo "repository VERSION: $v"
+
+      - name: Verify release tag matches VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -e
+          # a v-prefixed tag must match the VERSION file, otherwise the image
+          # tag and /api/health would silently disagree
+          tag="${GITHUB_REF#refs/tags/v}"
+          want="${{ steps.version.outputs.VERSION }}"
+          if [ "$tag" != "$want" ]; then
+            echo "::error::git tag v$tag != VERSION $want in ./VERSION — bump one of them and re-tag"
+            exit 1
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            # semver read from the VERSION file (prefix of /api/health version)
+            type=raw,value=${{ steps.version.outputs.VERSION }}
+            # on a v<semver> release tag: also tag with the bare semver from the tag
+            type=match,pattern=v(.*),group=1
+            # full 40-char commit sha — baked into the binary as GIT_SHA, so
+            # this tag == the suffix of GET /api/health version for this build
+            type=sha,format=long,prefix=
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            VERSION=${{ steps.version.outputs.VERSION }}
+            GIT_SHA=${{ github.sha }}
+            # GitHub runners are outside mainland China: use the official proxy
+            # instead of the Dockerfile's goproxy.cn default.
+            GOPROXY=https://proxy.golang.org,direct
+
+      - name: Smoke test (image starts and serves /api/health)
+        run: |
+          set -e
+          IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}"
+          # No NET_RAW / host network here on purpose: without them LANtern
+          # starts in degraded mode (neighbour table + TCP fallback only) and
+          # still serves /api/health. Background loops are disabled so the
+          # container does no outbound traffic during the smoke test.
+          docker run -d --name smoke \
+            -p 18099:18099 \
+            -e LANTERN_ADDR=:18099 \
+            -e LANTERN_DB=/tmp/smoke.db \
+            -e LANTERN_DATA_DIR=/tmp \
+            -e LANTERN_DEGRADED=1 \
+            -e LANTERN_UPNP_DISABLED=1 \
+            -e LANTERN_TAILSCALE=off \
+            -e LANTERN_PUBLIC_IP_INTERVAL=0 \
+            -e LANTERN_HEALTH_INTERVAL=0 \
+            -e LANTERN_DNS_INTERVAL=0 \
+            -e LANTERN_SPEED_INTERVAL=0 \
+            -e LANTERN_IPV6_INTERVAL=0 \
+            "$IMAGE"
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /tmp/health.json -w '%{http_code}' http://127.0.0.1:18099/api/health || true)
+            if [ "$code" = "200" ]; then
+              echo "lantern is up (HTTP $code)"
+              cat /tmp/health.json; echo
+              # version consistency: /api/health must report VERSION+<this sha>
+              # (sed extraction: portable across runners, unlike grep -oP '\K')
+              ver=$(sed -n 's/.*"version":"\([^"]*\)".*/\1/p' /tmp/health.json)
+              echo "image reports version: $ver"
+              expected="${{ steps.version.outputs.VERSION }}+${{ github.sha }}"
+              if [ "$ver" != "$expected" ]; then
+                echo "::error::version mismatch! expected $expected, got '$ver'"
+                docker logs smoke || true
+                docker rm -f smoke
+                exit 1
+              fi
+              docker rm -f smoke
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::lantern failed to become healthy"
+          docker logs smoke || true
+          docker rm -f smoke
+          exit 1

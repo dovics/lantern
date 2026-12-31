@@ -32,7 +32,26 @@ COPY internal/ ./internal/
 RUN rm -rf internal/web/dist && mkdir -p internal/web/dist
 COPY --from=web-build /src/web/dist/ ./internal/web/dist/
 
-RUN go build -trimpath -ldflags="-s -w" -o /out/lantern ./cmd/lantern \
+# Build metadata: the repository-root VERSION file is the single source of
+# truth. VERSION defaults to its content (override with --build-arg VERSION=
+# only when needed); GIT_SHA is optional and CI passes the full commit sha,
+# making /api/health and /api/system report "<VERSION>+<GIT_SHA>" — the same
+# string encoded in the image's sha tag. Plain local `docker build` /
+# `docker compose build` leave GIT_SHA empty, so the binary reports the bare
+# VERSION (e.g. "0.4.0").
+ARG VERSION=
+ARG GIT_SHA=
+COPY VERSION ./VERSION
+RUN set -e; \
+    v="${VERSION}"; \
+    if [ -z "$v" ]; then v="$(tr -d '[:space:]' < VERSION)"; fi; \
+    if [ -z "$v" ]; then echo "VERSION file is empty" >&2; exit 1; fi; \
+    full="$v"; \
+    if [ -n "$GIT_SHA" ]; then full="${v}+${GIT_SHA}"; fi; \
+    echo "building lantern version ${full}"; \
+    CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath \
+        -ldflags="-s -w -X 'main.version=${full}'" \
+        -o /out/lantern ./cmd/lantern \
     && mkdir -p /out/data
 
 # ---------- Stage 3: minimal runtime image ----------
